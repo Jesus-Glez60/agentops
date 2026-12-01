@@ -136,21 +136,37 @@ fn dispatch(event: &str, payload: &Value, agent: &str) -> Result<Option<Value>> 
     }
     let marker = read_remote_marker(repo_path);
     payload["agentops_path"] = Value::String(marker.as_ref().map_or_else(|| repo_path.to_string_lossy().into_owned(), |m| m.connection_id.clone()));
+    // A receipt waiting for this agent (H4) is presented at its session start.
+    let pending = (event == "sessionstart").then(|| crate::handoff_cmd::read_pending(repo_path)).flatten().filter(|p| p.to_agent == agent && crate::handoff_cmd::now_secs().saturating_sub(p.created_at) < u64::from(agentops_graph::HANDOFF_TTL_HOURS) * 3600);
+    if let Some(p) = &pending {
+        payload[agentops_mcp::handoff::RECEIPT_FIELD] = serde_json::json!({ "receipt_id": p.receipt_id, "content_hash": p.content_hash });
+    }
     let payload = &payload;
-    match marker {
-        Some(marker) => match call_remote(&marker, event, payload) {
-            Ok(output) => Ok(output),
+    let (output, bound) = match marker {
+        Some(marker) => match call_remote_reply(&marker, event, payload) {
+            Ok(reply) => (reply.get("output").cloned().filter(|v| !v.is_null()), reply.get("handoff_bound").and_then(Value::as_bool).unwrap_or(false)),
             Err(e) => {
                 eprintln!("agentops hook-capture --event {event}: {e:#} (remote, non-fatal)");
-                Ok(None)
+                (None, false)
             }
         },
         None => {
             let store = agentops_mcp::open_store(repo_path)?;
             let repo = agentops_mcp::repo_name(repo_path);
-            hooks::handle(store.as_ref(), &repo, event, payload)
+            let output = hooks::handle(store.as_ref(), &repo, event, payload)?;
+            let session = payload.get("session_id").and_then(Value::as_str).unwrap_or_default();
+            let bound = match &pending {
+                Some(p) => agentops_mcp::handoff::is_bound_to(store.as_ref(), &repo, p.receipt_id, session)?,
+                None => false,
+            };
+            (output, bound)
         }
+    };
+    // Taken: the receipt is used up. Refused: it stays for the right agent.
+    if pending.is_some() && bound {
+        let _ = std::fs::remove_file(crate::handoff_cmd::pending_path(repo_path));
     }
+    Ok(output)
 }
 
 /// The repo-relative path of the file a tool call touches: its
@@ -198,6 +214,11 @@ fn hook_repo_root(cwd: &Path, project_dir: Option<&str>) -> PathBuf {
 /// events never retry: they run before or after every relevant tool call,
 /// and a hung server must not hold each one for two timeouts.
 pub(crate) fn call_remote(marker: &RemoteMcpMarker, event: &str, payload: &Value) -> Result<Option<Value>> {
+    Ok(call_remote_reply(marker, event, payload)?.get("output").cloned().filter(|v| !v.is_null()))
+}
+
+/// `call_remote`'s whole reply, for the fields beside `output`.
+fn call_remote_reply(marker: &RemoteMcpMarker, event: &str, payload: &Value) -> Result<Value> {
     let url = format!("{}/repos/{}/hooks/{event}", marker.server_url.trim_end_matches('/'), marker.connection_id);
     let mut body = payload.clone();
     if let Some(map) = body.as_object_mut() {
@@ -222,8 +243,7 @@ pub(crate) fn call_remote(marker: &RemoteMcpMarker, event: &str, payload: &Value
     if !response.status().is_success() {
         anyhow::bail!("POST {url} returned {}", response.status());
     }
-    let reply: Value = response.body_mut().read_json().with_context(|| format!("parsing POST {url} response"))?;
-    Ok(reply.get("output").cloned().filter(|v| !v.is_null()))
+    response.body_mut().read_json().with_context(|| format!("parsing POST {url} response"))
 }
 
 /// A key unique to this hook invocation: the time, this process and a
@@ -428,6 +448,25 @@ mod tests {
         let mut p = json!({ "session_id": "sess-1", "cwd": dir.to_string_lossy() });
         p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         p.to_string()
+    }
+
+    #[test]
+    fn a_pending_receipt_is_taken_only_by_the_agent_it_names_and_then_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        process("userpromptsubmit", false, &payload(dir.path(), json!({ "prompt": "migrate the ledger to Postgres" }))).unwrap();
+        crate::handoff_cmd::run(dir.path(), Some("codex"), None, None, false).unwrap();
+        let pending = crate::handoff_cmd::read_pending(dir.path()).unwrap();
+
+        let other = process("sessionstart", false, &payload(dir.path(), json!({ "session_id": "sess-2", "source": "startup" }))).unwrap();
+        assert!(!other.map(|o| o.to_string()).unwrap_or_default().contains("handed this task"), "a Claude Code start isn't offered a receipt for Codex");
+        assert!(crate::handoff_cmd::read_pending(dir.path()).is_some(), "the receipt waits for Codex");
+
+        let out = process_as("sessionstart", false, "codex", &payload(dir.path(), json!({ "session_id": "sess-3", "source": "startup" }))).unwrap().unwrap();
+        let context = out["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert!(context.contains("handed this task to you") && context.contains("migrate the ledger"), "{context}");
+        assert!(crate::handoff_cmd::read_pending(dir.path()).is_none(), "taken: removed");
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        assert!(agentops_mcp::handoff::is_bound_to(store.as_ref(), &agentops_mcp::repo_name(dir.path()), pending.receipt_id, "sess-3").unwrap());
     }
 
     fn write_marker(dir: &Path, server_url: &str) {

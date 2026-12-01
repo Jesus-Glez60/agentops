@@ -63,6 +63,41 @@ pub fn hand_off(store: &dyn GraphStore, repo: &str, from_session: &str, from_age
     Ok(HandedOff { receipt, guide: text })
 }
 
+/// The session-start payload field carrying a receipt the incoming
+/// session presents: `{receipt_id, content_hash}`.
+pub const RECEIPT_FIELD: &str = "handoff_receipt";
+
+/// The incoming side: binds the receipt to `to_session` and returns the
+/// frozen guide. Refused, with the reason, when the receipt is unknown or
+/// cancelled, its hash doesn't match, it was issued to another agent, it
+/// is the session's own, another session already took it, or it expired.
+/// Presenting it again from the session that took it returns the guide
+/// again, so a retried session start is safe.
+pub fn receive(store: &dyn GraphStore, repo: &str, to_session: &str, agent: &str, receipt_id: i64, content_hash: &str) -> Result<String> {
+    let h = store.handoffs(repo, None)?.into_iter().find(|h| h.receipt_id == receipt_id).ok_or_else(|| anyhow!("no handoff with receipt {receipt_id}"))?;
+    anyhow::ensure!(!h.cancelled, "receipt {receipt_id} was cancelled");
+    anyhow::ensure!(h.content_hash == content_hash, "receipt {receipt_id}'s hash doesn't match the one presented");
+    anyhow::ensure!(h.to_agent == agent, "receipt {receipt_id} was issued to {}, not {agent}", h.to_agent);
+    anyhow::ensure!(h.from_session != to_session, "session {to_session} can't take its own handoff");
+    match h.to_session.as_deref() {
+        Some(bound) if bound == to_session => {}
+        Some(other) => anyhow::bail!("receipt {receipt_id} was already taken by session {other}"),
+        None => {
+            anyhow::ensure!(store.bind_handoff(repo, receipt_id, to_session)?, "receipt {receipt_id} expired: an unbound handoff lasts {} hours", agentops_graph::HANDOFF_TTL_HOURS);
+            store.record_session_event(repo, to_session, "SessionStart", &format!("received a handoff from {} session {} (receipt {receipt_id})", h.from_agent, h.from_session), Some(receipt_id), "handoff_received")?;
+        }
+    }
+    let text = store.get_node(repo, receipt_id)?.and_then(|n| n.content).ok_or_else(|| anyhow!("receipt {receipt_id}'s guide is gone"))?;
+    anyhow::ensure!(agentops_security::api_key::sha256_hex(text.as_bytes()) == content_hash, "receipt {receipt_id}'s stored guide no longer matches its hash");
+    Ok(text)
+}
+
+/// Whether `receipt_id` is bound to `session`: what a client checks after
+/// a session start to know the receipt was taken.
+pub fn is_bound_to(store: &dyn GraphStore, repo: &str, receipt_id: i64, session: &str) -> Result<bool> {
+    Ok(store.handoffs(repo, Some(session))?.iter().any(|h| h.receipt_id == receipt_id && h.to_session.as_deref() == Some(session)))
+}
+
 /// Cancels an unbound handoff, so the outgoing session can write again.
 /// Refused once the incoming session has bound it.
 pub fn cancel(store: &dyn GraphStore, repo: &str, receipt_id: i64) -> Result<()> {
@@ -115,6 +150,31 @@ mod tests {
         assert!(done.guide.contains("not recorded (no LLM key)") && !done.receipt.llm_fields, "no key: the three fields are marked missing");
         assert_eq!(store.open_handoff_from("r", "s1").unwrap().map(|h| h.receipt_id), Some(done.receipt.receipt_id));
         assert!(hand_off(&store, "r", "s1", "claude-code", "codex", None, None).unwrap_err().to_string().contains("already handed off"));
+    }
+
+    #[test]
+    fn a_receipt_binds_only_for_its_agent_its_hash_and_one_other_session() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        session(&store, "s1");
+        let r = hand_off(&store, "r", "s1", "claude-code", "codex", None, None).unwrap().receipt;
+        let refused = |session: &str, agent: &str, hash: &str| receive(&store, "r", session, agent, r.receipt_id, hash).unwrap_err().to_string();
+        assert!(refused("s2", "codex", "bad").contains("hash doesn't match"));
+        assert!(refused("s2", "claude-code", &r.content_hash).contains("issued to codex"));
+        assert!(refused("s1", "codex", &r.content_hash).contains("its own handoff"));
+        assert!(receive(&store, "r", "s2", "codex", 999, &r.content_hash).unwrap_err().to_string().contains("no handoff"));
+        assert!(!is_bound_to(&store, "r", r.receipt_id, "s2").unwrap(), "no refusal bound it");
+
+        let guide = receive(&store, "r", "s2", "codex", r.receipt_id, &r.content_hash).unwrap();
+        assert!(guide.contains("src/ledger.rs"));
+        assert!(is_bound_to(&store, "r", r.receipt_id, "s2").unwrap());
+        assert_eq!(receive(&store, "r", "s2", "codex", r.receipt_id, &r.content_hash).unwrap(), guide, "a retried session start gets it again");
+        assert!(refused("s3", "codex", &r.content_hash).contains("already taken by session s2"));
+        assert!(cancel(&store, "r", r.receipt_id).is_err(), "a taken receipt can't be cancelled");
+
+        session(&store, "s4");
+        let c = hand_off(&store, "r", "s4", "claude-code", "codex", None, None).unwrap().receipt;
+        cancel(&store, "r", c.receipt_id).unwrap();
+        assert!(receive(&store, "r", "s5", "codex", c.receipt_id, &c.content_hash).unwrap_err().to_string().contains("cancelled"));
     }
 
     #[test]

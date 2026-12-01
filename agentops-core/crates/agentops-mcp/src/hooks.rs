@@ -1075,12 +1075,22 @@ fn session_start(store: &dyn GraphStore, repo: &str, personal: Option<&str>, pay
     // resume, but `build_repo_briefing`'s fallback still has real
     // repo-level context to offer.
     let source = payload.get("source").and_then(|v| v.as_str());
-    if !matches!(source, Some("compact") | Some("resume") | Some("startup")) {
-        return Ok(None);
-    }
     let Some(session_id) = payload.get("session_id").and_then(|v| v.as_str()) else {
         return Ok(None);
     };
+    // A handoff receipt (H4) is taken on any start: the frozen guide goes
+    // first, or the reason it wasn't accepted.
+    let handoff = payload.get(crate::handoff::RECEIPT_FIELD).map(|r| {
+        let (id, hash) = (r.get("receipt_id").and_then(Value::as_i64).unwrap_or_default(), r.get("content_hash").and_then(Value::as_str).unwrap_or_default());
+        let agent = payload.get(AGENT_FIELD).and_then(Value::as_str).unwrap_or(CLAUDE_CODE_AGENT);
+        match crate::handoff::receive(store, repo, session_id, agent, id, hash) {
+            Ok(text) => format!("Another agent handed this task to you (AgentOps receipt {id}). Its session guide, frozen at the handoff, follows; check it against the repo before acting on it.\n\n{text}"),
+            Err(e) => format!("An AgentOps handoff receipt was presented but not accepted: {e:#}. Nothing from it is loaded."),
+        }
+    });
+    if handoff.is_none() && !matches!(source, Some("compact") | Some("resume") | Some("startup")) {
+        return Ok(None);
+    }
     // Earlier work-time injections left the context with the compaction:
     // they may be shown again, and activation starts over (milestone 3b).
     if source == Some("compact") {
@@ -1094,6 +1104,11 @@ fn session_start(store: &dyn GraphStore, repo: &str, personal: Option<&str>, pay
     // still emits output.
     let pinned = crate::session_guide::build_pinned_context(store, repo, personal)?;
     let guide = if pinned.is_empty() { guide } else if guide.is_empty() { pinned } else { format!("{pinned}\n\n{guide}") };
+    let guide = match handoff {
+        Some(handoff) if guide.is_empty() => handoff,
+        Some(handoff) => format!("{handoff}\n\n{guide}"),
+        None => guide,
+    };
     Ok((!guide.is_empty()).then(|| hook_output("SessionStart", Some(&guide), None)))
 }
 

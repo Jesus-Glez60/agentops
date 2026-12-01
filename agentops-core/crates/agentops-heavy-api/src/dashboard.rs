@@ -667,7 +667,7 @@ pub(crate) async fn hook_event_json(State(state): State<AppState>, user: Option<
     };
 
     let user_id = user.as_ref().map(|u| u.id);
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Option<Value>>> {
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(Option<Value>, Option<bool>)>> {
         let path = match resolve_connection_path(&state, &tenant, &id) {
             Ok(p) => p,
             Err(_) => return Ok(None),
@@ -685,8 +685,8 @@ pub(crate) async fn hook_event_json(State(state): State<AppState>, user: Option<
         if let Some(key) = key {
             match store.claim_hook_reply(&repo, key)? {
                 agentops_graph::HookClaim::New => {}
-                agentops_graph::HookClaim::Pending => return Ok(Some(None)),
-                agentops_graph::HookClaim::Done(output) => return Ok(Some(output.and_then(|o| serde_json::from_str(&o).ok()))),
+                agentops_graph::HookClaim::Pending => return Ok(Some((None, None))),
+                agentops_graph::HookClaim::Done(output) => return Ok(Some((output.and_then(|o| serde_json::from_str(&o).ok()), handoff_bound(store.as_ref(), &repo, &payload)?))),
             }
         }
         let output = match agentops_mcp::hooks::handle_with_personal(store.as_ref(), &repo, personal.as_deref(), event, &payload, Some(&SERVER_EMBEDDER)) {
@@ -701,19 +701,28 @@ pub(crate) async fn hook_event_json(State(state): State<AppState>, user: Option<
         if let Some(key) = key {
             store.finish_hook_reply(&repo, key, output.as_ref().map(Value::to_string).as_deref())?;
         }
-        Ok(Some(output))
+        Ok(Some((output, handoff_bound(store.as_ref(), &repo, &payload)?)))
     })
     .await;
 
     match result {
-        // Session start also says what this server offers (H3), beside the
-        // hook output, so neither host's strict output schema ever sees it.
-        Ok(Ok(Some(output))) if event == "sessionstart" => (StatusCode::OK, Json(json!({ "output": output, "capabilities": agentops_mcp::hooks::capabilities() }))),
-        Ok(Ok(Some(output))) => (StatusCode::OK, Json(json!({ "output": output }))),
+        // Session start also says what this server offers (H3), and whether
+        // a presented handoff receipt was taken (H4), beside the hook
+        // output, so neither host's strict output schema ever sees them.
+        Ok(Ok(Some((output, bound)))) if event == "sessionstart" => (StatusCode::OK, Json(json!({ "output": output, "capabilities": agentops_mcp::hooks::capabilities(), "handoff_bound": bound }))),
+        Ok(Ok(Some((output, _)))) => (StatusCode::OK, Json(json!({ "output": output }))),
         Ok(Ok(None)) => (StatusCode::NOT_FOUND, Json(json!({ "error": "no such repo connection" }))),
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": format!("internal task error: {e}") }))),
     }
+}
+
+/// For a session start that presented a handoff receipt: whether the
+/// receipt is now bound to this session. `None` when none was presented.
+fn handoff_bound(store: &dyn agentops_graph::GraphStore, repo: &str, payload: &Value) -> anyhow::Result<Option<bool>> {
+    let (Some(receipt), Some(session)) = (payload.get(agentops_mcp::handoff::RECEIPT_FIELD), payload.get("session_id").and_then(Value::as_str)) else { return Ok(None) };
+    let Some(id) = receipt.get("receipt_id").and_then(Value::as_i64) else { return Ok(Some(false)) };
+    Ok(Some(agentops_mcp::handoff::is_bound_to(store, repo, id, session)?))
 }
 
 #[derive(Deserialize)]
@@ -1860,10 +1869,21 @@ mod tests {
         assert_eq!(status, axum::http::StatusCode::OK);
         let (status, body) = post(&format!("sessions/handoff/{receipt}/cancel"), json!({})).await;
         assert!(status.is_server_error(), "cancels once: {body:?}");
-        let (status, _) = post("sessions/handoff", json!({ "session_id": "s1", "to_agent": "codex" })).await;
+        let (status, again) = post("sessions/handoff", json!({ "session_id": "s1", "to_agent": "codex" })).await;
         assert_eq!(status, axum::http::StatusCode::OK, "after a cancel the session can hand off again");
         let (status, body) = post("sessions/handoff", json!({ "session_id": "s1", "to_agent": "gemini" })).await;
         assert!(status.is_server_error() && body["error"].as_str().unwrap().contains("unknown agent"), "{body:?}");
+
+        // The incoming session presents the receipt at its start.
+        let presented = json!({ "receipt_id": again["receipt"]["receipt_id"], "content_hash": again["receipt"]["content_hash"] });
+        let (_, wrong) = post("hooks/sessionstart", json!({ "session_id": "s2", "source": "startup", "agent": "claude-code", "handoff_receipt": presented })).await;
+        assert_eq!(wrong["handoff_bound"], json!(false), "issued to codex: {wrong:?}");
+        assert!(wrong["output"]["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("not accepted"), "{wrong:?}");
+        let (_, taken) = post("hooks/sessionstart", json!({ "session_id": "s2", "source": "startup", "agent": "codex", "handoff_receipt": presented })).await;
+        assert_eq!(taken["handoff_bound"], json!(true), "{taken:?}");
+        assert!(taken["output"]["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("migrate the ledger"), "{taken:?}");
+        let (_, plain) = post("hooks/sessionstart", json!({ "session_id": "s3", "source": "startup" })).await;
+        assert!(plain["handoff_bound"].is_null(), "no receipt, no field value: {plain:?}");
     }
 
     #[tokio::test]
