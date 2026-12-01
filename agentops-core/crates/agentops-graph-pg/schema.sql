@@ -418,3 +418,22 @@ CREATE TABLE IF NOT EXISTS hook_replies (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (repo, event_id)
 );
+
+-- H4: sessions handed to another agent. `receipt_id` is the guide's node,
+-- a soft reference. Migrated with ids remapped. CREATE only (gotcha 382829).
+CREATE TABLE IF NOT EXISTS session_handoffs (
+    repo         TEXT NOT NULL,
+    receipt_id   BIGINT NOT NULL,
+    from_session TEXT NOT NULL,
+    from_agent   TEXT NOT NULL,
+    to_agent     TEXT NOT NULL,
+    to_session   TEXT,
+    content_hash TEXT NOT NULL,
+    reason       TEXT,
+    llm_fields   BOOLEAN NOT NULL DEFAULT false,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    cancelled_at TIMESTAMPTZ,
+    PRIMARY KEY (repo, receipt_id)
+);
+CREATE INDEX IF NOT EXISTS idx_session_handoffs_from ON session_handoffs(repo, from_session);
+CREATE INDEX IF NOT EXISTS idx_session_handoffs_to ON session_handoffs(repo, to_session);

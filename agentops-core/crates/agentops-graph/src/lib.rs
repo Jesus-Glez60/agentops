@@ -798,6 +798,31 @@ pub enum HookClaim {
     Done(Option<String>),
 }
 
+/// A session handed to another agent (H4). `receipt_id` is the node that
+/// holds the frozen session guide and `content_hash` its SHA-256, which the
+/// incoming session presents back. `to_session` is set once, when the
+/// incoming session binds the receipt. Unbound handoffs expire after
+/// [`HANDOFF_TTL_HOURS`]; a cancelled or expired one stops refusing the
+/// outgoing session's writes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Handoff {
+    pub receipt_id: i64,
+    pub from_session: String,
+    pub from_agent: String,
+    pub to_agent: String,
+    pub to_session: Option<String>,
+    pub content_hash: String,
+    pub reason: Option<String>,
+    /// Whether an LLM filled the rejected approaches, constraints and
+    /// blockers. False when no key was set.
+    pub llm_fields: bool,
+    pub created_at: String,
+    pub cancelled: bool,
+}
+
+/// How long an unbound handoff waits for its incoming session.
+pub const HANDOFF_TTL_HOURS: u32 = 24;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConsolidationProposal {
     pub proposal_id: i64,
@@ -1235,6 +1260,22 @@ pub trait GraphStore {
     fn finish_hook_reply(&self, repo: &str, key: &str, output: Option<&str>) -> Result<()>;
     /// Drops a claimed key whose event failed, so a retry runs it again.
     fn release_hook_reply(&self, repo: &str, key: &str) -> Result<()>;
+    /// Records a new, unbound handoff (H4). `to_session`, `created_at` and
+    /// `cancelled` in `handoff` are ignored: it starts unbound, now.
+    fn record_handoff(&self, repo: &str, handoff: &Handoff) -> Result<()>;
+    /// Every handoff of `repo`, oldest first; with `session`, only those it
+    /// handed off or received.
+    fn handoffs(&self, repo: &str, session: Option<&str>) -> Result<Vec<Handoff>>;
+    /// The handoff that keeps `session` from writing: one it handed off
+    /// that is bound, or unbound and neither cancelled nor expired.
+    fn open_handoff_from(&self, repo: &str, session: &str) -> Result<Option<Handoff>>;
+    /// Binds an unbound, uncancelled, unexpired receipt to the incoming
+    /// session. False when it isn't one; the caller checks the hash and
+    /// agent first.
+    fn bind_handoff(&self, repo: &str, receipt_id: i64, to_session: &str) -> Result<bool>;
+    /// Cancels an unbound handoff. False when it is bound, cancelled or
+    /// unknown.
+    fn cancel_handoff(&self, repo: &str, receipt_id: i64) -> Result<bool>;
     /// Every event recorded for `repo` across *every* session_id, optionally
     /// filtered to one `event_kind` ("hit" or "activity") — unlike
     /// `session_events` above, not scoped to one caller-chosen session_id.

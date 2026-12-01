@@ -1014,8 +1014,10 @@ fn migrated_digest(src: &dyn agentops_graph::GraphStore, dst: &dyn agentops_grap
     Ok(if sources_digest(src, repo, old)? == stored { sources_digest(dst, repo, new)? } else { stored.to_string() })
 }
 
-/// `migrate_graph`'s copy of the recall claims, consolidation proposals and
-/// "not worth" verdicts. Returns (copied, skipped) row counts.
+/// `migrate_graph`'s copy of the recall claims, consolidation proposals,
+/// "not worth" verdicts and session handoffs (H4; a handoff's timestamp
+/// resets to the migration time, like `session_events`). Returns (copied,
+/// skipped) row counts.
 fn migrate_recall_and_consolidation(src: &dyn agentops_graph::GraphStore, dst: &dyn agentops_graph::GraphStore, repo: &str, map: &std::collections::HashMap<i64, i64>) -> Result<(usize, usize)> {
     let (mut copied, mut skipped) = (0, 0);
     let mut claims: std::collections::BTreeMap<(String, String, String), Vec<i64>> = std::collections::BTreeMap::new();
@@ -1052,6 +1054,22 @@ fn migrate_recall_and_consolidation(src: &dyn agentops_graph::GraphStore, dst: &
             }
             None => skipped += 1,
         }
+    }
+    for h in src.handoffs(repo, None)? {
+        let Some(&receipt) = map.get(&h.receipt_id) else {
+            skipped += 1;
+            continue;
+        };
+        if dst.handoffs(repo, Some(&h.from_session))?.iter().any(|d| d.receipt_id == receipt) {
+            continue;
+        }
+        dst.record_handoff(repo, &agentops_graph::Handoff { receipt_id: receipt, ..h.clone() })?;
+        if let Some(to) = &h.to_session {
+            dst.bind_handoff(repo, receipt, to)?;
+        } else if h.cancelled {
+            dst.cancel_handoff(repo, receipt)?;
+        }
+        copied += 1;
     }
     Ok((copied, skipped))
 }
@@ -2985,6 +3003,11 @@ mod tests {
         src.record_not_worth(&repo, &format!("m{}-{}", a.min(b), a.max(b)), &digest).unwrap();
         src.record_not_worth(&repo, &format!("d{a}-{c}"), "stale").unwrap();
         src.record_not_worth(&repo, &format!("m{a}-999999"), "d2").unwrap();
+        let guide = src.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.clone(), path: Some("handoff:s1".into()), name: Some("handoff".into()), container: None, start_line: None, end_line: None, content: Some("guide".into()) }).unwrap();
+        let handoff = |receipt_id: i64| agentops_graph::Handoff { receipt_id, from_session: "s1".into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: Some("quota".into()), llm_fields: true, created_at: String::new(), cancelled: false };
+        src.record_handoff(&repo, &handoff(guide)).unwrap();
+        src.bind_handoff(&repo, guide, "s2").unwrap();
+        src.record_handoff(&repo, &handoff(999_999)).unwrap();
         drop(src);
 
         for _ in 0..2 {
@@ -2992,7 +3015,10 @@ mod tests {
         }
         let by_name = |name: &str| dst.all_nodes(&repo).unwrap().into_iter().find(|n| n.name.as_deref() == Some(name)).unwrap();
         let (na, nb, nc) = (by_name("a"), by_name("b"), by_name("c"));
-        assert_eq!(dst.all_nodes(&repo).unwrap().len(), 3, "wipe then copy twice: no duplicates");
+        assert_eq!(dst.all_nodes(&repo).unwrap().len(), 4, "wipe then copy twice: no duplicates");
+        let guide = dst.all_nodes(&repo).unwrap().into_iter().find(|n| n.path.as_deref() == Some("handoff:s1")).unwrap();
+        let handoffs = dst.handoffs(&repo, None).unwrap();
+        assert_eq!(handoffs.iter().map(|h| (h.receipt_id, h.to_session.as_deref(), h.llm_fields)).collect::<Vec<_>>(), vec![(guide.id, Some("s2"), true)], "remapped and still bound; the unmapped one skipped");
         assert_eq!((na.memory_class, na.class_until.as_deref()), (MemoryClass::Temporal, Some("2026-12-31")));
         assert_eq!(nb.applies_to, Some(vec!["build-box".to_string()]));
         assert_eq!((&na.provenance, &nb.provenance), (&written_by, &agentops_graph::Provenance::default()));

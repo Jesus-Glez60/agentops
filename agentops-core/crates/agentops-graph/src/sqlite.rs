@@ -455,7 +455,33 @@ const MIGRATIONS_SLICE: &[M<'_>] = &[
             PRIMARY KEY (repo, event_id)
         );",
     ),
+    // H4: sessions handed to another agent. `receipt_id` is the guide's
+    // node, a soft reference like `consolidation_proposals.proposal_id`.
+    M::up(
+        "CREATE TABLE session_handoffs (
+            repo         TEXT NOT NULL,
+            receipt_id   INTEGER NOT NULL,
+            from_session TEXT NOT NULL,
+            from_agent   TEXT NOT NULL,
+            to_agent     TEXT NOT NULL,
+            to_session   TEXT,
+            content_hash TEXT NOT NULL,
+            reason       TEXT,
+            llm_fields   INTEGER NOT NULL DEFAULT 0,
+            created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            cancelled_at TEXT,
+            PRIMARY KEY (repo, receipt_id)
+        );
+        CREATE INDEX idx_session_handoffs_from ON session_handoffs(repo, from_session);
+        CREATE INDEX idx_session_handoffs_to ON session_handoffs(repo, to_session);",
+    ),
 ];
+
+const HANDOFF_SELECT: &str = "SELECT receipt_id, from_session, from_agent, to_agent, to_session, content_hash, reason, llm_fields, created_at, cancelled_at IS NOT NULL FROM session_handoffs";
+
+fn row_to_handoff(r: &rusqlite::Row) -> rusqlite::Result<crate::Handoff> {
+    Ok(crate::Handoff { receipt_id: r.get(0)?, from_session: r.get(1)?, from_agent: r.get(2)?, to_agent: r.get(3)?, to_session: r.get(4)?, content_hash: r.get(5)?, reason: r.get(6)?, llm_fields: r.get(7)?, created_at: r.get(8)?, cancelled: r.get(9)? })
+}
 
 fn migrations() -> Migrations<'static> {
     Migrations::from_slice(MIGRATIONS_SLICE)
@@ -1178,6 +1204,34 @@ impl GraphStore for SqliteGraphStore {
     fn release_hook_reply(&self, repo: &str, key: &str) -> Result<()> {
         self.conn.execute("DELETE FROM hook_replies WHERE repo = ?1 AND event_id = ?2", rusqlite::params![repo, key])?;
         Ok(())
+    }
+
+    fn record_handoff(&self, repo: &str, h: &crate::Handoff) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO session_handoffs (repo, receipt_id, from_session, from_agent, to_agent, content_hash, reason, llm_fields) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![repo, h.receipt_id, h.from_session, h.from_agent, h.to_agent, h.content_hash, h.reason, h.llm_fields],
+        )?;
+        Ok(())
+    }
+
+    fn handoffs(&self, repo: &str, session: Option<&str>) -> Result<Vec<crate::Handoff>> {
+        let mut stmt = self.conn.prepare(&format!("{HANDOFF_SELECT} WHERE repo = ?1 AND (?2 IS NULL OR from_session = ?2 OR to_session = ?2) ORDER BY created_at, rowid"))?;
+        let rows = stmt.query_map(rusqlite::params![repo, session], row_to_handoff)?;
+        rows.map(|r| r.map_err(anyhow::Error::from)).collect()
+    }
+
+    fn open_handoff_from(&self, repo: &str, session: &str) -> Result<Option<crate::Handoff>> {
+        let sql = format!("{HANDOFF_SELECT} WHERE repo = ?1 AND from_session = ?2 AND cancelled_at IS NULL AND (to_session IS NOT NULL OR created_at > datetime('now', '-{} hours')) ORDER BY created_at DESC, rowid DESC LIMIT 1", crate::HANDOFF_TTL_HOURS);
+        Ok(self.conn.query_row(&sql, rusqlite::params![repo, session], row_to_handoff).optional()?)
+    }
+
+    fn bind_handoff(&self, repo: &str, receipt_id: i64, to_session: &str) -> Result<bool> {
+        let sql = format!("UPDATE session_handoffs SET to_session = ?3 WHERE repo = ?1 AND receipt_id = ?2 AND to_session IS NULL AND cancelled_at IS NULL AND created_at > datetime('now', '-{} hours')", crate::HANDOFF_TTL_HOURS);
+        Ok(self.conn.execute(&sql, rusqlite::params![repo, receipt_id, to_session])? == 1)
+    }
+
+    fn cancel_handoff(&self, repo: &str, receipt_id: i64) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE session_handoffs SET cancelled_at = CURRENT_TIMESTAMP WHERE repo = ?1 AND receipt_id = ?2 AND to_session IS NULL AND cancelled_at IS NULL", rusqlite::params![repo, receipt_id])? == 1)
     }
 
     fn record_not_worth(&self, repo: &str, candidate_id: &str, sources_digest: &str) -> Result<()> {
@@ -1971,6 +2025,36 @@ mod tests {
         assert_eq!(store.not_worth("repo-b").unwrap(), vec![("m3-4".to_string(), "d9".to_string())]);
     }
 
+    fn handoff(receipt_id: i64, from: &str) -> crate::Handoff {
+        crate::Handoff { receipt_id, from_session: from.into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: Some("quota".into()), llm_fields: false, created_at: String::new(), cancelled: false }
+    }
+
+    #[test]
+    fn a_handoff_binds_once_cancels_only_unbound_and_an_unbound_one_expires() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        store.record_handoff("repo-a", &handoff(7, "s1")).unwrap();
+        assert_eq!(store.open_handoff_from("repo-a", "s1").unwrap().map(|h| h.receipt_id), Some(7), "unbound and fresh: open");
+        assert!(store.open_handoff_from("repo-b", "s1").unwrap().is_none(), "scoped by repo");
+        assert!(store.bind_handoff("repo-a", 7, "s2").unwrap());
+        assert!(!store.bind_handoff("repo-a", 7, "s3").unwrap(), "binds once");
+        assert!(!store.cancel_handoff("repo-a", 7).unwrap(), "a bound handoff can't be cancelled");
+        assert_eq!(store.open_handoff_from("repo-a", "s1").unwrap().and_then(|h| h.to_session), Some("s2".into()), "bound: open for good");
+        assert_eq!(store.handoffs("repo-a", Some("s2")).unwrap().len(), 1, "the incoming side sees it");
+        assert!(store.open_handoff_from("repo-a", "s2").unwrap().is_none(), "the incoming session isn't refused");
+
+        store.record_handoff("repo-a", &handoff(8, "s4")).unwrap();
+        assert!(store.cancel_handoff("repo-a", 8).unwrap());
+        assert!(store.open_handoff_from("repo-a", "s4").unwrap().is_none(), "cancelled: closed");
+        assert!(!store.bind_handoff("repo-a", 8, "s5").unwrap(), "a cancelled receipt doesn't bind");
+        assert!(store.handoffs("repo-a", Some("s4")).unwrap()[0].cancelled);
+
+        store.record_handoff("repo-a", &handoff(9, "s6")).unwrap();
+        store.conn.execute("UPDATE session_handoffs SET created_at = datetime('now', '-25 hours') WHERE receipt_id = 9", []).unwrap();
+        assert!(store.open_handoff_from("repo-a", "s6").unwrap().is_none(), "expired: closed");
+        assert!(!store.bind_handoff("repo-a", 9, "s7").unwrap(), "an expired receipt doesn't bind");
+        assert_eq!(store.handoffs("repo-a", None).unwrap().iter().map(|h| h.receipt_id).collect::<Vec<_>>(), vec![9, 7, 8], "oldest first: 9 was backdated");
+    }
+
     #[test]
     fn a_hook_reply_key_is_claimed_once_answered_once_and_released_on_failure() {
         use crate::HookClaim;
@@ -1992,8 +2076,8 @@ mod tests {
     fn a_status_class_from_before_the_rename_becomes_progress() {
         let mut conn = Connection::open_in_memory().unwrap();
         // Every migration up to the rename; milestone 4's three, milestone
-        // 5's one, H1's one and H3's one came after it.
-        migrations().to_version(&mut conn, MIGRATIONS_SLICE.len() - 7).unwrap();
+        // 5's one, H1's one, H3's one and H4's one came after it.
+        migrations().to_version(&mut conn, MIGRATIONS_SLICE.len() - 8).unwrap();
         conn.execute("INSERT INTO nodes (kind, repo, name, memory_class) VALUES ('note', 'repo-a', 'old', 'status')", []).unwrap();
         migrations().to_latest(&mut conn).unwrap();
         let class: String = conn.query_row("SELECT memory_class FROM nodes", [], |r| r.get(0)).unwrap();
@@ -2005,7 +2089,10 @@ mod tests {
     #[test]
     fn a_database_from_before_memory_classes_reads_every_node_as_durable() {
         let mut conn = Connection::open_in_memory().unwrap();
-        migrations().to_version(&mut conn, MIGRATIONS_SLICE.len() - 2).unwrap();
+        // Step 22 adds the class columns; counting from the end went stale as
+        // steps were appended.
+        migrations().to_version(&mut conn, 21).unwrap();
+        assert!(conn.prepare("SELECT memory_class FROM nodes").is_err(), "no class column yet");
         conn.execute("INSERT INTO nodes (kind, repo, name) VALUES ('gotcha', 'repo-a', 'old')", []).unwrap();
         migrations().to_latest(&mut conn).unwrap();
         let (class, until): (String, Option<String>) = conn.query_row("SELECT memory_class, class_until FROM nodes", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();

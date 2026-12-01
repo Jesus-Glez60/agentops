@@ -565,6 +565,16 @@ mod tests {
         assert!(seed[0].render().contains("matched \"remote\", \"hooks\""), "{}", seed[0].render());
     }
 
+    /// A handoff's frozen session guide (H4) is a `ToolOutput` node: it
+    /// reaches the incoming session through its receipt, never through recall.
+    #[test]
+    fn a_handoff_guide_is_never_recalled() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        upsert_node(&store, NewNode { kind: NodeKind::ToolOutput, repo: "r".into(), path: Some("handoff:s1".into()), name: Some("handoff".into()), container: None, start_line: None, end_line: None, content: Some("Task: migrate the zeppelin ledger".into()) }).unwrap();
+        assert!(recall_seed(&store, "r", "zeppelin ledger", 8, &HashSet::new()).unwrap().is_empty());
+        assert_eq!(store.count_lexical("r", "zeppelin", RECALL_KINDS).unwrap(), 0);
+    }
+
     #[test]
     fn a_match_on_a_rare_word_outranks_matches_on_common_words_only() {
         let store = SqliteGraphStore::open_in_memory().unwrap();

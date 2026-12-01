@@ -158,6 +158,7 @@ impl PostgresGraphStore {
             client.execute("DELETE FROM consolidation_proposals WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM consolidation_not_worth WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM hook_replies WHERE repo = $1", &[&repo]).await?;
+            client.execute("DELETE FROM session_handoffs WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM session_usage WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM llm_usage WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM session_report WHERE repo = $1", &[&repo]).await?;
@@ -354,6 +355,12 @@ fn row_to_scan_history(row: &tokio_postgres::Row) -> ScanHistory {
 }
 
 const SCAN_HISTORY_COLUMNS: &str = "id, repo, started_at::text AS started_at, files_added, files_changed, files_removed, symbols_added, symbols_changed, symbols_removed, notes_added";
+
+const HANDOFF_SELECT: &str = "SELECT receipt_id, from_session, from_agent, to_agent, to_session, content_hash, reason, llm_fields, created_at::text, cancelled_at IS NOT NULL FROM session_handoffs";
+
+fn row_to_handoff(r: &tokio_postgres::Row) -> agentops_graph::Handoff {
+    agentops_graph::Handoff { receipt_id: r.get(0), from_session: r.get(1), from_agent: r.get(2), to_agent: r.get(3), to_session: r.get(4), content_hash: r.get(5), reason: r.get(6), llm_fields: r.get(7), created_at: r.get(8), cancelled: r.get(9) }
+}
 
 impl GraphStore for PostgresGraphStore {
     fn add_node(&self, node: NewNode) -> Result<i64> {
@@ -1054,6 +1061,50 @@ impl GraphStore for PostgresGraphStore {
             let client = self.pool.get().await?;
             client.execute("DELETE FROM hook_replies WHERE repo = $1 AND event_id = $2", &[&repo, &key]).await?;
             Ok(())
+        })
+    }
+
+    fn record_handoff(&self, repo: &str, h: &agentops_graph::Handoff) -> Result<()> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            client
+                .execute(
+                    "INSERT INTO session_handoffs (repo, receipt_id, from_session, from_agent, to_agent, content_hash, reason, llm_fields) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    &[&repo, &h.receipt_id, &h.from_session, &h.from_agent, &h.to_agent, &h.content_hash, &h.reason, &h.llm_fields],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn handoffs(&self, repo: &str, session: Option<&str>) -> Result<Vec<agentops_graph::Handoff>> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            let rows = client.query(&format!("{HANDOFF_SELECT} WHERE repo = $1 AND ($2::text IS NULL OR from_session = $2 OR to_session = $2) ORDER BY created_at, receipt_id"), &[&repo, &session]).await?;
+            Ok(rows.iter().map(row_to_handoff).collect())
+        })
+    }
+
+    fn open_handoff_from(&self, repo: &str, session: &str) -> Result<Option<agentops_graph::Handoff>> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            let sql = format!("{HANDOFF_SELECT} WHERE repo = $1 AND from_session = $2 AND cancelled_at IS NULL AND (to_session IS NOT NULL OR created_at > now() - interval '{} hours') ORDER BY created_at DESC, receipt_id DESC LIMIT 1", agentops_graph::HANDOFF_TTL_HOURS);
+            Ok(client.query_opt(&sql, &[&repo, &session]).await?.as_ref().map(row_to_handoff))
+        })
+    }
+
+    fn bind_handoff(&self, repo: &str, receipt_id: i64, to_session: &str) -> Result<bool> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            let sql = format!("UPDATE session_handoffs SET to_session = $3 WHERE repo = $1 AND receipt_id = $2 AND to_session IS NULL AND cancelled_at IS NULL AND created_at > now() - interval '{} hours'", agentops_graph::HANDOFF_TTL_HOURS);
+            Ok(client.execute(&sql, &[&repo, &receipt_id, &to_session]).await? == 1)
+        })
+    }
+
+    fn cancel_handoff(&self, repo: &str, receipt_id: i64) -> Result<bool> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            Ok(client.execute("UPDATE session_handoffs SET cancelled_at = now() WHERE repo = $1 AND receipt_id = $2 AND to_session IS NULL AND cancelled_at IS NULL", &[&repo, &receipt_id]).await? == 1)
         })
     }
 
@@ -2153,6 +2204,27 @@ mod tests {
         assert_eq!(store.not_worth(&repo).unwrap(), vec![("m3-4".to_string(), "d2".to_string())], "a re-judge replaces the digest");
         store.wipe_repo(&repo).unwrap();
         assert!(store.not_worth(&repo).unwrap().is_empty(), "wipe_repo clears them");
+    }
+
+    #[test]
+    fn handoffs_round_trip_on_postgres() {
+        let store = require_store!();
+        let repo = format!("pg-repo-handoffs-{}", std::process::id());
+        let h = |id: i64, from: &str| agentops_graph::Handoff { receipt_id: id, from_session: from.into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: None, llm_fields: true, created_at: String::new(), cancelled: false };
+        store.record_handoff(&repo, &h(7, "s1")).unwrap();
+        store.record_handoff(&repo, &h(8, "s3")).unwrap();
+        let open = store.open_handoff_from(&repo, "s1").unwrap().map(|h| (h.receipt_id, h.llm_fields));
+        let (bound, again) = (store.bind_handoff(&repo, 7, "s2").unwrap(), store.bind_handoff(&repo, 7, "s9").unwrap());
+        let cancelled = (store.cancel_handoff(&repo, 8).unwrap(), store.cancel_handoff(&repo, 7).unwrap());
+        let closed = store.open_handoff_from(&repo, "s3").unwrap();
+        let received = store.handoffs(&repo, Some("s2")).unwrap();
+        store.wipe_repo(&repo).unwrap();
+        assert_eq!(open, Some((7, true)));
+        assert_eq!((bound, again), (true, false), "binds once");
+        assert_eq!(cancelled, (true, false), "only an unbound one cancels");
+        assert!(closed.is_none());
+        assert_eq!(received.iter().map(|h| h.to_session.clone()).collect::<Vec<_>>(), vec![Some("s2".to_string())]);
+        assert!(store.handoffs(&repo, None).unwrap().is_empty(), "wipe_repo clears them");
     }
 
     #[test]
