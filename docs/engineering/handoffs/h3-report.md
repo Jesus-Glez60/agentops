@@ -64,6 +64,8 @@ All tests in this report ran on thedamnserver through `agentops-test-remote`, no
 
 Restoring e09 means making the PM2-logs gotcha outrank a stale-port note for this error. That's recall-quality work outside H3, recorded here instead of being tuned in. Gotcha 244815 already treats a one-case swing on this eval as no change.
 
+**Gate re-baselined to 5/20 (decided with the author, after the wrap review).** The wrap asked for a rerun of the H2 build against today's graph. That isn't possible without touching production: `--remote` is scored by the deployed server, and a local run of `01e741e` against today's graph means pointing an old binary at production Postgres, where work recall writes `recall_shown` rows. The rerun was skipped. The evidence stands on the code: `git diff 01e741e..3e5e590` is still empty for `agentops-retrieval`, `work_recall.rs` and `graph/similarity.rs`. From H4 on, the work eval gate is **5/20 or better in 3 runs**, until e09 is restored.
+
 **Unverified:** whether 469870 was written before or after H2's last eval run at 04:04 UTC.
 
 ## 4. Gaps
