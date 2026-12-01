@@ -67,6 +67,10 @@ pub struct RecallStats {
     /// Follows in ordinary sessions only, per source.
     #[serde(default)]
     pub ordinary_followed: BTreeMap<String, usize>,
+    /// Prompts that got no recall because they had nothing to recall on
+    /// (H2's `recall_skipped`), per reason (`ack`, `slash_command`).
+    #[serde(default)]
+    pub skipped_by_reason: BTreeMap<String, usize>,
 }
 
 /// The sessions of `repo` that touched `META_PATHS`.
@@ -120,6 +124,12 @@ pub fn recall_stats(store: &dyn GraphStore, repo: &str, since: Option<&str>) -> 
         cells.entry((source, class_of(id)?)).or_default().1.insert((e.session_id.clone(), context, id));
         follow_sessions.insert(e.session_id.clone());
     }
+    let mut skipped_by_reason: BTreeMap<String, usize> = BTreeMap::new();
+    for e in store.session_events_for_repo(repo, Some(crate::hooks::RECALL_SKIPPED))? {
+        if real(&e.session_id) && since.is_none_or(|s| e.created_at.as_str() >= s) {
+            *skipped_by_reason.entry(e.description).or_default() += 1;
+        }
+    }
     let meta = meta_sessions(store, repo)?;
     let mut ordinary_followed: BTreeMap<String, usize> = BTreeMap::new();
     for ((source, _), (_, f)) in &cells {
@@ -138,6 +148,7 @@ pub fn recall_stats(store: &dyn GraphStore, repo: &str, since: Option<&str>) -> 
         sessions_meta,
         sessions_ordinary: sessions.len() - sessions_meta,
         ordinary_followed,
+        skipped_by_reason,
         rows,
     })
 }
@@ -156,6 +167,11 @@ pub fn render(stats: &RecallStats) -> String {
     let ordinary: usize = stats.ordinary_followed.values().sum();
     let by_source = stats.ordinary_followed.iter().map(|(s, n)| format!("{s} {n}")).collect::<Vec<_>>().join(", ");
     out += &format!("Sessions: {} ordinary, {} meta (touched AgentOps' memory or recall code). Ordinary follows: {ordinary}{}.\n", stats.sessions_ordinary, stats.sessions_meta, if by_source.is_empty() { String::new() } else { format!(" ({by_source})") });
+    let skipped: usize = stats.skipped_by_reason.values().sum();
+    if skipped > 0 {
+        let by_reason = stats.skipped_by_reason.iter().map(|(r, n)| format!("{r} {n}")).collect::<Vec<_>>().join(", ");
+        out += &format!("Prompts with nothing to recall on, skipped: {skipped} ({by_reason}).\n");
+    }
     out
 }
 
@@ -171,6 +187,18 @@ mod tests {
     fn follow(store: &SqliteGraphStore, session: &str, id: i64, source: &str, agent: Option<&str>) {
         let context = agent.unwrap_or("main#0");
         store.record_session_event_in("r", session, "mcp__agentops__fetch_content", &format!("id {id} source {source} context {context}"), Some(id), MEMORY_FOLLOWED, agent).unwrap();
+    }
+
+    #[test]
+    fn counts_skipped_prompts_per_reason_without_eval_sessions() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        for (session, reason) in [("s1", "ack"), ("s1", "ack"), ("s2", "slash_command"), ("recall-eval-1", "ack")] {
+            store.record_session_event("r", session, crate::hooks::PROMPT_TOOL, reason, None, crate::hooks::RECALL_SKIPPED).unwrap();
+        }
+        let stats = recall_stats(&store, "r", None).unwrap();
+        assert_eq!(stats.skipped_by_reason, BTreeMap::from([("ack".to_string(), 2), ("slash_command".to_string(), 1)]));
+        assert!(render(&stats).contains("skipped: 3 (ack 2, slash_command 1)"), "{}", render(&stats));
+        assert!(recall_stats(&store, "r", Some("9999-01-01")).unwrap().skipped_by_reason.is_empty());
     }
 
     #[test]

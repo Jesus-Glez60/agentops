@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 
 pub mod recall;
+pub mod trivial;
 pub mod words;
 pub mod work_recall;
 pub use recall::{recall_lexical_with, recall_scored_with, recall_seed, recall_seed_with, RecallPointer, DENSE_MIN_SCORE, DENSE_TIMEOUT_MS, DENSE_WINDOW, HOP_FACTOR, RECALL_KINDS};

@@ -852,6 +852,7 @@ fn tool_add_note(args: &Value) -> anyhow::Result<String> {
         crate::notes::AddMode::Write
     };
     let result = crate::notes::add_note_with(Path::new(path_str), title, body, note_type, &tags, explicit_notes_path.as_deref(), get_bool(args, "with_embeddings"), mode)?;
+    let title = result.title.as_str();
     let type_str = match result.note_type {
         agentops_notes::NoteType::Gotcha => "gotcha",
         agentops_notes::NoteType::Decision => "decision",
@@ -872,7 +873,8 @@ fn tool_add_note(args: &Value) -> anyhow::Result<String> {
         maybe_record_session_event(Path::new(path_str), args, "add_note", &format!("added {type_str} note: {title}"), None, event_kind)?;
     }
     let text = if result.written {
-        format!("Wrote {} ({type_str}) and ingested it ({} edge(s) to related symbols, {} reinforced).", result.file_path.display(), result.edges_written, result.edges_reinforced)
+        let masked = if result.redacted > 0 { format!(" {} secret(s) were redacted before writing.", result.redacted) } else { String::new() };
+        format!("Wrote {} ({type_str}) and ingested it ({} edge(s) to related symbols, {} reinforced).{masked}", result.file_path.display(), result.edges_written, result.edges_reinforced)
     } else if let Some((id, score)) = result.duplicate_of.filter(|_| mode != crate::notes::AddMode::DryRun) {
         format!("Not written: it nearly copies node {id} (cosine {score:.3}), whose similarity edges were reinforced instead.")
     } else {
@@ -885,6 +887,7 @@ fn tool_add_note(args: &Value) -> anyhow::Result<String> {
         "node_id": result.node_id,
         "written": result.written,
         "already_exists": result.already_exists,
+        "redacted": result.redacted,
         "duplicate_of": result.duplicate_of.map(|(id, score)| json!({ "node_id": id, "score": score })),
         "similar_to": result.similar_to.iter().map(|(id, score)| json!({ "node_id": id, "score": score })).collect::<Vec<_>>(),
     });

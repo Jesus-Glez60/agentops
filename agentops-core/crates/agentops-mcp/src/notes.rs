@@ -14,6 +14,12 @@ use crate::scan::repo_name;
 
 pub struct AddNoteResult {
     pub file_path: PathBuf,
+    /// The title as stored: the caller's, with any secret redacted. Callers
+    /// echo this one, never their own argument.
+    pub title: String,
+    /// Secrets `agentops_security::redact` replaced in the title and body
+    /// before anything was written (H2): the note is kept, masked.
+    pub redacted: usize,
     pub note_type: agentops_notes::NoteType,
     pub edges_written: usize,
     pub edges_reinforced: usize,
@@ -87,7 +93,8 @@ pub fn slug(title: &str) -> String {
 /// holds the new key, or a different file already sits at the new path.
 /// Returns false when the note already has this title.
 pub fn retitle_note(store: &dyn agentops_graph::GraphStore, repo: &str, notes_dir: &Path, node_id: i64, title: &str) -> Result<bool> {
-    let title = title.trim();
+    let title = agentops_security::redact(title.trim()).text;
+    let title = title.as_str();
     anyhow::ensure!(!title.is_empty(), "a note's title can't be empty");
     let node = store.get_node(repo, node_id)?.ok_or_else(|| anyhow::anyhow!("no node {node_id}"))?;
     anyhow::ensure!(agentops_graph::similarity::MEMORY_KINDS.contains(&node.kind), "only gotchas, decisions and notes are retitled, not a {}", node.kind.as_db_str());
@@ -126,6 +133,11 @@ pub fn add_note_with(repo_path: &Path, title: &str, body: &str, note_type: Optio
     let repo = repo_name(repo_path);
     let classifier = agentops_notes::HeuristicClassifier;
     let matcher = agentops_notes::WordBoundaryMatcher::default();
+    // Masked before anything reads them: the slug, the file, the graph and
+    // the embedding only ever see the redacted text.
+    let (title, body) = (agentops_security::redact(title), agentops_security::redact(body));
+    let redacted = title.redacted_count + body.redacted_count;
+    let (title, body) = (title.text.as_str(), body.text.as_str());
 
     let note_type = match note_type {
         Some(t) => t,
@@ -151,7 +163,7 @@ pub fn add_note_with(repo_path: &Path, title: &str, body: &str, note_type: Optio
         }
         _ => (None, Vec::new()),
     };
-    let unwritten = |similar_to: Vec<(i64, f32)>| AddNoteResult { file_path: file_path.clone(), note_type, edges_written: 0, edges_reinforced: 0, node_id: existing, written: false, already_exists: existing.is_some(), duplicate_of, similar_to };
+    let unwritten = |similar_to: Vec<(i64, f32)>| AddNoteResult { file_path: file_path.clone(), title: title.to_string(), redacted, note_type, edges_written: 0, edges_reinforced: 0, node_id: existing, written: false, already_exists: existing.is_some(), duplicate_of, similar_to };
     if mode == AddMode::DryRun {
         return Ok(unwritten(similar_to));
     }
@@ -194,7 +206,7 @@ pub fn add_note_with(repo_path: &Path, title: &str, body: &str, note_type: Optio
         similar_to = agentops_graph::similarity::link_similar(store.as_ref(), &repo, id)?.linked;
     }
 
-    Ok(AddNoteResult { file_path, note_type, edges_written: summary.edges_written, edges_reinforced: summary.edges_reinforced, node_id, written: true, already_exists: existing.is_some(), duplicate_of, similar_to })
+    Ok(AddNoteResult { file_path, title: title.to_string(), redacted, note_type, edges_written: summary.edges_written, edges_reinforced: summary.edges_reinforced, node_id, written: true, already_exists: existing.is_some(), duplicate_of, similar_to })
 }
 
 /// Sets a just-written note's class (ADR 0054): the caller's `explicit`
@@ -363,6 +375,28 @@ mod tests {
         let gotchas = agentops_graph::GraphStore::nodes_by_kind(&store, &repo, agentops_graph::NodeKind::Gotcha).unwrap();
         assert_eq!(gotchas.len(), 1);
         assert_eq!(gotchas[0].name.as_deref(), Some("Token bug"));
+    }
+
+    #[test]
+    fn add_note_redacts_a_secret_in_the_title_and_body_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::scan::scan_and_persist(dir.path(), false).unwrap();
+        let key = "AKIAABCDEFGHIJKLMNOP";
+        let result = add_note(dir.path(), &format!("Deploy key {key}"), &format!("The deploy uses {key} from the vault."), Some(agentops_notes::NoteType::Knowledge), &[], None, false).unwrap();
+        assert_eq!((result.redacted, result.title.as_str()), (2, "Deploy key [REDACTED:aws-access-key-id]"));
+        let file = std::fs::read_to_string(&result.file_path).unwrap();
+        assert!(!file.contains(key) && file.contains("uses [REDACTED:aws-access-key-id] from"), "{file}");
+        assert!(!result.file_path.to_string_lossy().to_lowercase().contains(&key.to_lowercase()), "the slug comes from the masked title: {}", result.file_path.display());
+        let store = SqliteGraphStore::open(&graph_db_path(dir.path())).unwrap();
+        let node = agentops_graph::GraphStore::get_node(&store, &repo_name(dir.path()), result.node_id.unwrap()).unwrap().unwrap();
+        assert!(!node.content.unwrap_or_default().contains(key) && !node.name.unwrap_or_default().contains(key));
+
+        let clean = add_note(dir.path(), "Plain note", "Nothing secret here.", None, &[], None, false).unwrap();
+        assert_eq!(clean.redacted, 0);
+        let notes_dir = agentops_notes::resolve_notes_path(dir.path(), None);
+        assert!(retitle_note(&store, &repo_name(dir.path()), &notes_dir, clean.node_id.unwrap(), &format!("Plain note {key}")).unwrap());
+        let renamed = agentops_graph::GraphStore::get_node(&store, &repo_name(dir.path()), clean.node_id.unwrap()).unwrap().unwrap();
+        assert_eq!(renamed.name.as_deref(), Some("Plain note [REDACTED:aws-access-key-id]"));
     }
 
     #[test]

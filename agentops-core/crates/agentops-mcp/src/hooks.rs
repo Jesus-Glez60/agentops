@@ -539,6 +539,9 @@ pub const PLAN_PROMPT_TOOL: &str = "user_prompt:plan";
 /// `event_kind` recording which node ids a hook already showed this
 /// session, so recall never repeats itself (description: `ids 1,2,3`).
 pub const RECALL_INJECTED: &str = "recall_injected";
+/// `event_kind` for a prompt that got no recall because it had nothing to
+/// recall on (H2; description: the `TrivialReason`, e.g. `ack`).
+pub const RECALL_SKIPPED: &str = "recall_skipped";
 
 /// The task-start flow directive (`prompts/shared/plan-flow.md`), compiled in.
 fn plan_flow_directive(agentops_path: &str) -> String {
@@ -681,11 +684,36 @@ fn user_prompt_submit(store: &dyn GraphStore, repo: &str, personal: Option<&str>
     let session_id = session_id(payload);
     let plan_mode = payload.get("permission_mode").and_then(|v| v.as_str()) == Some("plan");
     let events = store.session_events(repo, session_id)?;
-    let continuing_episode = events.iter().rev().find(|e| e.event_kind == "user_intent").is_some_and(|e| e.tool_name == PLAN_PROMPT_TOOL);
+    // A skipped prompt carries its mode too, so "ok" after leaving plan mode
+    // still ends the planning episode.
+    let continuing_episode = events.iter().rev().find(|e| e.event_kind == "user_intent" || e.event_kind == RECALL_SKIPPED).is_some_and(|e| e.tool_name == PLAN_PROMPT_TOOL);
+    let prompt_tool = if plan_mode { PLAN_PROMPT_TOOL } else { PROMPT_TOOL };
+
+    // "ok", "sigue", "/compact": pins and the plan-flow text still go out,
+    // but no recall, no work cue, and no `user_intent` -- so it never becomes
+    // the session's `last_prompt` that seeds subagents and the guide.
+    if let Some(reason) = agentops_retrieval::trivial::is_trivial_prompt(prompt) {
+        store.record_session_event(repo, session_id, prompt_tool, reason.as_str(), None, RECALL_SKIPPED)?;
+        let mut parts = Vec::new();
+        let pinned = crate::session_guide::build_pinned_context(store, repo, personal)?;
+        if !pinned.is_empty() {
+            parts.push(pinned);
+        }
+        if plan_mode && continuing_episode {
+            parts.push(PLAN_FLOW_REMINDER.to_string());
+        } else if plan_mode {
+            parts.push(plan_flow_directive(agentops_path(payload, repo)));
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let context = cap(&parts.join("\n\n"), PLAN_FLOW_BUDGET + crate::budget::PIN_BUDGET, 0).text;
+        return Ok(Some(hook_output("UserPromptSubmit", Some(&context), None)));
+    }
 
     let capped = cap(prompt, DEFAULT_CHAR_BUDGET, 0);
     let redacted = agentops_security::redact(&capped.text);
-    store.record_session_event(repo, session_id, if plan_mode { PLAN_PROMPT_TOOL } else { PROMPT_TOOL }, &redacted.text, None, "user_intent")?;
+    store.record_session_event(repo, session_id, prompt_tool, &redacted.text, None, "user_intent")?;
 
     let mut parts = Vec::new();
     let pinned = crate::session_guide::build_pinned_context(store, repo, personal)?;
@@ -1560,6 +1588,33 @@ mod tests {
         prompt(store.as_ref(), &repo, "second, planned", "plan");
         handle(store.as_ref(), &repo, "userpromptsubmit", &json!({ "prompt": "<task-notification>x", "session_id": "s" })).unwrap();
         assert_eq!(last_prompt(store.as_ref(), &repo, "s").unwrap().as_deref(), Some("second, planned"));
+    }
+
+    #[test]
+    fn a_trivial_prompt_gets_pins_but_no_recall_and_never_becomes_the_last_prompt() {
+        let (_dir, store, repo) = store();
+        let pin = gotcha(store.as_ref(), &repo, "Always run tests on the server", "rule");
+        store.set_curation(&repo, pin, agentops_graph::NodeProminence::Pinned, None).unwrap();
+        let ok_id = gotcha(store.as_ref(), &repo, "ok responses from the hosted api", "an ok status can still carry an error body");
+        prompt(store.as_ref(), &repo, "why do hooks ignore the server", "default");
+        let before = store.session_events(&repo, "s").unwrap();
+
+        let out = prompt(store.as_ref(), &repo, "Ok, gracias", "default");
+        assert!(out.starts_with("## Pinned") && !out.contains(&format!("(id {ok_id})")), "pins only, no seed: {out}");
+        let added: Vec<_> = store.session_events(&repo, "s").unwrap().into_iter().skip(before.len()).collect();
+        assert_eq!(added.iter().map(|e| (e.event_kind.as_str(), e.description.as_str())).collect::<Vec<_>>(), vec![(RECALL_SKIPPED, "ack")], "no user_intent, work cue or injection: {added:?}");
+        assert_eq!(last_prompt(store.as_ref(), &repo, "s").unwrap().as_deref(), Some("why do hooks ignore the server"));
+        assert!(prompt(store.as_ref(), &repo, "/compact", "default").starts_with("## Pinned"));
+    }
+
+    #[test]
+    fn a_trivial_prompt_in_plan_mode_keeps_the_flow_and_ends_an_episode_when_back_in_default() {
+        let (_dir, store, repo) = store();
+        prompt(store.as_ref(), &repo, "plan the hooks work", "plan");
+        assert_eq!(prompt(store.as_ref(), &repo, "sigue", "plan"), PLAN_FLOW_REMINDER, "mid-episode, a trivial prompt still gets the reminder");
+        prompt(store.as_ref(), &repo, "ok", "default");
+        assert!(prompt(store.as_ref(), &repo, "plan the router next", "plan").contains("AgentOps task-start flow"), "\"ok\" outside plan mode ended the episode");
+        assert!(prompt(store.as_ref(), &repo, "dale", "default").is_empty(), "no pins and no recall: nothing to inject");
     }
 
     #[test]
