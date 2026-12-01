@@ -679,8 +679,29 @@ pub(crate) async fn hook_event_json(State(state): State<AppState>, user: Option<
         // store: on SQLite they live in their own checkout's graph.db, and
         // this one store would read and write the work repo's file instead.
         let personal = user_id.filter(|_| state.pg_store.is_some()).and_then(|uid| crate::personal::personal_path(&state, uid, false).ok().flatten()).map(|p| agentops_mcp::repo_name(&p));
-        let output = agentops_mcp::hooks::handle_with_personal(store.as_ref(), &repo, personal.as_deref(), &event, &payload, Some(&SERVER_EMBEDDER))?;
-        Ok(Some(agentops_mcp::hooks::with_protocol_warning(&event, &payload, output)))
+        // A retry of an event this server has seen (H3) runs nothing: it
+        // gets the first call's reply, or none while that call still runs.
+        let key = payload.get(agentops_mcp::hooks::EVENT_ID_FIELD).and_then(Value::as_str).filter(|k| !k.is_empty());
+        if let Some(key) = key {
+            match store.claim_hook_reply(&repo, key)? {
+                agentops_graph::HookClaim::New => {}
+                agentops_graph::HookClaim::Pending => return Ok(Some(None)),
+                agentops_graph::HookClaim::Done(output) => return Ok(Some(output.and_then(|o| serde_json::from_str(&o).ok()))),
+            }
+        }
+        let output = match agentops_mcp::hooks::handle_with_personal(store.as_ref(), &repo, personal.as_deref(), event, &payload, Some(&SERVER_EMBEDDER)) {
+            Ok(output) => agentops_mcp::hooks::with_protocol_warning(event, &payload, output),
+            Err(e) => {
+                if let Some(key) = key {
+                    store.release_hook_reply(&repo, key)?;
+                }
+                return Err(e);
+            }
+        };
+        if let Some(key) = key {
+            store.finish_hook_reply(&repo, key, output.as_ref().map(Value::to_string).as_deref())?;
+        }
+        Ok(Some(output))
     })
     .await;
 
@@ -1751,6 +1772,48 @@ mod tests {
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND, "session end is client-only: no store handler");
         let resp = app.oneshot(post("userpromptsubmit", &other_token, json!({ "session_id": "s1", "prompt": "x" }))).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND, "another tenant must never reach the owner's store");
+    }
+
+    #[tokio::test]
+    async fn a_hook_event_retried_with_its_key_runs_once_and_a_failed_one_can_be_retried() {
+        let (store, secrets) = test_state();
+        let checkouts_dir = tempfile::tempdir().unwrap();
+        let accounts = agentops_accounts::AccountStore::open_in_memory().unwrap();
+        let (owner, token) = signup(&accounts, "owner@example.com");
+        let teams = agentops_teams::TeamStore::open_in_memory().unwrap();
+        teams.add_member(&owner.tenant, owner.id, "admin").unwrap();
+        let connection_id = seed_active_indexed_connection(checkouts_dir.path(), &store, secrets.as_ref(), &owner.tenant, "widgets");
+        let app = crate::build_router(store, secrets, None, None, None, std::path::PathBuf::from("unused-docbrain-dir"), Some(accounts), Some(teams), agentops_repo_access::indexing_store::IndexingStore::open_in_memory().unwrap(), checkouts_dir.path().to_path_buf(), None);
+        let post = |event: &str, payload: Value| {
+            let req = Request::builder().method("POST").uri(format!("/repos/{connection_id}/hooks/{event}")).header("authorization", format!("Bearer {token}")).header("content-type", "application/json").body(Body::from(payload.to_string())).unwrap();
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                (resp.status(), body_json(resp).await)
+            }
+        };
+        let path = crate::indexing::checkout_path(checkouts_dir.path(), &owner.tenant, &connection_id);
+        let graph = agentops_mcp::open_store(&path).unwrap();
+        let repo = agentops_mcp::repo_name(&path);
+        let prompts = |session: &str| graph.session_events(&repo, session).unwrap().iter().filter(|e| e.event_kind == "user_intent").count();
+
+        let prompt = json!({ "session_id": "s1", "prompt": "fix the login bug", "event_id": "k1" });
+        let (status, first) = post("userpromptsubmit", prompt.clone()).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{first:?}");
+        let (_, retried) = post("userpromptsubmit", prompt).await;
+        assert_eq!(retried, first, "the retry gets the first call's reply");
+        assert_eq!(prompts("s1"), 1, "and nothing is recorded twice");
+
+        // A retry that arrives while the first call still runs gets no context.
+        assert_eq!(graph.claim_hook_reply(&repo, "k2").unwrap(), agentops_graph::HookClaim::New);
+        let (_, pending) = post("userpromptsubmit", json!({ "session_id": "s2", "prompt": "fix the login bug", "event_id": "k2" })).await;
+        assert_eq!(pending, json!({ "output": null }));
+        assert_eq!(prompts("s2"), 0);
+
+        // A failed event frees its key, so the retry runs.
+        let (status, _) = post("posttooluse", json!({ "session_id": "s3", "event_id": "k3" })).await;
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR, "no tool_name: the handler fails");
+        assert_eq!(graph.claim_hook_reply(&repo, "k3").unwrap(), agentops_graph::HookClaim::New, "the failed call released its key");
     }
 
     #[tokio::test]

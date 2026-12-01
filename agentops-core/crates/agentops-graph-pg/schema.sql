@@ -407,3 +407,14 @@ CREATE TABLE IF NOT EXISTS consolidation_not_worth (
     created_at     TEXT NOT NULL DEFAULT (now()::text),
     PRIMARY KEY (repo, candidate_id)
 );
+
+-- H3: hook events' idempotency keys, so a retried POST runs once. Pruned
+-- after a day; never migrated. CREATE only (gotcha 382829: no ALTER here).
+CREATE TABLE IF NOT EXISTS hook_replies (
+    repo       TEXT NOT NULL,
+    event_id   TEXT NOT NULL,
+    state      TEXT NOT NULL CHECK (state IN ('pending', 'done')),
+    output     TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (repo, event_id)
+);

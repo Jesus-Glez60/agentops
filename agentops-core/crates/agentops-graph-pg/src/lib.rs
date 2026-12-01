@@ -157,6 +157,7 @@ impl PostgresGraphStore {
             client.execute("DELETE FROM recall_shown WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM consolidation_proposals WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM consolidation_not_worth WHERE repo = $1", &[&repo]).await?;
+            client.execute("DELETE FROM hook_replies WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM session_usage WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM llm_usage WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM session_report WHERE repo = $1", &[&repo]).await?;
@@ -1023,6 +1024,35 @@ impl GraphStore for PostgresGraphStore {
                     &[&repo, &candidate_id, &sources_digest],
                 )
                 .await?;
+            Ok(())
+        })
+    }
+
+    fn claim_hook_reply(&self, repo: &str, key: &str) -> Result<agentops_graph::HookClaim> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            client.execute("DELETE FROM hook_replies WHERE created_at < now() - interval '1 day'", &[]).await?;
+            if client.execute("INSERT INTO hook_replies (repo, event_id, state) VALUES ($1, $2, 'pending') ON CONFLICT DO NOTHING", &[&repo, &key]).await? == 1 {
+                return Ok(agentops_graph::HookClaim::New);
+            }
+            let row = client.query_one("SELECT state, output FROM hook_replies WHERE repo = $1 AND event_id = $2", &[&repo, &key]).await?;
+            let state: String = row.get(0);
+            Ok(if state == "done" { agentops_graph::HookClaim::Done(row.get(1)) } else { agentops_graph::HookClaim::Pending })
+        })
+    }
+
+    fn finish_hook_reply(&self, repo: &str, key: &str, output: Option<&str>) -> Result<()> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            client.execute("UPDATE hook_replies SET state = 'done', output = $1 WHERE repo = $2 AND event_id = $3", &[&output, &repo, &key]).await?;
+            Ok(())
+        })
+    }
+
+    fn release_hook_reply(&self, repo: &str, key: &str) -> Result<()> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            client.execute("DELETE FROM hook_replies WHERE repo = $1 AND event_id = $2", &[&repo, &key]).await?;
             Ok(())
         })
     }
@@ -2123,6 +2153,23 @@ mod tests {
         assert_eq!(store.not_worth(&repo).unwrap(), vec![("m3-4".to_string(), "d2".to_string())], "a re-judge replaces the digest");
         store.wipe_repo(&repo).unwrap();
         assert!(store.not_worth(&repo).unwrap().is_empty(), "wipe_repo clears them");
+    }
+
+    #[test]
+    fn hook_reply_keys_round_trip_on_postgres() {
+        use agentops_graph::HookClaim;
+        let store = require_store!();
+        let repo = format!("pg-repo-hook-replies-{}", std::process::id());
+        assert_eq!(store.claim_hook_reply(&repo, "k1").unwrap(), HookClaim::New);
+        assert_eq!(store.claim_hook_reply(&repo, "k1").unwrap(), HookClaim::Pending);
+        store.finish_hook_reply(&repo, "k1", Some(r#"{"x":1}"#)).unwrap();
+        assert_eq!(store.claim_hook_reply(&repo, "k1").unwrap(), HookClaim::Done(Some(r#"{"x":1}"#.into())));
+        assert_eq!(store.claim_hook_reply(&repo, "k2").unwrap(), HookClaim::New);
+        store.release_hook_reply(&repo, "k2").unwrap();
+        assert_eq!(store.claim_hook_reply(&repo, "k2").unwrap(), HookClaim::New, "a failed event's key is free again");
+        store.wipe_repo(&repo).unwrap();
+        assert_eq!(store.claim_hook_reply(&repo, "k1").unwrap(), HookClaim::New, "wipe_repo clears them");
+        store.wipe_repo(&repo).unwrap();
     }
 
     #[test]

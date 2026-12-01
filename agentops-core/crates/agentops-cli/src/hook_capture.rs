@@ -36,6 +36,11 @@ use crate::remote_marker::{read_remote_marker, RemoteMcpMarker};
 /// prompt and subagent hooks `connect` installs) is the outer bound.
 pub(crate) const REMOTE_HOOK_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The events `call_remote` retries once: the ones that carry recall. Each
+/// hook's timeout (10 s for the prompt and subagent hooks, Claude Code's
+/// default for session start) has room for two `REMOTE_HOOK_TIMEOUT`s.
+const RETRIED_EVENTS: &[&str] = &["userpromptsubmit", "sessionstart", "subagentstart"];
+
 /// Entry point for the `hook-capture` subcommand. `compress` is only ever
 /// read by the `pretooluse` branch (see `Connect`'s `--compress-commands`
 /// doc comment in `main.rs` for why this is opt-in) — every other event
@@ -178,6 +183,14 @@ fn hook_repo_root(cwd: &Path, project_dir: Option<&str>) -> PathBuf {
 /// auth `usage::push_usage_remote` uses. The payload goes up without its
 /// local paths (`cwd`, `transcript_path`): the server resolves the repo
 /// from the connection and never reads them.
+///
+/// A recall event (`RETRIED_EVENTS`) that times out or can't connect is
+/// retried once (H3): losing its reply loses the recall. The first may
+/// still be running on the server, so both carry one `event_id`: the server
+/// runs the event once per key, and a retry that arrives while the first is
+/// still running gets no context rather than a second recording. Tool
+/// events never retry: they run before or after every relevant tool call,
+/// and a hung server must not hold each one for two timeouts.
 pub(crate) fn call_remote(marker: &RemoteMcpMarker, event: &str, payload: &Value) -> Result<Option<Value>> {
     let url = format!("{}/repos/{}/hooks/{event}", marker.server_url.trim_end_matches('/'), marker.connection_id);
     let mut body = payload.clone();
@@ -186,20 +199,33 @@ pub(crate) fn call_remote(marker: &RemoteMcpMarker, event: &str, payload: &Value
         map.remove("transcript_path");
         // So the server can tell this CLI is behind it (`CLI_PROTOCOL`).
         map.insert(hooks::CLI_PROTOCOL_FIELD.into(), serde_json::json!(agentops_mcp::CLI_PROTOCOL));
+        map.insert(hooks::EVENT_ID_FIELD.into(), Value::String(event_id()));
     }
-    let mut response = ureq::post(&url)
-        .header("Authorization", &format!("Bearer {}", marker.api_key))
-        .config()
-        .http_status_as_error(false)
-        .timeout_global(Some(REMOTE_HOOK_TIMEOUT))
-        .build()
-        .send_json(&body)
-        .with_context(|| format!("calling POST {url}"))?;
+    let send = || {
+        ureq::post(&url)
+            .header("Authorization", &format!("Bearer {}", marker.api_key))
+            .config()
+            .http_status_as_error(false)
+            .timeout_global(Some(REMOTE_HOOK_TIMEOUT))
+            .build()
+            .send_json(&body)
+    };
+    let first = send();
+    let first = if first.is_err() && RETRIED_EVENTS.contains(&event) { send() } else { first };
+    let mut response = first.with_context(|| format!("calling POST {url}"))?;
     if !response.status().is_success() {
         anyhow::bail!("POST {url} returned {}", response.status());
     }
     let reply: Value = response.body_mut().read_json().with_context(|| format!("parsing POST {url} response"))?;
     Ok(reply.get("output").cloned().filter(|v| !v.is_null()))
+}
+
+/// A key unique to this hook invocation: the time, this process and a
+/// counter, so two calls never share one.
+fn event_id() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    format!("{nanos:x}-{:x}-{:x}", std::process::id(), COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
 // ---------------------------------------------------------------------
@@ -499,7 +525,9 @@ mod tests {
                 let started = std::time::Instant::now();
                 let output = process(event, false, &payload(dir.path(), extra)).unwrap();
                 assert!(output.is_none(), "{event} against {url} must emit no context");
-                assert!(started.elapsed() < REMOTE_HOOK_TIMEOUT + Duration::from_secs(1), "{event} against {url} took {:?}", started.elapsed());
+                // A recall event retries once (H3); a tool event never does.
+                let attempts = if RETRIED_EVENTS.contains(&event) { 2 } else { 1 };
+                assert!(started.elapsed() < REMOTE_HOOK_TIMEOUT * attempts + Duration::from_secs(1), "{event} against {url} took {:?}", started.elapsed());
             }
             assert!(!dir.path().join(".context").join("graph.db").exists(), "a remote-connected repo must never open the local graph");
         }
@@ -538,7 +566,7 @@ mod tests {
         // What the client adds to Claude Code's payload: its own fields, and
         // from the environment only the normalized hostname.
         let sent: std::collections::BTreeSet<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
-        let expected: std::collections::BTreeSet<&str> = ["prompt", "session_id", "hook_event_name", "agentops_path", "client_host", hooks::AGENT_FIELD, hooks::CLI_PROTOCOL_FIELD].into_iter().collect();
+        let expected: std::collections::BTreeSet<&str> = ["prompt", "session_id", "hook_event_name", "agentops_path", "client_host", hooks::AGENT_FIELD, hooks::CLI_PROTOCOL_FIELD, hooks::EVENT_ID_FIELD].into_iter().collect();
         assert_eq!(sent.difference(&expected).collect::<Vec<_>>(), Vec::<&&str>::new(), "{body}");
         assert_eq!(body["client_host"], json!(hostname().as_deref().and_then(hooks::normalize_host)), "{body}");
         assert_eq!(body[hooks::AGENT_FIELD], hooks::CLAUDE_CODE_AGENT, "the hook's agent travels with it: {body}");

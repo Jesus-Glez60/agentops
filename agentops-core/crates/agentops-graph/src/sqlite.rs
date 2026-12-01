@@ -444,6 +444,17 @@ const MIGRATIONS_SLICE: &[M<'_>] = &[
         ALTER TABLE nodes ADD COLUMN origin TEXT;
         CREATE INDEX IF NOT EXISTS idx_nodes_written_in_session ON nodes(repo, written_in_session);",
     ),
+    // H3: hook events' idempotency keys, so a retried POST runs once.
+    M::up(
+        "CREATE TABLE hook_replies (
+            repo       TEXT NOT NULL,
+            event_id   TEXT NOT NULL,
+            state      TEXT NOT NULL CHECK (state IN ('pending', 'done')),
+            output     TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (repo, event_id)
+        );",
+    ),
 ];
 
 fn migrations() -> Migrations<'static> {
@@ -1147,6 +1158,25 @@ impl GraphStore for SqliteGraphStore {
     fn set_proposal_state(&self, repo: &str, proposal_id: i64, state: &str) -> Result<()> {
         let n = self.conn.execute("UPDATE consolidation_proposals SET state = ?1 WHERE repo = ?2 AND proposal_id = ?3", rusqlite::params![state, repo, proposal_id])?;
         anyhow::ensure!(n == 1, "no proposal {proposal_id}");
+        Ok(())
+    }
+
+    fn claim_hook_reply(&self, repo: &str, key: &str) -> Result<crate::HookClaim> {
+        self.conn.execute("DELETE FROM hook_replies WHERE created_at < datetime('now', '-1 day')", [])?;
+        if self.conn.execute("INSERT INTO hook_replies (repo, event_id, state) VALUES (?1, ?2, 'pending') ON CONFLICT DO NOTHING", rusqlite::params![repo, key])? == 1 {
+            return Ok(crate::HookClaim::New);
+        }
+        let (state, output): (String, Option<String>) = self.conn.query_row("SELECT state, output FROM hook_replies WHERE repo = ?1 AND event_id = ?2", rusqlite::params![repo, key], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(if state == "done" { crate::HookClaim::Done(output) } else { crate::HookClaim::Pending })
+    }
+
+    fn finish_hook_reply(&self, repo: &str, key: &str, output: Option<&str>) -> Result<()> {
+        self.conn.execute("UPDATE hook_replies SET state = 'done', output = ?1 WHERE repo = ?2 AND event_id = ?3", rusqlite::params![output, repo, key])?;
+        Ok(())
+    }
+
+    fn release_hook_reply(&self, repo: &str, key: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM hook_replies WHERE repo = ?1 AND event_id = ?2", rusqlite::params![repo, key])?;
         Ok(())
     }
 
@@ -1941,13 +1971,29 @@ mod tests {
         assert_eq!(store.not_worth("repo-b").unwrap(), vec![("m3-4".to_string(), "d9".to_string())]);
     }
 
+    #[test]
+    fn a_hook_reply_key_is_claimed_once_answered_once_and_released_on_failure() {
+        use crate::HookClaim;
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        assert_eq!(store.claim_hook_reply("repo-a", "k1").unwrap(), HookClaim::New);
+        assert_eq!(store.claim_hook_reply("repo-a", "k1").unwrap(), HookClaim::Pending, "a retry while the first call runs");
+        assert_eq!(store.claim_hook_reply("repo-b", "k1").unwrap(), HookClaim::New, "keys are per repo");
+        store.finish_hook_reply("repo-a", "k1", Some(r#"{"x":1}"#)).unwrap();
+        assert_eq!(store.claim_hook_reply("repo-a", "k1").unwrap(), HookClaim::Done(Some(r#"{"x":1}"#.into())));
+        store.finish_hook_reply("repo-b", "k1", None).unwrap();
+        assert_eq!(store.claim_hook_reply("repo-b", "k1").unwrap(), HookClaim::Done(None), "an event with no reply");
+        assert_eq!(store.claim_hook_reply("repo-a", "k2").unwrap(), HookClaim::New);
+        store.release_hook_reply("repo-a", "k2").unwrap();
+        assert_eq!(store.claim_hook_reply("repo-a", "k2").unwrap(), HookClaim::New, "a failed event's key is free again");
+    }
+
     /// A graph.db holding the class's first name reads it as progress.
     #[test]
     fn a_status_class_from_before_the_rename_becomes_progress() {
         let mut conn = Connection::open_in_memory().unwrap();
         // Every migration up to the rename; milestone 4's three, milestone
-        // 5's one and H1's one came after it.
-        migrations().to_version(&mut conn, MIGRATIONS_SLICE.len() - 6).unwrap();
+        // 5's one, H1's one and H3's one came after it.
+        migrations().to_version(&mut conn, MIGRATIONS_SLICE.len() - 7).unwrap();
         conn.execute("INSERT INTO nodes (kind, repo, name, memory_class) VALUES ('note', 'repo-a', 'old', 'status')", []).unwrap();
         migrations().to_latest(&mut conn).unwrap();
         let class: String = conn.query_row("SELECT memory_class FROM nodes", [], |r| r.get(0)).unwrap();

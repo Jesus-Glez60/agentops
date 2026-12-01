@@ -788,6 +788,16 @@ pub const LEXICAL_TIES_MAX_FACTOR: usize = 3;
 /// an LLM wrote from `source_ids`, applied only when a person accepts it.
 /// A rejected one keeps its row, with the digest of its sources' text, so
 /// the same unchanged sources aren't proposed again.
+/// What `claim_hook_reply` found for a hook event's idempotency key (H3):
+/// a key not seen before (the caller runs the event), one whose first call
+/// is still running, or one already answered, with the reply it stored.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HookClaim {
+    New,
+    Pending,
+    Done(Option<String>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConsolidationProposal {
     pub proposal_id: i64,
@@ -1214,6 +1224,17 @@ pub trait GraphStore {
     fn record_not_worth(&self, repo: &str, candidate_id: &str, sources_digest: &str) -> Result<()>;
     /// Every "not worth" verdict of `repo`: `(candidate_id, sources_digest)`.
     fn not_worth(&self, repo: &str) -> Result<Vec<(String, String)>>;
+    /// Claims a hook event's idempotency key (H3), so a retried POST runs
+    /// the event once: `New` records the key as pending and the caller runs
+    /// the event; `Pending` and `Done` mean an earlier call has it. Keys
+    /// older than a day are pruned first. Transient: `migrate-graph` never
+    /// copies them.
+    fn claim_hook_reply(&self, repo: &str, key: &str) -> Result<HookClaim>;
+    /// Stores the reply (hook output JSON, `None` for none) for a key this
+    /// caller claimed, so a retry gets the same answer.
+    fn finish_hook_reply(&self, repo: &str, key: &str, output: Option<&str>) -> Result<()>;
+    /// Drops a claimed key whose event failed, so a retry runs it again.
+    fn release_hook_reply(&self, repo: &str, key: &str) -> Result<()>;
     /// Every event recorded for `repo` across *every* session_id, optionally
     /// filtered to one `event_kind` ("hit" or "activity") — unlike
     /// `session_events` above, not scoped to one caller-chosen session_id.
