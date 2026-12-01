@@ -209,6 +209,37 @@ pub fn add_note_with(repo_path: &Path, title: &str, body: &str, note_type: Optio
     Ok(AddNoteResult { file_path, title: title.to_string(), redacted, note_type, edges_written: summary.edges_written, edges_reinforced: summary.edges_reinforced, node_id, written: true, already_exists: existing.is_some(), duplicate_of, similar_to })
 }
 
+/// The tag a MEMORY.md import puts on every note it writes.
+pub const IMPORTED_TAG: &str = "imported:memory-md";
+
+/// A new note's origin from its tags (H1): the import and consolidation
+/// tags are the only evidence a note carries of how it was made, and a
+/// caller asserts them, so the record is only as honest as the caller.
+pub fn origin_from_tags(tags: &[String]) -> agentops_graph::Origin {
+    if tags.iter().any(|t| t == IMPORTED_TAG) {
+        agentops_graph::Origin::Import
+    } else if tags.iter().any(|t| t == crate::proposals::PROPOSED_TAG) {
+        agentops_graph::Origin::Consolidation
+    } else {
+        agentops_graph::Origin::Agent
+    }
+}
+
+/// Fills a note's provenance (H1); see `GraphStore::set_provenance`. Call
+/// it only for a note the call created (`!already_exists`): a re-save is
+/// not a new author.
+pub fn record_provenance(repo_path: &Path, node_id: i64, provenance: &agentops_graph::Provenance) -> Result<()> {
+    crate::store::open_store(repo_path)?.set_provenance(&repo_name(repo_path), node_id, provenance)
+}
+
+/// A note file found on disk had no writer this tool saw: a person, a
+/// teammate's pull, or an agent writing the file directly (H1). Its origin
+/// is `import`, its agent unknown.
+pub fn mark_imported(store: &dyn agentops_graph::GraphStore, repo: &str, created: &[i64]) -> Result<()> {
+    let imported = agentops_graph::Provenance { origin: Some(agentops_graph::Origin::Import), ..Default::default() };
+    created.iter().try_for_each(|&id| store.set_provenance(repo, id, &imported))
+}
+
 /// Sets a just-written note's class (ADR 0054): the caller's `explicit`
 /// class when given, else the title heuristic's. Every id in `supersedes`
 /// becomes temporal, ending today, so recall drops it at once. Returns the
@@ -248,6 +279,7 @@ pub fn ingest_notes_dir(repo_path: &Path, notes_path_override: Option<&Path>, cl
     let notes_dir = agentops_notes::resolve_notes_path(repo_path, notes_path_override);
     let notes = agentops_notes::walk_vault(&notes_dir, classifier)?;
     let summary = agentops_notes::ingest_vault(store.as_ref(), &repo, &notes, matcher, true)?;
+    mark_imported(store.as_ref(), &repo, &summary.created_ids)?;
 
     if with_embeddings {
         for kind in [NodeKind::Gotcha, NodeKind::Decision, NodeKind::Note] {
@@ -397,6 +429,25 @@ mod tests {
         assert!(retitle_note(&store, &repo_name(dir.path()), &notes_dir, clean.node_id.unwrap(), &format!("Plain note {key}")).unwrap());
         let renamed = agentops_graph::GraphStore::get_node(&store, &repo_name(dir.path()), clean.node_id.unwrap()).unwrap().unwrap();
         assert_eq!(renamed.name.as_deref(), Some("Plain note [REDACTED:aws-access-key-id]"));
+    }
+
+    #[test]
+    fn a_hand_written_note_file_is_ingested_as_an_import_and_an_add_note_one_keeps_its_writer() {
+        use agentops_graph::{GraphStore, Origin, Provenance};
+        let dir = tempfile::tempdir().unwrap();
+        crate::scan::scan_and_persist(dir.path(), false).unwrap();
+        let repo = repo_name(dir.path());
+        let written = crate::tools::call_tool(crate::AccessMode::Full, "add_note", &serde_json::json!({ "path": dir.path(), "title": "Agent note", "body": "x", "note_type": "gotcha", "_client": "claude-code" })).unwrap();
+        assert!(!written.is_error);
+        let notes_dir = agentops_notes::resolve_notes_path(dir.path(), None);
+        std::fs::write(notes_dir.join("by-hand.md"), "---\ntitle: \"By hand\"\ntype: gotcha\n---\n\nWritten in an editor.\n").unwrap();
+        ingest_notes_dir(dir.path(), None, &agentops_notes::HeuristicClassifier, &agentops_notes::WordBoundaryMatcher::default(), false).unwrap();
+        crate::scan::scan_and_persist(dir.path(), false).unwrap();
+
+        let store = SqliteGraphStore::open(&graph_db_path(dir.path())).unwrap();
+        let provenance = |title: &str| store.nodes_by_kind(&repo, NodeKind::Gotcha).unwrap().into_iter().find(|n| n.name.as_deref() == Some(title)).unwrap().provenance;
+        assert_eq!(provenance("By hand"), Provenance { origin: Some(Origin::Import), ..Default::default() });
+        assert_eq!(provenance("Agent note"), Provenance { agent: Some("claude-code".into()), session: None, origin: Some(Origin::Agent) }, "re-ingesting never relabels it");
     }
 
     #[test]

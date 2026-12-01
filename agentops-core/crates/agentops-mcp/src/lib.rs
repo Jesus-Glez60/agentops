@@ -15,6 +15,7 @@ pub mod hooks;
 /// new cues out before the server sees them (gotchas 235644, 331536).
 pub const CLI_PROTOCOL: u32 = 2; // 2: Bash PreToolUse forwards command cues
 pub mod proposals;
+pub mod provenance;
 pub mod recall_stats;
 mod consolidate;
 mod docgen;
@@ -32,7 +33,7 @@ pub mod work_recall;
 
 pub use docgen::generate_docs;
 pub use init::{ensure_gitignore_entries, init_agents_md, InitResult};
-pub use notes::{add_note, add_note_with, apply_memory_class, embed_and_link_new, embed_missing_memories, ingest_notes_dir, link_similar_backfill, retitle_note, slug, AddMode, AddNoteResult};
+pub use notes::{add_note, add_note_with, apply_memory_class, origin_from_tags, record_provenance, IMPORTED_TAG, embed_and_link_new, embed_missing_memories, ingest_notes_dir, link_similar_backfill, retitle_note, slug, AddMode, AddNoteResult};
 pub use protocol::{CallToolResult, ContentBlock, ToolAnnotations, ToolDefinition};
 pub use scan::{enrich_with_macro_expansions, graph_db_path, persist, persist_with_lsp, repo_name, scan_and_persist, scan_and_persist_with_lsp, ScanPersistSummary};
 pub use agentops_graph_pg::PostgresGraphStore;

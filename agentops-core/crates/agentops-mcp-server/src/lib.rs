@@ -47,6 +47,9 @@ pub struct Dispatch {
     /// refusing to start, same posture `agentops-heavy-api`'s REST `/search*`
     /// routes already take for the identical env var.
     pub heavy_index: Option<agentops_heavy_embeddings::SemanticIndex>,
+    /// The client's `clientInfo.name` from `initialize` (H1): one stdio
+    /// process serves one client, so it names whoever wrote a note.
+    pub client_name: Option<String>,
 }
 
 impl Dispatch {
@@ -65,7 +68,11 @@ impl Dispatch {
     /// once, not silently retried against every backend.
     async fn call_tool(&mut self, name: &str, args: &Value) -> Value {
         if agentops_mcp::list_tools(self.mode).iter().any(|t| t.name == name) {
-            return match agentops_mcp::call_tool(self.mode, name, args) {
+            let mut args = args.clone();
+            if let (Some(client), "add_note", Some(obj)) = (&self.client_name, name, args.as_object_mut()) {
+                obj.insert("_client".into(), json!(client));
+            }
+            return match agentops_mcp::call_tool(self.mode, name, &args) {
                 Ok(result) => serde_json::to_value(result).unwrap(),
                 Err(refusal) => json!({ "content": [{ "type": "text", "text": refusal }], "isError": true }),
             };
@@ -97,14 +104,17 @@ async fn handle_message(dispatch: &mut Dispatch, raw: &str) -> Option<String> {
     let id = request.id.clone()?;
 
     let response = match request.method.as_str() {
-        "initialize" => JsonRpcResponse::ok(
+        "initialize" => {
+            dispatch.client_name = request.params.pointer("/clientInfo/name").and_then(|v| v.as_str()).map(str::to_lowercase);
+            JsonRpcResponse::ok(
             id,
             json!({
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "agentops-mcp-server", "version": env!("CARGO_PKG_VERSION") },
             }),
-        ),
+            )
+        }
         "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": dispatch.list_tools() })),
         "tools/call" => handle_tools_call(dispatch, id, &request.params).await,
         other => JsonRpcResponse::err(id, METHOD_NOT_FOUND, format!("method not found: {other}")),
@@ -148,7 +158,7 @@ mod tests {
     use docbrain_graph::DocbrainStore;
 
     fn test_dispatch() -> Dispatch {
-        Dispatch { mode: AccessMode::Full, docbrain_store: SqliteDocbrainStore::open_in_memory().unwrap(), docbrain_db_path: PathBuf::from("unused.db"), heavy_index: None }
+        Dispatch { mode: AccessMode::Full, docbrain_store: SqliteDocbrainStore::open_in_memory().unwrap(), docbrain_db_path: PathBuf::from("unused.db"), heavy_index: None, client_name: None }
     }
 
     #[tokio::test]
@@ -157,6 +167,21 @@ mod tests {
         let resp = handle_message(&mut dispatch, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#).await.unwrap();
         let v: Value = serde_json::from_str(&resp).unwrap();
         assert_eq!(v["result"]["serverInfo"]["name"], "agentops-mcp-server");
+    }
+
+    #[tokio::test]
+    async fn initialize_remembers_the_client_name_and_add_note_records_it() {
+        let dir = tempfile::tempdir().unwrap();
+        agentops_mcp::scan_and_persist(dir.path(), false).unwrap();
+        let mut dispatch = test_dispatch();
+        handle_message(&mut dispatch, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"Codex-MCP-Client","version":"1"}}}"#).await.unwrap();
+        assert_eq!(dispatch.client_name.as_deref(), Some("codex-mcp-client"));
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_note","arguments":{"path": dir.path(), "title": "Codex wrote this", "body": "x", "note_type": "gotcha"}}});
+        let resp: Value = serde_json::from_str(&handle_message(&mut dispatch, &call.to_string()).await.unwrap()).unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        let note = store.nodes_by_kind(&agentops_mcp::repo_name(dir.path()), agentops_graph::NodeKind::Gotcha).unwrap().pop().unwrap();
+        assert_eq!(note.provenance, agentops_graph::Provenance { agent: Some("codex-mcp-client".into()), session: None, origin: Some(agentops_graph::Origin::Agent) });
     }
 
     #[tokio::test]

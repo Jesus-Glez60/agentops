@@ -181,6 +181,24 @@ enum Command {
         /// (YYYY-MM-DD).
         #[arg(long)]
         since: Option<String>,
+        /// Also split shown and followed by who wrote each memory: agent,
+        /// the model of the session it was written in, and origin (H1).
+        #[arg(long)]
+        by_writer: bool,
+    },
+    /// Gives every memory with no recorded origin one, from the evidence
+    /// the store holds: the consolidation and import tags, then an
+    /// `add_note` the hook saw, else `legacy` (H1). A dry run unless
+    /// `--apply`. Runs against this repo's store, or the shared Postgres
+    /// when `AGENTOPS_DATABASE_URL` is set (pass `--repo` there).
+    ClassifyOrigins {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// The repo name in the store; defaults to the one `path` maps to.
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        apply: bool,
     },
     /// Gives this repo's existing gotchas, decisions and notes a memory
     /// class (durable, progress, experimental, temporal; ADR 0054) on the
@@ -886,7 +904,13 @@ fn main() -> Result<()> {
         Command::RecallEval { path, remote, embed, cases, mode, repeat } => recall_eval::run(&path, remote, embed, cases.as_deref(), mode, repeat),
         Command::WorkRecallEval { path, remote, embed, cases, baseline, repeat, sizing, replay, min_score, sources, sample, client_host } => work_recall_eval::run(&path, work_recall_eval::Options { remote, embed, cases: cases.as_deref(), baseline, repeat, sizing, replay: &replay, min_score, sources: sources.as_deref(), sample, client_host: client_host.as_deref() }),
         Command::Consolidate { path, session, all, dry_run, generate } => consolidate_cmd::run(&path, session.as_deref(), all, dry_run, &generate),
-        Command::RecallStats { path, remote, since } => recall_eval::stats(&path, remote, since.as_deref()),
+        Command::RecallStats { path, remote, since, by_writer } => recall_eval::stats(&path, remote, since.as_deref(), by_writer),
+        Command::ClassifyOrigins { path, repo, apply } => {
+            let repo = repo.unwrap_or_else(|| agentops_mcp::repo_name(&path));
+            let report = agentops_mcp::provenance::classify_origins(agentops_mcp::open_store(&path)?.as_ref(), &repo, apply)?;
+            print!("{}", agentops_mcp::provenance::render(&report));
+            Ok(())
+        }
         Command::ClassifyMemories { path, apply, scope: true, hosts, .. } => classify_scope::run(&path, apply, &hosts),
         Command::ClassifyMemories { path, apply, per_minute, retry_failed, llm, .. } => classify_memories::run(&path, apply, per_minute, retry_failed, llm),
         Command::ImportMemory { project, memory_dir, apply, report, llm_classify, retitle, backup_dir, personal } => import_memory::run(&project, memory_dir.as_deref(), apply, report.as_deref(), llm_classify, retitle, backup_dir.as_deref(), personal),
@@ -1070,8 +1094,12 @@ fn migrate_graph(from: &Path, to: &str, repo: &str, wipe_target: bool) -> Result
         if n.applies_to.is_some() {
             dst.set_memory_scope(repo, new_id, n.applies_to.as_deref())?;
         }
+        // Provenance (H1): who wrote it can't be rediscovered after a copy.
+        if n.provenance != agentops_graph::Provenance::default() {
+            dst.set_provenance(repo, new_id, &n.provenance)?;
+        }
     }
-    println!("nodes: {} copied (with class and scope)", src_nodes.len());
+    println!("nodes: {} copied (with class, scope and provenance)", src_nodes.len());
 
     // --- edges ---
     let src_edges = src.all_edges(repo)?;
@@ -2901,6 +2929,8 @@ mod tests {
         let (a, b, c) = (node("a"), node("b"), node("c"));
         src.set_memory_class(&repo, a, MemoryClass::Temporal, Some("2026-12-31")).unwrap();
         src.set_memory_scope(&repo, b, Some(&["build-box".to_string()])).unwrap();
+        let written_by = agentops_graph::Provenance { agent: Some("claude-code".into()), session: Some("s1".into()), origin: Some(agentops_graph::Origin::Agent) };
+        src.set_provenance(&repo, a, &written_by).unwrap();
         src.claim_shown(&repo, "s1", "main#0", &[a, b], "prompt_seed").unwrap();
         src.claim_shown(&repo, "s1", "main#0", &[999_999], "file_cue").unwrap();
         let digest = agentops_mcp::proposals::sources_digest(&src, &repo, &[a, b]).unwrap();
@@ -2919,6 +2949,7 @@ mod tests {
         assert_eq!(dst.all_nodes(&repo).unwrap().len(), 3, "wipe then copy twice: no duplicates");
         assert_eq!((na.memory_class, na.class_until.as_deref()), (MemoryClass::Temporal, Some("2026-12-31")));
         assert_eq!(nb.applies_to, Some(vec!["build-box".to_string()]));
+        assert_eq!((&na.provenance, &nb.provenance), (&written_by, &agentops_graph::Provenance::default()));
         let shown: Vec<i64> = dst.recall_shown_rows(&repo, None, None).unwrap().into_iter().map(|r| r.node_id).collect();
         assert_eq!(shown.len(), 2, "the unmapped claim is skipped: {shown:?}");
         assert!(shown.contains(&na.id) && shown.contains(&nb.id));

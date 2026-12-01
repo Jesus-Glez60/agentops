@@ -175,6 +175,21 @@ fn post_tool_use(store: &dyn GraphStore, repo: &str, personal: Option<&str>, pay
             store.record_session_event_in(repo, session_id, &payload.tool_name, &format!("ids {}", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")), None, MEMORY_WRITTEN, agent_id(raw))?;
         }
     }
+    // H1: a note this call created was written by Claude Code in this
+    // session. Only `add_note`, only a new note: reclassifying or re-saving
+    // isn't authorship. Bookkeeping, so a failure is only logged.
+    if payload.tool_name == ADD_NOTE_TOOL {
+        if let Some(id) = created_note_id(&payload.tool_response) {
+            let note_repo = match (personal, payload.tool_input.get("path").and_then(Value::as_str)) {
+                (Some(personal), Some(PERSONAL_PATH)) => personal,
+                _ => repo,
+            };
+            let provenance = agentops_graph::Provenance { agent: Some(CLAUDE_CODE_AGENT.to_string()), session: Some(session_id.to_string()), origin: None };
+            if let Err(e) = store.set_provenance(note_repo, id, &provenance) {
+                eprintln!("agentops: recording who wrote note {id} failed (non-fatal): {e:#}");
+            }
+        }
+    }
 
     // Looking up a memory this context was shown is the one use signal that
     // separates useful recall from noise (milestone 3c); bookkeeping, so a
@@ -372,7 +387,11 @@ const FLOW_SKILLS: &[&str] = &["plan", "library-docs", "audit-plan"];
 /// The agentops tools that write a memory, and the `event_kind` their
 /// PostToolUse records with the node ids written (description: `ids
 /// 1,2,3`, as `recall_injected`).
-const MEMORY_WRITE_TOOLS: &[&str] = &["mcp__agentops__add_note", "mcp__agentops__ingest_notes", "mcp__agentops__set_memory_class", "mcp__agentops__set_memory_scope"];
+pub const ADD_NOTE_TOOL: &str = "mcp__agentops__add_note";
+/// `written_by_agent` for a note whose writer only Claude Code's hooks saw:
+/// the hooks are Claude Code's, so the writer is too (H1).
+pub const CLAUDE_CODE_AGENT: &str = "claude-code";
+const MEMORY_WRITE_TOOLS: &[&str] = &[ADD_NOTE_TOOL, "mcp__agentops__ingest_notes", "mcp__agentops__set_memory_class", "mcp__agentops__set_memory_scope"];
 pub const MEMORY_WRITTEN: &str = "memory_written";
 
 /// Lookups that can follow a recalled pointer (milestone 4 item 2).
@@ -436,16 +455,29 @@ fn record_follows(store: &dyn GraphStore, repo: &str, follow_repo: &str, session
 /// argument, else the reply's final `result: {json}` line (`node_id` from
 /// `add_note`, `written_ids` from `ingest_notes`). Empty when nothing was
 /// written, e.g. a dry run or a duplicate.
-fn memory_write_ids(tool_input: &Value, tool_response: &Value) -> Vec<i64> {
-    if let Some(id) = tool_input.get("id").and_then(Value::as_i64) {
-        return vec![id];
-    }
+/// The `result: {json}` line an agentops tool's reply ends with.
+fn result_line(tool_response: &Value) -> Option<Value> {
     // An MCP tool's response may arrive as a list of content blocks.
     let text = match tool_response {
         Value::Array(blocks) => blocks.iter().map(render_tool_response).collect::<Vec<_>>().join("\n"),
         other => render_tool_response(other),
     };
-    let Some(result) = text.lines().rev().find_map(|l| l.strip_prefix("result: ")).and_then(|l| serde_json::from_str::<Value>(l).ok()) else { return Vec::new() };
+    text.lines().rev().find_map(|l| l.strip_prefix("result: ")).and_then(|l| serde_json::from_str::<Value>(l).ok())
+}
+
+/// The node an `add_note` reply says it created: written, and no node with
+/// its key existed before.
+fn created_note_id(tool_response: &Value) -> Option<i64> {
+    let result = result_line(tool_response)?;
+    let created = result.get("written").and_then(Value::as_bool) == Some(true) && result.get("already_exists").and_then(Value::as_bool) == Some(false);
+    created.then(|| result.get("node_id").and_then(Value::as_i64)).flatten()
+}
+
+fn memory_write_ids(tool_input: &Value, tool_response: &Value) -> Vec<i64> {
+    if let Some(id) = tool_input.get("id").and_then(Value::as_i64) {
+        return vec![id];
+    }
+    let Some(result) = result_line(tool_response) else { return Vec::new() };
     if result.get("written").and_then(Value::as_bool) == Some(false) {
         return Vec::new();
     }
@@ -1082,6 +1114,32 @@ mod tests {
         for tool in MEMORY_WRITE_TOOLS {
             assert!(is_relevant("posttooluse", &json!({ "tool_name": tool, "tool_input": {}, "tool_response": "ok" })), "{tool} must reach the server");
         }
+    }
+
+    #[test]
+    fn only_an_add_note_that_created_a_note_stamps_its_writer_and_never_over_an_earlier_one() {
+        let (_dir, store, repo) = store();
+        let post = |tool: &str, input: Value, text: String, session: &str| {
+            handle(store.as_ref(), &repo, "posttooluse", &json!({ "tool_name": tool, "tool_input": input, "tool_response": [{ "type": "text", "text": text }], "session_id": session })).unwrap();
+        };
+        let provenance = |id: i64| store.get_node(&repo, id).unwrap().unwrap().provenance;
+
+        let new = gotcha(store.as_ref(), &repo, "New note", "x");
+        post("mcp__agentops__add_note", json!({ "path": repo }), format!("Wrote x.md.\nresult: {{\"node_id\":{new},\"written\":true,\"already_exists\":false}}"), "s1");
+        assert_eq!(provenance(new), agentops_graph::Provenance { agent: Some(CLAUDE_CODE_AGENT.into()), session: Some("s1".into()), origin: None });
+
+        let resaved = gotcha(store.as_ref(), &repo, "Old note", "x");
+        post("mcp__agentops__add_note", json!({ "path": repo }), format!("Wrote x.md.\nresult: {{\"node_id\":{resaved},\"written\":true,\"already_exists\":true}}"), "s1");
+        assert_eq!(provenance(resaved), agentops_graph::Provenance::default(), "a re-save is not authorship");
+
+        let proposal = gotcha(store.as_ref(), &repo, "Merged proposal", "x");
+        let by_consolidation = agentops_graph::Provenance { agent: Some("consolidation".into()), session: Some("s0".into()), origin: Some(agentops_graph::Origin::Consolidation) };
+        store.set_provenance(&repo, proposal, &by_consolidation).unwrap();
+        post("mcp__agentops__set_memory_class", json!({ "path": repo, "id": proposal, "memory_class": "durable" }), format!("Classed {proposal} durable."), "s2");
+        post("mcp__agentops__add_note", json!({ "path": repo }), format!("Wrote x.md.\nresult: {{\"node_id\":{proposal},\"written\":true,\"already_exists\":false}}"), "s2");
+        assert_eq!(provenance(proposal), by_consolidation, "neither a reclassification nor a later stamp rewrites the first writer");
+
+        post("mcp__agentops__add_note", json!({ "path": repo }), "Wrote x.md.\nresult: {\"node_id\":999999,\"written\":true,\"already_exists\":false}".to_string(), "s3");
     }
 
     #[test]

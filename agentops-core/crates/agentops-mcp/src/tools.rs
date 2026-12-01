@@ -868,6 +868,12 @@ fn tool_add_note(args: &Value) -> anyhow::Result<String> {
         if let Some(hosts) = scope.as_deref() {
             crate::store::open_store(Path::new(path_str))?.set_memory_scope(&crate::scan::repo_name(Path::new(path_str)), id, Some(hosts))?;
         }
+        // H1: only a note this call created gets a writer; `_client` is the
+        // MCP client's own name, which the stdio server adds from `initialize`.
+        if !result.already_exists {
+            let provenance = agentops_graph::Provenance { agent: get_str(args, "_client").map(String::from), session: get_str(args, "session_id").map(String::from), origin: Some(crate::notes::origin_from_tags(&tags)) };
+            crate::notes::record_provenance(Path::new(path_str), id, &provenance)?;
+        }
     }
     if result.written {
         maybe_record_session_event(Path::new(path_str), args, "add_note", &format!("added {type_str} note: {title}"), None, event_kind)?;
@@ -1462,6 +1468,28 @@ mod tests {
         assert!(!call_tool(AccessMode::Advisor, "set_memory_scope", &json!({ "path": path, "id": id, "applies_to": [] })).unwrap().is_error);
         assert_eq!(store.get_node(&repo, id).unwrap().unwrap().applies_to, None, "an empty list is everywhere");
         assert!(call_tool(AccessMode::Advisor, "set_memory_scope", &json!({ "path": path, "id": id, "applies_to": "deploy-box" })).unwrap().is_error, "not a list");
+    }
+
+    /// H1: a note the tool creates records its writer once; re-saving it,
+    /// even from another client and session, changes nothing, and the
+    /// import tag records an import.
+    #[test]
+    fn add_note_records_who_wrote_a_new_note_and_a_re_save_keeps_it() {
+        use agentops_graph::{Origin, Provenance};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().to_string();
+        let store = crate::store::open_store(dir.path()).unwrap();
+        let repo = crate::scan::repo_name(dir.path());
+        let provenance = |title: &str| store.nodes_by_kind(&repo, NodeKind::Gotcha).unwrap().into_iter().find(|n| n.name.as_deref() == Some(title)).unwrap().provenance;
+
+        for (client, session) in [("claude-code", "s1"), ("codex", "s2")] {
+            let r = call_tool(AccessMode::Full, "add_note", &json!({ "path": path, "title": "Pool runs out at 50", "body": "x", "note_type": "gotcha", "session_id": session, "_client": client })).unwrap();
+            assert!(!r.is_error, "{:?}", r.content);
+        }
+        assert_eq!(provenance("Pool runs out at 50"), Provenance { agent: Some("claude-code".into()), session: Some("s1".into()), origin: Some(Origin::Agent) });
+
+        call_tool(AccessMode::Full, "add_note", &json!({ "path": path, "title": "Imported entry", "body": "x", "note_type": "gotcha", "tags": [crate::notes::IMPORTED_TAG] })).unwrap();
+        assert_eq!(provenance("Imported entry"), Provenance { origin: Some(Origin::Import), ..Default::default() });
     }
 
     #[test]
@@ -2164,7 +2192,7 @@ mod tests {
                 prominence: agentops_graph::NodeProminence::Full,
                 curation_reason: None,
                 memory_class: agentops_graph::MemoryClass::Durable,
-                class_until: None, applies_to: None,
+                class_until: None, applies_to: None, provenance: Default::default(),
                 last_touched_at: None,
             }
         }

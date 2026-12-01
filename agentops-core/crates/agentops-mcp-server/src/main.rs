@@ -35,6 +35,6 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    let dispatch = Dispatch { mode, docbrain_store, docbrain_db_path, heavy_index };
+    let dispatch = Dispatch { mode, docbrain_store, docbrain_db_path, heavy_index, client_name: None };
     agentops_mcp_server::run_stdio(dispatch).await
 }

@@ -45,7 +45,7 @@
 //! the real deployment's actual Postgres server core count/storage.
 
 use agentops_embeddings::EMBEDDING_DIM;
-use agentops_graph::{rank_notes_by_weight, Edge, EdgeRelation, GraphStore, NaturalKey, NewLlmUsage, NewNode, NewScanHistoryEntry, NewSessionReport, NewSessionUsage, NewTask, MemoryClass, Node, NodeKind, NodeProminence, NodeVersion, RepoState, ScanChange, ScanHistory, ScanHistoryEntry, SessionEvent, SessionReport, SessionUsage, LlmUsage, Task, TaskLink, TaskStatus};
+use agentops_graph::{rank_notes_by_weight, Edge, EdgeRelation, GraphStore, NaturalKey, NewLlmUsage, NewNode, NewScanHistoryEntry, NewSessionReport, NewSessionUsage, NewTask, MemoryClass, Node, NodeKind, NodeProminence, NodeVersion, Origin, Provenance, RepoState, ScanChange, ScanHistory, ScanHistoryEntry, SessionEvent, SessionReport, SessionUsage, LlmUsage, Task, TaskLink, TaskStatus};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -192,6 +192,11 @@ fn row_to_node(row: &tokio_postgres::Row) -> Node {
         memory_class: MemoryClass::from_db_str(row.get::<_, &str>("memory_class")),
         class_until: row.get("class_until"),
         applies_to: agentops_graph::scope_from_db(row.get("applies_to")),
+        provenance: Provenance {
+            agent: row.get("written_by_agent"),
+            session: row.get("written_in_session"),
+            origin: row.get::<_, Option<&str>>("origin").map(Origin::from_db_str),
+        },
     }
 }
 
@@ -461,6 +466,21 @@ impl GraphStore for PostgresGraphStore {
         self.rt.block_on(async {
             let client = self.pool.get().await?;
             client.execute("UPDATE nodes SET applies_to = $1 WHERE repo = $2 AND id = $3", &[&agentops_graph::scope_to_db(hosts), &repo, &node_id]).await?;
+            Ok(())
+        })
+    }
+
+    fn set_provenance(&self, repo: &str, node_id: i64, provenance: &Provenance) -> Result<()> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            let origin = provenance.origin.map(|o| o.as_db_str());
+            let changed = client
+                .execute(
+                    "UPDATE nodes SET written_by_agent = COALESCE(written_by_agent, $1), written_in_session = COALESCE(written_in_session, $2), origin = COALESCE(origin, $3) WHERE repo = $4 AND id = $5",
+                    &[&provenance.agent, &provenance.session, &origin, &repo, &node_id],
+                )
+                .await?;
+            anyhow::ensure!(changed == 1, "no node {node_id} in {repo}");
             Ok(())
         })
     }
@@ -2063,6 +2083,22 @@ mod tests {
         assert_eq!(after_rescan.prominence, NodeProminence::Reduced, "a rescan must not silently reset a curated gotcha's prominence back to Full");
 
         store.delete_nodes("pg-repo-review", &[id]).unwrap();
+    }
+
+    #[test]
+    fn set_provenance_fills_only_empty_fields_and_survives_a_rescan_on_postgres() {
+        let store = require_store!();
+        let repo = format!("pg-repo-provenance-{}", std::process::id());
+        let n = node(&repo, NodeKind::Gotcha, Some("vault:g.md"), Some("g"));
+        let id = upsert_node(&store, n.clone()).unwrap();
+        store.set_provenance(&repo, id, &Provenance { agent: None, session: Some("s1".into()), origin: Some(Origin::Agent) }).unwrap();
+        store.set_provenance(&repo, id, &Provenance { agent: Some("claude-code".into()), session: Some("s2".into()), origin: Some(Origin::Import) }).unwrap();
+        upsert_node(&store, n).unwrap();
+        let got = store.get_node(&repo, id).unwrap().unwrap().provenance;
+        let unknown = store.set_provenance(&repo, 999_999_999, &got);
+        store.wipe_repo(&repo).unwrap();
+        assert_eq!(got, Provenance { agent: Some("claude-code".into()), session: Some("s1".into()), origin: Some(Origin::Agent) });
+        assert!(unknown.is_err());
     }
 
     #[test]

@@ -18,7 +18,7 @@ use rusqlite_migration::{Migrations, M};
 
 use agentops_embeddings::EMBEDDING_DIM;
 
-use crate::{Edge, EdgeRelation, GraphStore, MemoryClass, Node, NodeKind, NodeProminence, NewLlmUsage, NewNode, NewScanHistoryEntry, NewSessionReport, NewSessionUsage, NewTask, NodeVersion, RepoState, ScanChange, ScanHistory, ScanHistoryEntry, SessionEvent, SessionReport, SessionUsage, LlmUsage, Task, TaskLink, TaskStatus, RecallShown};
+use crate::{Edge, EdgeRelation, GraphStore, MemoryClass, Node, NodeKind, NodeProminence, Origin, Provenance, NewLlmUsage, NewNode, NewScanHistoryEntry, NewSessionReport, NewSessionUsage, NewTask, NodeVersion, RepoState, ScanChange, ScanHistory, ScanHistoryEntry, SessionEvent, SessionReport, SessionUsage, LlmUsage, Task, TaskLink, TaskStatus, RecallShown};
 
 static INIT_VEC_EXTENSION: Once = Once::new();
 
@@ -436,6 +436,14 @@ const MIGRATIONS_SLICE: &[M<'_>] = &[
             PRIMARY KEY (repo, candidate_id)
         );",
     ),
+    // H1: who wrote each memory. Nullable, no default: NULL means "not
+    // recorded yet", which `classify-origins` and every write path fill.
+    M::up(
+        "ALTER TABLE nodes ADD COLUMN written_by_agent TEXT;
+        ALTER TABLE nodes ADD COLUMN written_in_session TEXT;
+        ALTER TABLE nodes ADD COLUMN origin TEXT;
+        CREATE INDEX IF NOT EXISTS idx_nodes_written_in_session ON nodes(repo, written_in_session);",
+    ),
 ];
 
 fn migrations() -> Migrations<'static> {
@@ -486,6 +494,11 @@ impl SqliteGraphStore {
             memory_class: MemoryClass::from_db_str(&row.get::<_, String>("memory_class")?),
             class_until: row.get("class_until")?,
             applies_to: crate::scope_from_db(row.get("applies_to")?),
+            provenance: Provenance {
+                agent: row.get("written_by_agent")?,
+                session: row.get("written_in_session")?,
+                origin: row.get::<_, Option<String>>("origin")?.map(|o| Origin::from_db_str(&o)),
+            },
         })
     }
 
@@ -721,6 +734,15 @@ impl GraphStore for SqliteGraphStore {
 
     fn set_memory_scope(&self, repo: &str, node_id: i64, hosts: Option<&[String]>) -> Result<()> {
         self.conn.execute("UPDATE nodes SET applies_to = ?1 WHERE repo = ?2 AND id = ?3", rusqlite::params![crate::scope_to_db(hosts), repo, node_id])?;
+        Ok(())
+    }
+
+    fn set_provenance(&self, repo: &str, node_id: i64, provenance: &Provenance) -> Result<()> {
+        let changed = self.conn.execute(
+            "UPDATE nodes SET written_by_agent = COALESCE(written_by_agent, ?1), written_in_session = COALESCE(written_in_session, ?2), origin = COALESCE(origin, ?3) WHERE repo = ?4 AND id = ?5",
+            rusqlite::params![provenance.agent, provenance.session, provenance.origin.map(|o| o.as_db_str()), repo, node_id],
+        )?;
+        anyhow::ensure!(changed == 1, "no node {node_id} in {repo}");
         Ok(())
     }
 
@@ -1883,6 +1905,21 @@ mod tests {
     }
 
     #[test]
+    fn set_provenance_fills_only_empty_fields_survives_a_rescan_and_refuses_an_unknown_id() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let n = node("repo-a", NodeKind::Gotcha, Some("vault:g.md"), Some("g"));
+        let id = upsert_node(&store, n.clone()).unwrap();
+        assert_eq!(store.get_node("repo-a", id).unwrap().unwrap().provenance, Provenance::default());
+        store.set_provenance("repo-a", id, &Provenance { agent: None, session: Some("s1".into()), origin: Some(Origin::Agent) }).unwrap();
+        store.set_provenance("repo-a", id, &Provenance { agent: Some("claude-code".into()), session: Some("s2".into()), origin: Some(Origin::Import) }).unwrap();
+        upsert_node(&store, n).unwrap();
+        let first = Provenance { agent: Some("claude-code".into()), session: Some("s1".into()), origin: Some(Origin::Agent) };
+        assert_eq!(store.get_node("repo-a", id).unwrap().unwrap().provenance, first, "the empty agent is filled, the rest stands");
+        assert!(store.set_provenance("repo-a", 999_999, &first).is_err());
+        assert!(store.set_provenance("repo-b", id, &first).is_err(), "scoped by repo");
+    }
+
+    #[test]
     fn proposals_round_trip_and_a_state_change_needs_an_existing_proposal() {
         let store = SqliteGraphStore::open_in_memory().unwrap();
         store.record_proposal("repo-a", 9, &[3, 4], "d1").unwrap();
@@ -1908,9 +1945,9 @@ mod tests {
     #[test]
     fn a_status_class_from_before_the_rename_becomes_progress() {
         let mut conn = Connection::open_in_memory().unwrap();
-        // Every migration up to the rename; milestone 4's three and
-        // milestone 5's one came after it.
-        migrations().to_version(&mut conn, MIGRATIONS_SLICE.len() - 5).unwrap();
+        // Every migration up to the rename; milestone 4's three, milestone
+        // 5's one and H1's one came after it.
+        migrations().to_version(&mut conn, MIGRATIONS_SLICE.len() - 6).unwrap();
         conn.execute("INSERT INTO nodes (kind, repo, name, memory_class) VALUES ('note', 'repo-a', 'old', 'status')", []).unwrap();
         migrations().to_latest(&mut conn).unwrap();
         let class: String = conn.query_row("SELECT memory_class FROM nodes", [], |r| r.get(0)).unwrap();

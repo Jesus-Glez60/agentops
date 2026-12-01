@@ -206,7 +206,7 @@ impl Backend {
 
 /// `agentops recall-stats`: the follow counts from the server, with
 /// `remote`, or from this repo's graph.
-pub(crate) fn stats(path: &Path, remote: bool, since: Option<&str>) -> Result<()> {
+pub(crate) fn stats(path: &Path, remote: bool, since: Option<&str>, by_writer: bool) -> Result<()> {
     let stats: agentops_mcp::recall_stats::RecallStats = if remote {
         let marker = read_remote_marker(path).with_context(|| format!("--remote needs a server connection; {} has no .context/agentops-remote.json", path.display()))?;
         let query = since.map(|s| format!("?since={s}")).unwrap_or_default();
@@ -215,6 +215,9 @@ pub(crate) fn stats(path: &Path, remote: bool, since: Option<&str>) -> Result<()
         agentops_mcp::recall_stats::recall_stats(agentops_mcp::open_store(path)?.as_ref(), &agentops_mcp::repo_name(path), since)?
     };
     print!("{}", agentops_mcp::recall_stats::render(&stats));
+    if by_writer {
+        print!("\nBy writer:\n{}", agentops_mcp::recall_stats::render_by_writer(&stats));
+    }
     Ok(())
 }
 

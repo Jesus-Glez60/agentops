@@ -36,7 +36,7 @@ pub(crate) const CLASSIFY_MIN_CONFIDENCE: f32 = 0.7;
 /// A rule's first line: what the pin block shows, so it must read as one line.
 pub(crate) const RULE_LINE_MAX: usize = 160;
 /// Tag every imported node carries, beside `memory-kind:<kind>`.
-pub(crate) const IMPORTED_TAG: &str = "imported:memory-md";
+pub(crate) use agentops_mcp::IMPORTED_TAG;
 const UNCLASSIFIED_REASON: &str = "unclassified on import";
 const STALE_REASON: &str = "says it is stale or superseded";
 /// Words that mark an entry as no longer current (matched case-insensitively).
@@ -292,7 +292,11 @@ impl Sink for LocalSink {
         // The remote sink's add_note classes the note server-side; the
         // local one does it here, the same way (ADR 0054).
         if let (true, Some(id)) = (r.written, r.node_id) {
-            agentops_mcp::apply_memory_class(&self.repo, id, title, None, &[])?;
+            agentops_mcp::apply_memory_class(&self.repo, id, &r.title, None, &[])?;
+            // The remote sink's add_note does this server-side from the tag.
+            if !r.already_exists {
+                agentops_mcp::record_provenance(&self.repo, id, &agentops_graph::Provenance { origin: Some(agentops_mcp::origin_from_tags(tags)), ..Default::default() })?;
+            }
         }
         Ok(NoteOutcome { note_type: note_type_str(r.note_type).into(), node_id: r.node_id, written: r.written, already_exists: r.already_exists, duplicate_of: r.duplicate_of.map(|(id, _)| id), similar_to: r.similar_to.iter().map(|(id, _)| *id).collect() })
     }

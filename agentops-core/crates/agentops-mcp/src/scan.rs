@@ -548,7 +548,8 @@ fn persist_impl(path: &Path, report: &ScanReport, with_embeddings: bool, cross_f
         // a human reconfirming the note is still accurate, so it must not
         // reset the staleness clock `tool_get_symbol` compares against
         // `node_history` (see `GraphStore::reinforce_edge`'s doc comment).
-        agentops_notes::ingest_vault(store.as_ref(), &repo, &notes, &matcher, false)?;
+        let ingested = agentops_notes::ingest_vault(store.as_ref(), &repo, &notes, &matcher, false)?;
+        crate::notes::mark_imported(store.as_ref(), &repo, &ingested.created_ids)?;
 
         // Same post-ingestion embedding step `notes::ingest_notes_dir`
         // already uses for the CLI/MCP bulk path -- `ingest_vault` itself

@@ -51,6 +51,18 @@ pub struct StatsRow {
     pub followed: usize,
 }
 
+/// Shown and followed counts for the memories one writer wrote (H1): the
+/// agent and origin recorded on the memory, and the model of the session it
+/// was written in, from `session_usage` (`unknown` where nothing records it).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WriterRow {
+    pub agent: String,
+    pub model: String,
+    pub origin: String,
+    pub shown: usize,
+    pub followed: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecallStats {
     pub rows: Vec<StatsRow>,
@@ -71,7 +83,12 @@ pub struct RecallStats {
     /// (H2's `recall_skipped`), per reason (`ack`, `slash_command`).
     #[serde(default)]
     pub skipped_by_reason: BTreeMap<String, usize>,
+    /// The same shown and followed memories, by who wrote them (H1).
+    #[serde(default)]
+    pub by_writer: Vec<WriterRow>,
 }
+
+const UNKNOWN: &str = "unknown";
 
 /// The sessions of `repo` that touched `META_PATHS`.
 pub fn meta_sessions(store: &dyn GraphStore, repo: &str) -> Result<HashSet<String>> {
@@ -98,22 +115,38 @@ pub fn recall_stats(store: &dyn GraphStore, repo: &str, since: Option<&str>) -> 
     let shown: Vec<_> = store.recall_shown_rows(repo, None, since)?.into_iter().filter(|r| real(&r.session_id)).collect();
     let followed: Vec<_> = store.session_events_for_repo(repo, Some(MEMORY_FOLLOWED))?.into_iter().filter(|e| real(&e.session_id) && since.is_none_or(|s| e.created_at.as_str() >= s)).collect();
 
-    let mut classes: HashMap<i64, String> = HashMap::new();
-    let mut class_of = |id: i64| -> Result<String> {
-        if let Some(c) = classes.get(&id) {
-            return Ok(c.clone());
+    // A session's model: the one that produced most of its output.
+    let mut models: HashMap<String, (i64, String)> = HashMap::new();
+    for u in store.session_usage_for_repo(repo)? {
+        let best = models.entry(u.session_id).or_insert((i64::MIN, String::new()));
+        if u.output_tokens > best.0 {
+            *best = (u.output_tokens, u.model);
         }
-        let c = store.get_node(repo, id)?.map(|n| n.memory_class.as_db_str().to_string()).unwrap_or_else(|| "(gone)".to_string());
-        classes.insert(id, c.clone());
-        Ok(c)
+    }
+    type Writer = (String, String, String);
+    let mut nodes: HashMap<i64, (String, Writer)> = HashMap::new();
+    let mut info_of = |id: i64| -> Result<(String, Writer)> {
+        if let Some(info) = nodes.get(&id) {
+            return Ok(info.clone());
+        }
+        let node = store.get_node(repo, id)?;
+        let class = node.as_ref().map(|n| n.memory_class.as_db_str().to_string()).unwrap_or_else(|| "(gone)".to_string());
+        let p = node.map(|n| n.provenance).unwrap_or_default();
+        let model = p.session.as_ref().and_then(|s| models.get(s)).map(|(_, m)| m.clone());
+        let writer = (p.agent.unwrap_or_else(|| UNKNOWN.into()), model.unwrap_or_else(|| UNKNOWN.into()), p.origin.map_or(UNKNOWN, |o| o.as_db_str()).to_string());
+        nodes.insert(id, (class.clone(), writer.clone()));
+        Ok((class, writer))
     };
 
     // (source, class) -> (shown triples, followed triples)
     type Triple = (String, String, i64);
     let mut cells: BTreeMap<(String, String), (HashSet<Triple>, HashSet<Triple>)> = BTreeMap::new();
+    let mut writers: BTreeMap<Writer, (HashSet<Triple>, HashSet<Triple>)> = BTreeMap::new();
     for r in &shown {
-        let key = (r.source.clone(), class_of(r.node_id)?);
-        cells.entry(key).or_default().0.insert((r.session_id.clone(), r.context.clone(), r.node_id));
+        let (class, writer) = info_of(r.node_id)?;
+        let triple = (r.session_id.clone(), r.context.clone(), r.node_id);
+        cells.entry((r.source.clone(), class)).or_default().0.insert(triple.clone());
+        writers.entry(writer).or_default().0.insert(triple);
     }
     let mut follow_sessions = HashSet::new();
     for e in &followed {
@@ -121,7 +154,9 @@ pub fn recall_stats(store: &dyn GraphStore, repo: &str, since: Option<&str>) -> 
         // `id N source S context C`
         let field = |name: &str| e.description.split(' ').skip_while(|w| *w != name).nth(1).unwrap_or("unknown").to_string();
         let (source, context) = (field("source"), field("context"));
-        cells.entry((source, class_of(id)?)).or_default().1.insert((e.session_id.clone(), context, id));
+        let (class, writer) = info_of(id)?;
+        cells.entry((source, class)).or_default().1.insert((e.session_id.clone(), context.clone(), id));
+        writers.entry(writer).or_default().1.insert((e.session_id.clone(), context, id));
         follow_sessions.insert(e.session_id.clone());
     }
     let mut skipped_by_reason: BTreeMap<String, usize> = BTreeMap::new();
@@ -149,8 +184,18 @@ pub fn recall_stats(store: &dyn GraphStore, repo: &str, since: Option<&str>) -> 
         sessions_ordinary: sessions.len() - sessions_meta,
         ordinary_followed,
         skipped_by_reason,
+        by_writer: writers.into_iter().map(|((agent, model, origin), (s, f))| WriterRow { agent, model, origin, shown: s.len(), followed: f.len() }).collect(),
         rows,
     })
+}
+
+/// The shown and followed memories by writer, as a table (H1).
+pub fn render_by_writer(stats: &RecallStats) -> String {
+    let mut out = String::from("| Agent | Model | Origin | Shown | Followed |\n| --- | --- | --- | --- | --- |\n");
+    for r in &stats.by_writer {
+        out += &format!("| {} | {} | {} | {} | {} |\n", r.agent, r.model, r.origin, r.shown, r.followed);
+    }
+    out
 }
 
 /// The stats as a table, plus the session counts.
@@ -187,6 +232,27 @@ mod tests {
     fn follow(store: &SqliteGraphStore, session: &str, id: i64, source: &str, agent: Option<&str>) {
         let context = agent.unwrap_or("main#0");
         store.record_session_event_in("r", session, "mcp__agentops__fetch_content", &format!("id {id} source {source} context {context}"), Some(id), MEMORY_FOLLOWED, agent).unwrap();
+    }
+
+    #[test]
+    fn splits_shown_and_followed_by_writer_with_the_model_from_session_usage() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let (a, b, c) = (memory(&store, "a"), memory(&store, "b"), memory(&store, "c"));
+        let by = |agent: &str, session: &str| agentops_graph::Provenance { agent: Some(agent.into()), session: Some(session.into()), origin: Some(agentops_graph::Origin::Agent) };
+        store.set_provenance("r", a, &by("claude-code", "w1")).unwrap();
+        store.set_provenance("r", b, &by("codex", "w2")).unwrap();
+        for (model, output) in [("claude-opus-5-5", 900), ("claude-haiku-5-5", 100)] {
+            store.upsert_session_usage(agentops_graph::NewSessionUsage { repo: "r".into(), session_id: "w1".into(), model: model.into(), input_tokens: 0, output_tokens: output, cache_read_tokens: 0, cache_write_tokens: 0, cost_estimate_usd: 0.0, peak_context_tokens: 0, session_started_at: String::new(), session_ended_at: String::new() }).unwrap();
+        }
+        store.claim_shown("r", "s1", "main#0", &[a, b, c], "prompt_seed").unwrap();
+        follow(&store, "s1", a, "prompt_seed", None);
+
+        let rows: Vec<_> = recall_stats(&store, "r", None).unwrap().by_writer.into_iter().map(|r| (r.agent, r.model, r.origin, r.shown, r.followed)).collect();
+        assert_eq!(rows, vec![
+            ("claude-code".into(), "claude-opus-5-5".into(), "agent".into(), 1, 1),
+            ("codex".into(), UNKNOWN.into(), "agent".into(), 1, 0),
+            (UNKNOWN.into(), UNKNOWN.into(), UNKNOWN.into(), 1, 0),
+        ]);
     }
 
     #[test]

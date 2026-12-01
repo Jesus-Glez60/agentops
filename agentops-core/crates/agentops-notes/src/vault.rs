@@ -353,6 +353,9 @@ pub struct IngestSummary {
     /// changed. `notes_written` counts every note seen, unchanged ones
     /// included (each is upserted in place).
     pub written_ids: Vec<i64>,
+    /// Node ids of the notes this ingest created: no node had their key
+    /// before. A file ingest records them as imported (H1).
+    pub created_ids: Vec<i64>,
 }
 
 /// Starts the line `ingest_vault` appends to a note's node content to carry
@@ -436,6 +439,7 @@ pub fn ingest_vault(store: &dyn GraphStore, repo: &str, notes: &[VaultNote], mat
         let vault_path = format!("vault:{}", note.source_path.to_string_lossy());
         let content = content_with_tags(&note.body, &note.tags);
         let before = store.find_node(repo, note.note_type.node_kind(), Some(&vault_path), Some(&note.title), None)?;
+        let created = before.is_none();
         let changed = before.is_none_or(|n| n.content.as_deref() != Some(content.as_str()));
         let note_id = upsert_node(
             store,
@@ -451,6 +455,9 @@ pub fn ingest_vault(store: &dyn GraphStore, repo: &str, notes: &[VaultNote], mat
             },
         )?;
         summary.notes_written += 1;
+        if created {
+            summary.created_ids.push(note_id);
+        }
         if changed {
             summary.written_ids.push(note_id);
         }

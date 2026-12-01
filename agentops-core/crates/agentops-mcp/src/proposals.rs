@@ -28,6 +28,8 @@ pub const MAX_PROPOSALS_PER_SESSION: usize = 3;
 pub const RUN_TOKEN_CAP: u64 = 20_000;
 /// The tag every proposal carries.
 pub const PROPOSED_TAG: &str = "proposed-by:consolidation";
+/// `written_by_agent` of a consolidation proposal (H1).
+pub const CONSOLIDATION_AGENT: &str = "consolidation";
 /// `event_kind` logging each run, its description the run's JSON.
 pub const CONSOLIDATION_RUN: &str = "consolidation_run";
 /// Nearest neighbours looked at per memory for merge pairs.
@@ -253,7 +255,7 @@ pub fn generate(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn GraphSto
                 continue;
             }
         };
-        match write_proposal(repo_path, notes_dir, store, repo, &proposed, &c.sources) {
+        match write_proposal(repo_path, notes_dir, store, repo, &proposed, &c.sources, session_id) {
             Ok(id) => log.proposals.push(id),
             Err(e) => {
                 log.error = Some(format!("writing a proposal: {e:#}"));
@@ -267,8 +269,9 @@ pub fn generate(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn GraphSto
 }
 
 /// Writes one proposal: a note at `NeedsReview`, durable, tagged, with a
-/// curation reason naming its sources, and its `consolidation_proposals` row.
-fn write_proposal(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn GraphStore, repo: &str, proposed: &agentops_llm::ProposedMemory, sources: &[i64]) -> Result<i64> {
+/// curation reason naming its sources, its `consolidation_proposals` row,
+/// and consolidation as its writer, in the session whose end triggered it.
+fn write_proposal(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn GraphStore, repo: &str, proposed: &agentops_llm::ProposedMemory, sources: &[i64], session_id: &str) -> Result<i64> {
     let note_type = match proposed.kind.as_str() {
         "gotcha" => agentops_notes::NoteType::Gotcha,
         "decision" => agentops_notes::NoteType::Decision,
@@ -304,6 +307,7 @@ fn write_proposal(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn GraphS
     let ids = sources.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
     store.set_curation(repo, id, NodeProminence::NeedsReview, Some(&format!("proposed by consolidation from {ids}")))?;
     store.set_memory_class(repo, id, MemoryClass::Durable, None)?;
+    store.set_provenance(repo, id, &agentops_graph::Provenance { agent: Some(CONSOLIDATION_AGENT.to_string()), session: Some(session_id.to_string()), origin: Some(agentops_graph::Origin::Consolidation) })?;
     store.record_proposal(repo, id, &sorted(sources), &sources_digest(store, repo, sources)?)?;
     Ok(id)
 }
@@ -470,6 +474,7 @@ mod tests {
         let proposal = r.node(log.proposals[0]).unwrap();
         assert_eq!((proposal.prominence, proposal.memory_class), (NodeProminence::NeedsReview, MemoryClass::Durable));
         assert_eq!(proposal.curation_reason.as_deref(), Some(format!("proposed by consolidation from {a}, {b}").as_str()));
+        assert_eq!(proposal.provenance, agentops_graph::Provenance { agent: Some(CONSOLIDATION_AGENT.into()), session: Some("s".into()), origin: Some(agentops_graph::Origin::Consolidation) });
         assert!(proposal.content.unwrap_or_default().contains(PROPOSED_TAG));
         for source in [a, b] {
             let n = r.node(source).unwrap();

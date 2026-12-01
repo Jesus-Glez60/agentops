@@ -21,3 +21,7 @@ agentops-heavy-embeddings = { path = "../agentops-heavy-embeddings" }
 agentops-heavy-mcp = { path = "../agentops-heavy-mcp" }
 docbrain-graph = { path = "../../../docbrain-core/crates/docbrain-graph" }
 docbrain-mcp = { path = "../../../docbrain-core/crates/docbrain-mcp" }
+
+[dev-dependencies]
+agentops-graph = { path = "../agentops-graph" }
+tempfile = "3"

@@ -233,6 +233,49 @@ impl MemoryClass {
     }
 }
 
+/// How a memory came to be (H1). `Legacy`: it existed before provenance
+/// was recorded and `classify-origins` found no evidence of its writer.
+/// Stored as free TEXT; an unknown value reads as `Legacy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Origin {
+    Agent,
+    Consolidation,
+    Import,
+    Legacy,
+}
+
+impl Origin {
+    pub fn as_db_str(&self) -> &'static str {
+        match self {
+            Origin::Agent => "agent",
+            Origin::Consolidation => "consolidation",
+            Origin::Import => "import",
+            Origin::Legacy => "legacy",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "agent" => Origin::Agent,
+            "consolidation" => Origin::Consolidation,
+            "import" => Origin::Import,
+            _ => Origin::Legacy,
+        }
+    }
+}
+
+/// Who wrote a memory and in which session (H1). Every field is `None`
+/// until set, and `set_provenance` only ever fills a `None`: the first
+/// writer's record stands, so a re-save, re-import or reclassification
+/// never rewrites it. The model isn't stored; it is the session's, read
+/// from `session_usage`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provenance {
+    pub agent: Option<String>,
+    pub session: Option<String>,
+    pub origin: Option<Origin>,
+}
+
 /// Today's date in UTC as `YYYY-MM-DD`, the form `class_until` is stored
 /// and compared in.
 pub fn utc_today() -> String {
@@ -406,6 +449,11 @@ pub struct Node {
     /// host skips it; other recall shows it, labelled. Set only through
     /// `set_memory_scope`, never by `upsert_node`, like the class.
     pub applies_to: Option<Vec<String>>,
+    /// Who wrote this memory (H1). Set only through `set_provenance`, never
+    /// by `upsert_node`, like the class; `#[serde(default)]` so JSON from
+    /// an older server still parses.
+    #[serde(default)]
+    pub provenance: Provenance,
 }
 
 /// A single Core Modules grouping for the Documentation Viewer -- either
@@ -1000,6 +1048,10 @@ pub trait GraphStore {
     /// Sets the hosts a memory is tied to; `None` (or an empty list) ties
     /// it to none, so it shows everywhere. Kept across rescans, like the class.
     fn set_memory_scope(&self, repo: &str, node_id: i64, hosts: Option<&[String]>) -> Result<()>;
+    /// Fills a memory's provenance (H1): each `Some` field is written only
+    /// where the column is still NULL, so the first writer's record stands.
+    /// Kept across rescans, like the class. Errors on an unknown id.
+    fn set_provenance(&self, repo: &str, node_id: i64, provenance: &Provenance) -> Result<()>;
     /// Changes a node's kind in place (id, edges, embedding and curation
     /// kept): the Gotchas workspace's "set kind" on a `NeedsReview` memory.
     /// A vault-backed note's file must be rewritten to the same kind by the

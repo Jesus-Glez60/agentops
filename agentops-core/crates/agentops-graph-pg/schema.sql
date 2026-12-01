@@ -195,6 +195,12 @@ ALTER TABLE nodes ADD COLUMN IF NOT EXISTS class_until TEXT;
 ALTER TABLE nodes ADD COLUMN IF NOT EXISTS applies_to TEXT;
 -- The class first shipped as "status"; it's "progress" now. Idempotent.
 UPDATE nodes SET memory_class = 'progress' WHERE memory_class = 'status';
+-- H1: who wrote each memory. NULL = not recorded yet; set only by
+-- set_provenance, which fills NULLs and never overwrites.
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS written_by_agent TEXT;
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS written_in_session TEXT;
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS origin TEXT;
+CREATE INDEX IF NOT EXISTS idx_nodes_written_in_session ON nodes(repo, written_in_session);
 
 -- Sticky-pin context: NodeProminence::Pinned is a free-TEXT value (no CHECK
 -- constraint on this column, unlike kind/relation -- see the widening note
