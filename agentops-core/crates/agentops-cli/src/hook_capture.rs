@@ -69,7 +69,7 @@ fn process_as(event: &str, compress: bool, agent: &str, input: &str) -> Result<O
     match event {
         // Never fails the hook: a usage sync is bookkeeping.
         "sessionend" => {
-            if let Err(e) = process_session_end(input) {
+            if let Err(e) = process_session_end(input, agent) {
                 eprintln!("agentops hook-capture --event sessionend: {e:#} (non-fatal)");
             }
             Ok(None)
@@ -373,24 +373,29 @@ struct SessionEndPayload {
 /// --transcript` and returns at once. Its output is appended to
 /// `.context/usage-sync.log` so a failed push leaves a trace (gotcha
 /// 54237: usage pushes have failed silently before).
-fn process_session_end(input: &str) -> Result<()> {
+///
+/// A Codex session (`--agent codex`, H3) skips the usage sync: its
+/// transcript isn't Claude Code's format, and `usage sync` reads only that.
+fn process_session_end(input: &str, agent: &str) -> Result<()> {
     let payload: SessionEndPayload = serde_json::from_str(input).context("parsing SessionEnd payload")?;
-    let transcript = payload.transcript_path.context("SessionEnd payload has no transcript_path")?;
     let cwd = hook_repo_root(Path::new(payload.cwd.as_deref().unwrap_or(".")), std::env::var("CLAUDE_PROJECT_DIR").ok().as_deref());
     let context_dir = cwd.join(".context");
     std::fs::create_dir_all(&context_dir)?;
-    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(context_dir.join("usage-sync.log"))?;
-    // `reason` = clear/resume/logout/prompt_input_exit/other; a `clear` is
-    // a manual reset, which the reset lever's measurement needs to tell apart.
-    writeln!(log, "session end (reason: {}): {transcript}", payload.reason.as_deref().unwrap_or("unknown"))?;
-    std::process::Command::new(std::env::current_exe()?)
-        .args(["usage", "sync", "--transcript", &transcript, "--path"])
-        .arg(&cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()
-        .context("spawning detached usage sync")?;
+    if agent != hooks::CODEX_AGENT {
+        let transcript = payload.transcript_path.context("SessionEnd payload has no transcript_path")?;
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(context_dir.join("usage-sync.log"))?;
+        // `reason` = clear/resume/logout/prompt_input_exit/other; a `clear` is
+        // a manual reset, which the reset lever's measurement needs to tell apart.
+        writeln!(log, "session end (reason: {}): {transcript}", payload.reason.as_deref().unwrap_or("unknown"))?;
+        std::process::Command::new(std::env::current_exe()?)
+            .args(["usage", "sync", "--transcript", &transcript, "--path"])
+            .arg(&cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()
+            .context("spawning detached usage sync")?;
+    }
     // Consolidation proposals from what the session wrote (milestone 4),
     // detached too: a few LLM calls on the server, or none without a key.
     if let Some(session) = payload.session_id.as_deref().filter(|s| !s.is_empty()) {
@@ -432,6 +437,17 @@ mod tests {
         let events = store.session_events(&agentops_mcp::repo_name(dir.path()), "sess-1").unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_kind, "user_intent");
+    }
+
+    #[test]
+    fn a_codex_session_end_skips_the_claude_transcript_usage_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        // No transcript and no session: a Claude Code end would fail here,
+        // and nothing is spawned either way.
+        let input = json!({ "cwd": dir.path().to_string_lossy(), "hook_event_name": "SessionEnd", "reason": "other" }).to_string();
+        process_session_end(&input, hooks::CODEX_AGENT).unwrap();
+        assert!(!dir.path().join(".context").join("usage-sync.log").exists());
+        assert!(process_session_end(&input, hooks::CLAUDE_CODE_AGENT).is_err(), "Claude Code's end still needs its transcript");
     }
 
     #[test]

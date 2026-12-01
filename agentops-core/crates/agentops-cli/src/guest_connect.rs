@@ -104,7 +104,9 @@ pub(crate) struct GuestWrites {
 pub(crate) fn connect_guest(path: &Path, server_url: &str, api_key: &str, opts: &GuestOptions, resolve: impl FnOnce() -> Result<String>, marker_is_live: impl FnOnce(&str) -> Result<bool>) -> Result<(String, GuestWrites)> {
     // The exclude comes first: the marker holds the API key, and nothing
     // may land in the repo before git is told to ignore it.
-    let mut writes = GuestWrites { excluded: exclude_untracked_local(path, LOCAL_PATHS)?, ..Default::default() };
+    let codex_hooks = opts.with_hooks && opts.agents.iter().any(|a| a == "codex");
+    let local: Vec<&str> = LOCAL_PATHS.iter().copied().chain(codex_hooks.then_some(crate::CODEX_HOOKS_PATH)).collect();
+    let mut writes = GuestWrites { excluded: exclude_untracked_local(path, &local)?, ..Default::default() };
     let connection_id = match read_remote_marker(path) {
         Some(marker) if marker.server_url == server_url && marker_is_live(&marker.connection_id)? => marker.connection_id,
         _ => resolve()?,
@@ -115,6 +117,13 @@ pub(crate) fn connect_guest(path: &Path, server_url: &str, api_key: &str, opts: 
         let settings = path.join(".claude").join("settings.local.json");
         crate::install_claude_hooks_at(&settings, opts.agents, opts.compress_commands, opts.no_work_recall)?;
         writes.in_repo.push(settings);
+    }
+    // Codex has no untracked variant of its project hooks file, so the
+    // tracked one is excluded from git like the paths above (H3).
+    if codex_hooks {
+        let hooks = path.join(crate::CODEX_HOOKS_PATH);
+        crate::install_codex_hooks_at(&hooks, opts.agents, opts.compress_commands)?;
+        writes.in_repo.push(hooks);
     }
     crate::write_user_level_mcp_entries_in(opts.home, opts.agents, None, Some((server_url, api_key)));
     writes.outside_repo.extend(opts.agents.iter().filter_map(|a| crate::user_level_mcp_config_path_in(opts.home, a)));
@@ -162,6 +171,18 @@ mod tests {
 
     fn opts<'a>(agents: &'a [String], home: &'a Path) -> GuestOptions<'a> {
         GuestOptions { agents, with_hooks: true, compress_commands: false, no_work_recall: false, home }
+    }
+
+    #[test]
+    fn a_guest_connect_for_codex_writes_its_hooks_and_keeps_git_status_clean() {
+        let dir = repo();
+        let home = tempfile::tempdir().unwrap();
+        let agents = vec!["codex".to_string()];
+        let (_, writes) = connect_guest(dir.path(), "https://srv", "k", &opts(&agents, home.path()), || Ok("conn-1".into()), |_| Ok(true)).unwrap();
+        assert_eq!(status(dir.path()), "", "nothing tracked or untracked shows");
+        assert!(writes.excluded.contains(&crate::CODEX_HOOKS_PATH.to_string()), "{:?}", writes.excluded);
+        assert!(std::fs::read_to_string(dir.path().join(crate::CODEX_HOOKS_PATH)).unwrap().contains("--agent codex"));
+        assert!(!dir.path().join(".claude").join("settings.local.json").exists(), "no Claude Code hooks without claude");
     }
 
     #[test]

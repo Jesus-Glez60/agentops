@@ -1508,6 +1508,7 @@ fn connect(path: &Path, agents: Vec<String>, access_mode: AccessModeArg, yes: bo
         }
         if with_hooks {
             maybe_install_claude_hooks(path, &agents, compress_commands, no_work_recall)?;
+            maybe_install_codex_hooks(path, &agents, compress_commands)?;
         }
         return connect_remote(path, &server_url, api_key, &agents, yes, device_login);
     }
@@ -1547,6 +1548,7 @@ fn connect(path: &Path, agents: Vec<String>, access_mode: AccessModeArg, yes: bo
 
     if with_hooks {
         maybe_install_claude_hooks(path, &agents, compress_commands, no_work_recall)?;
+        maybe_install_codex_hooks(path, &agents, compress_commands)?;
     }
 
     println!("\nConnected: {}", agents.join(", "));
@@ -1614,6 +1616,46 @@ fn install_claude_hooks_at(settings_path: &Path, agents: &[String], compress_com
         "  claude: installed the agentops hook suite at {} (PostToolUse/PostToolUseFailure/UserPromptSubmit/SessionStart/PreToolUse/SessionEnd/SubagentStart{compress_note} — see the get_session_guide/fetch_content/local_semantic_search MCP tools).",
         settings_path.display()
     );
+    Ok(())
+}
+
+/// Where a repo keeps its Codex hooks (H3). Codex loads it only once the
+/// project is trusted in Codex.
+pub(crate) const CODEX_HOOKS_PATH: &str = ".codex/hooks.json";
+
+fn maybe_install_codex_hooks(path: &Path, agents: &[String], compress_commands: bool) -> Result<()> {
+    install_codex_hooks_at(&path.join(CODEX_HOOKS_PATH), agents, compress_commands)
+}
+
+/// Installs the agentops hooks for Codex into `hooks_path` (H3). Codex's
+/// `hooks.json` has Claude Code's shape (event -> matcher group ->
+/// handler), so `write_claude_hook` writes it and keeps the user's own
+/// groups. The commands use the host-neutral event names and `--agent
+/// codex`. Codex has no failure event: a failed Bash call fires
+/// `PostToolUse` (gotcha 484565), so there is no `tool.failed` hook.
+pub(crate) fn install_codex_hooks_at(hooks_path: &Path, agents: &[String], compress_commands: bool) -> Result<()> {
+    if !agents.iter().any(|a| a == "codex") {
+        return Ok(());
+    }
+    // (event, --event flag, timeout in seconds). Codex waits up to 600 s by
+    // default; the prompt and subagent hooks get 10 s, as in Claude Code.
+    // SessionEnd defaults to 1 s and allows 3: its work is spawned detached.
+    const HOOKS: &[(&str, &str, Option<u64>)] = &[
+        ("SessionStart", "session.open", None),
+        ("UserPromptSubmit", "prompt.submit", Some(10)),
+        ("PreToolUse", "tool.before", None),
+        ("PostToolUse", "tool.after", None),
+        ("SessionEnd", "session.close", Some(3)),
+        ("SubagentStart", "subagentstart", Some(10)),
+    ];
+    if let Some(parent) = hooks_path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    for (event_name, event_flag, timeout) in HOOKS {
+        let extra_flag = if compress_commands && *event_name == "PreToolUse" { " --compress" } else { "" };
+        write_claude_hook(hooks_path, event_name, &format!("agentops hook-capture --event {event_flag} --agent codex{extra_flag}"), *timeout)?;
+    }
+    println!("  codex: installed the agentops hook suite at {} (SessionStart/UserPromptSubmit/PreToolUse/PostToolUse/SessionEnd/SubagentStart). Codex runs a project's hooks only once the project is trusted and the hooks are reviewed in `/hooks`. The hooks reach the server through this repo's `.context/agentops-remote.json`; Codex's MCP entry still needs `AGENTOPS_API_KEY` exported.", hooks_path.display());
     Ok(())
 }
 
@@ -3110,6 +3152,32 @@ mod tests {
 
         let parsed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
         assert_eq!(last_hook_command(&parsed, "PostToolUse"), "agentops hook-capture --event posttooluse");
+    }
+
+    #[test]
+    fn codex_hooks_install_with_neutral_names_and_the_codex_agent_and_a_rerun_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks_path = dir.path().join(CODEX_HOOKS_PATH);
+        std::fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+        std::fs::write(&hooks_path, r#"{"description":"theirs","hooks":{"Stop":[{"hooks":[{"type":"command","command":"user-stop-hook"}]}]}}"#).unwrap();
+
+        install_codex_hooks_at(&hooks_path, &["codex".to_string()], false).unwrap();
+        let first = std::fs::read_to_string(&hooks_path).unwrap();
+        install_codex_hooks_at(&hooks_path, &["codex".to_string()], false).unwrap();
+        assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), first, "a rerun changes nothing");
+
+        let parsed: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(last_hook_command(&parsed, "UserPromptSubmit"), "agentops hook-capture --event prompt.submit --agent codex");
+        assert_eq!(parsed["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"], 10);
+        assert_eq!(last_hook_command(&parsed, "PostToolUse"), "agentops hook-capture --event tool.after --agent codex");
+        assert_eq!(parsed["hooks"]["SessionEnd"][0]["hooks"][0]["timeout"], 3, "Codex caps SessionEnd at 3 s");
+        assert!(parsed["hooks"].get("PostToolUseFailure").is_none(), "Codex has no failure event");
+        assert_eq!(last_hook_command(&parsed, "Stop"), "user-stop-hook", "the user's own hooks survive");
+        assert_eq!(parsed["description"], "theirs");
+
+        let other = tempfile::tempdir().unwrap();
+        install_codex_hooks_at(&other.path().join(CODEX_HOOKS_PATH), &["claude".to_string()], false).unwrap();
+        assert!(!other.path().join(CODEX_HOOKS_PATH).exists(), "only when codex is selected");
     }
 
     #[test]

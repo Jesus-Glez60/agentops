@@ -414,6 +414,8 @@ pub const CLAUDE_CODE_AGENT: &str = "claude-code";
 /// The payload field naming the coding tool whose hook this is
 /// (`hook-capture --agent`, H3). A CLI before protocol 3 sends none.
 pub const AGENT_FIELD: &str = "agent";
+/// `written_by_agent` for a note Codex's hooks saw created (H3).
+pub const CODEX_AGENT: &str = "codex";
 /// The payload field carrying a remote hook call's idempotency key (H3):
 /// the hooks route runs an event once per key, so the CLI can retry.
 pub const EVENT_ID_FIELD: &str = "event_id";
@@ -424,7 +426,7 @@ pub const EVENT_ID_FIELD: &str = "event_id";
 /// writer, so it can never relabel one.
 fn stamped_agent(payload: &Value) -> &'static str {
     match payload.get(AGENT_FIELD).and_then(Value::as_str) {
-        Some("codex") => "codex",
+        Some(CODEX_AGENT) => CODEX_AGENT,
         _ => CLAUDE_CODE_AGENT,
     }
 }
