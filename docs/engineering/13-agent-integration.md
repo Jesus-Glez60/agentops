@@ -141,6 +141,8 @@ The store logic for every event lives in one place, `agentops_mcp::hooks::handle
 
 `hooks::is_relevant` filters on the client first, so an ordinary tool call (a `Read` with small output, a `PreToolUse` with nothing to warn about) costs no store open and no HTTP call. Before milestone 1, hooks always opened the local store, even in a remote-connected repo, so their events and pins went to an orphaned local graph.
 
+Each event also has a host-neutral name (H3), which `hook-capture` and the hooks route accept alongside Claude Code's: `session.open` (`SessionStart`), `prompt.submit` (`UserPromptSubmit`), `tool.before` (`PreToolUse`), `tool.after` (`PostToolUse`), `tool.failed` (`PostToolUseFailure`) and `session.close` (`SessionEnd`, client-only). `hooks::canonical_event` maps them at the entry points, so everything past them, and the wire, still carries the internal names. `SubagentStart` has no neutral name.
+
 | Event | What it does |
 | --- | --- |
 | `PostToolUse` | Categorizes the call (edit, git, web) into `session_events`. Every file read becomes a `file_read` event and every `Grep`/`Glob` a `search` event (milestone 3b, F68). A read is the `Read` tool or a Bash command that only reads one file (`cat`, `head`, `tail`, `sed -n`). The event stores the repo-relative path or the pattern, never content. `hook-capture` works out that path (`agentops_rel_path`) because the server never sees the repo root, and a read outside the repo isn't recorded. A subagent's events carry its `agent_id`. A read or edit inside the repo is also a work cue (see "Recall during work" below). If output is too large to inline, redacts it and stores it as a `ToolOutput` node, findable by search and `fetch_content`. |

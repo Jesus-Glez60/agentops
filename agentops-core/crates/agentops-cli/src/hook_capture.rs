@@ -52,6 +52,9 @@ pub fn run(event: &str, compress: bool) -> Result<()> {
 /// Everything `run` does except the stdin read and the stdout write, so
 /// tests can drive it with fixture payloads.
 fn process(event: &str, compress: bool, input: &str) -> Result<Option<Value>> {
+    // A host-neutral name (`prompt.submit`, H3) becomes its internal one
+    // here, so everything below, and the server, sees today's names.
+    let event = hooks::canonical_event(event).unwrap_or(event);
     match event {
         // Never fails the hook: a usage sync is bookkeeping.
         "sessionend" => {
@@ -395,6 +398,19 @@ mod tests {
         let events = store.session_events(&agentops_mcp::repo_name(dir.path()), "sess-1").unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_kind, "user_intent");
+    }
+
+    #[test]
+    fn a_host_neutral_event_name_runs_its_claude_code_handler() {
+        let dir = tempfile::tempdir().unwrap();
+        process("prompt.submit", false, &payload(dir.path(), json!({ "prompt": "fix the login bug" }))).unwrap();
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        let events = store.session_events(&agentops_mcp::repo_name(dir.path()), "sess-1").unwrap();
+        assert_eq!(events.iter().map(|e| e.event_kind.as_str()).collect::<Vec<_>>(), ["user_intent"]);
+        // `tool.before` takes the never-failing pretooluse path, rewrite included.
+        let output = process("tool.before", true, &payload(dir.path(), json!({ "tool_name": "Bash", "tool_input": {"command": "cargo test"} }))).unwrap().unwrap();
+        assert!(output["hookSpecificOutput"]["updatedInput"]["command"].as_str().unwrap().contains("compress-output"));
+        assert!(process("prompt.open", false, "{}").is_err(), "an unknown name is still refused");
     }
 
     #[test]

@@ -43,6 +43,26 @@ use crate::budget::{cap, DEFAULT_CHAR_BUDGET};
 /// client-only or unknown.
 pub const STORE_EVENTS: &[&str] = &["posttooluse", "posttoolusefailure", "userpromptsubmit", "sessionstart", "pretooluse", "subagentstart"];
 
+/// Host-neutral event names (H3) and the internal names they stand for.
+/// Claude Code's hook names are the internal ones, so they map to
+/// themselves; any host may send either. Everything past the entry points
+/// (`hook-capture`, the hooks route, [`handle_with_personal`],
+/// [`is_relevant`]) only ever sees internal names, and so does the wire.
+const NEUTRAL_EVENTS: &[(&str, &str)] = &[
+    ("session.open", "sessionstart"),
+    ("prompt.submit", "userpromptsubmit"),
+    ("tool.before", "pretooluse"),
+    ("tool.after", "posttooluse"),
+    ("tool.failed", "posttoolusefailure"),
+    ("session.close", "sessionend"),
+];
+
+/// The internal name for a hook event, whether it was given its
+/// host-neutral or its Claude Code name; `None` for an unknown name.
+pub fn canonical_event(event: &str) -> Option<&'static str> {
+    NEUTRAL_EVENTS.iter().find(|(neutral, internal)| *neutral == event || *internal == event).map(|(_, internal)| *internal).or_else(|| STORE_EVENTS.iter().copied().find(|e| *e == event))
+}
+
 /// Subagent types `subagentstart` seeds. Planning and review agents: the
 /// ones that read code before anything is decided. Matched exactly on the
 /// payload's `agent_type`.
@@ -70,7 +90,7 @@ pub fn handle_with(store: &dyn GraphStore, repo: &str, event: &str, payload: &Va
 /// add up to `PERSONAL_SEED_MAX` of its memories, labelled `personal`.
 /// Work-time cues never use it: files and errors belong to the repo.
 pub fn handle_with_personal(store: &dyn GraphStore, repo: &str, personal: Option<&str>, event: &str, payload: &Value, embedder: Option<&'static (dyn agentops_embeddings::Embedder + Sync)>) -> Result<Option<Value>> {
-    match event {
+    match canonical_event(event).unwrap_or(event) {
         "posttooluse" => post_tool_use(store, repo, personal, payload, embedder),
         "posttoolusefailure" => post_tool_use_failure(store, repo, payload, embedder),
         "userpromptsubmit" => user_prompt_submit(store, repo, personal, payload, embedder),
@@ -89,7 +109,7 @@ pub fn handle_with_personal(store: &dyn GraphStore, repo: &str, personal: Option
 pub fn is_relevant(event: &str, payload: &Value) -> bool {
     let tool_name = payload.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
     let tool_input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
-    match event {
+    match canonical_event(event).unwrap_or(event) {
         "posttooluse" => recorded_post_tool_event(payload, tool_name, &tool_input).is_some() || MEMORY_WRITE_TOOLS.contains(&tool_name) || FOLLOW_TOOLS.contains(&tool_name) || render_tool_response(payload.get("tool_response").unwrap_or(&Value::Null)).chars().count() > DEFAULT_CHAR_BUDGET,
         "pretooluse" => tool_name == "ExitPlanMode" || is_memory_write(tool_name, &tool_input) || detect_secret_exposure(tool_name, &tool_input).is_some() || command_cue(tool_name, &tool_input).is_some(),
         "userpromptsubmit" => payload.get("prompt").and_then(|v| v.as_str()).is_some_and(|p| !p.trim().is_empty() && !is_task_notification(p)),
@@ -124,7 +144,7 @@ pub const CLI_PROTOCOL_FIELD: &str = "cli_protocol";
 /// nothing else to say. Any other event or an up-to-date CLI: unchanged.
 pub fn with_protocol_warning(event: &str, payload: &Value, output: Option<Value>) -> Option<Value> {
     let cli = payload.get(CLI_PROTOCOL_FIELD).and_then(Value::as_u64).unwrap_or(0);
-    if event != "sessionstart" || cli >= u64::from(crate::CLI_PROTOCOL) {
+    if canonical_event(event) != Some("sessionstart") || cli >= u64::from(crate::CLI_PROTOCOL) {
         return output;
     }
     let message = format!("agentops CLI is behind the server (protocol {cli} < {}): reinstall the `agentops` on your PATH (the one hooks run): `cargo install --git https://github.com/Jesus-Glez60/agentops agentops-cli`, or `cargo install --path agentops-core/crates/agentops-cli` inside an AgentOps checkout; then restart Claude Code.", crate::CLI_PROTOCOL);
@@ -1491,6 +1511,24 @@ mod tests {
         assert!(kept["systemMessage"].is_string());
         assert_eq!(warn("sessionstart", json!({ CLI_PROTOCOL_FIELD: crate::CLI_PROTOCOL }), Some(guide.clone())), Some(guide.clone()), "up to date: unchanged");
         assert_eq!(warn("userpromptsubmit", json!({}), None), None, "only session start warns");
+    }
+
+    #[test]
+    fn a_host_neutral_event_name_does_what_its_claude_code_name_does() {
+        for (neutral, internal) in NEUTRAL_EVENTS {
+            assert_eq!(canonical_event(neutral), Some(*internal));
+            assert_eq!(canonical_event(internal), Some(*internal), "Claude Code's name is still accepted");
+        }
+        assert_eq!(canonical_event("subagentstart"), Some("subagentstart"));
+        assert_eq!(canonical_event("prompt.open"), None);
+
+        let (_dir, store, repo) = store();
+        let prompt = |event: &str, session: &str| handle(store.as_ref(), &repo, event, &json!({ "prompt": "fix the login bug", "session_id": session })).unwrap();
+        assert_eq!(prompt("prompt.submit", "s1"), prompt("userpromptsubmit", "s2"));
+        assert_eq!(store.session_events(&repo, "s1").unwrap().iter().filter(|e| e.event_kind == "user_intent").count(), 1, "recorded like a userpromptsubmit");
+        assert!(is_relevant("prompt.submit", &json!({ "prompt": "fix it" })) && !is_relevant("prompt.submit", &json!({ "prompt": " " })));
+        assert!(with_protocol_warning("session.open", &json!({}), None).is_some(), "session.open warns an old CLI like sessionstart");
+        assert!(handle(store.as_ref(), &repo, "prompt.open", &json!({})).is_err(), "an unknown name is still refused");
     }
 
     const ME: &str = "personal--u1";

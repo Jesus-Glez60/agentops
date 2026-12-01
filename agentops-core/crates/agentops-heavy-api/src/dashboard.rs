@@ -657,9 +657,10 @@ static SERVER_EMBEDDER: LocalEmbedder = LocalEmbedder;
 /// the payload. Replies `{"output": <hook stdout JSON or null>}`. Same
 /// personal-API-key auth as `usage_sync_json`.
 pub(crate) async fn hook_event_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, event)): AxumPath<(String, String)>, Query(q): Query<TenantQuery>, Json(payload): Json<Value>) -> (StatusCode, Json<Value>) {
-    if !agentops_mcp::hooks::STORE_EVENTS.contains(&event.as_str()) {
+    // A host-neutral name (`prompt.submit`, H3) is accepted too.
+    let Some(event) = agentops_mcp::hooks::canonical_event(&event).filter(|e| agentops_mcp::hooks::STORE_EVENTS.contains(e)) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("unknown hook event '{event}'") })));
-    }
+    };
     let tenant = match tenant_and_capability(&state, &user, q.tenant.as_deref()).await {
         Ok(t) => t,
         Err(e) => return e,
@@ -1738,8 +1739,16 @@ mod tests {
         let context = body["output"]["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or_default().to_string();
         assert!(context.contains("fix the login bug"), "{body:?}");
 
+        // The host-neutral names (H3) reach the same handlers.
+        let resp = app.clone().oneshot(post("prompt.submit", &owner_token, json!({ "session_id": "s2", "prompt": "fix the signup bug" }))).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = body_json(app.clone().oneshot(post("session.open", &owner_token, json!({ "session_id": "s2", "source": "resume" }))).await.unwrap()).await;
+        assert!(body["output"]["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or_default().contains("fix the signup bug"), "{body:?}");
+
         let resp = app.clone().oneshot(post("nosuchevent", &owner_token, json!({}))).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
+        let resp = app.clone().oneshot(post("session.close", &owner_token, json!({}))).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND, "session end is client-only: no store handler");
         let resp = app.oneshot(post("userpromptsubmit", &other_token, json!({ "session_id": "s1", "prompt": "x" }))).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND, "another tenant must never reach the owner's store");
     }

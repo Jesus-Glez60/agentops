@@ -1652,7 +1652,7 @@ paths:
       security: [{ sessionOrApiKey: [] }]
       parameters:
         - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
-        - { name: event, in: path, required: true, schema: { type: string, enum: [posttooluse, posttoolusefailure, userpromptsubmit, sessionstart, pretooluse, subagentstart] } }
+        - { name: event, in: path, required: true, description: "A Claude Code hook name, or its host-neutral name (H3): session.open, prompt.submit, tool.before, tool.after, tool.failed", schema: { type: string, enum: [posttooluse, posttoolusefailure, userpromptsubmit, sessionstart, pretooluse, subagentstart, session.open, prompt.submit, tool.before, tool.after, tool.failed] } }
         - { name: tenant, in: query, schema: { type: string } }
       requestBody:
         required: true
