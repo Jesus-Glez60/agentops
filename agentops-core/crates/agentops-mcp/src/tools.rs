@@ -383,6 +383,15 @@ pub fn call_tool(mode: AccessMode, name: &str, args: &Value) -> Result<CallToolR
     if mode == AccessMode::Advisor && spec.access == AccessMode::Full {
         return Ok(CallToolResult::error(format!("tool '{name}' requires Full access mode")));
     }
+    // A session that handed its task off (H4) can't write; ending it,
+    // reporting its usage and handing off again stay open.
+    if !spec.annotations.read_only_hint && !["end_session", "report_usage", "hand_off_session"].contains(&name) {
+        if let (Some(session), Ok((store, repo))) = (get_str(args, "session_id"), repo_context(args)) {
+            if let Some(reason) = crate::handoff::refusal(store.as_ref(), &repo, session).map_err(|e| format!("{e:#}"))? {
+                return Ok(CallToolResult::error(reason));
+            }
+        }
+    }
 
     Ok(match (spec.handler)(args) {
         Ok(text) => CallToolResult::success(text),
@@ -1099,10 +1108,16 @@ fn tool_get_session(args: &Value) -> anyhow::Result<String> {
     let (store, repo) = repo_context(args)?;
     let session_id = get_str(args, "session_id").ok_or_else(|| anyhow::anyhow!("missing required 'session_id'"))?;
     let events = store.session_events(&repo, session_id)?;
-    if events.is_empty() {
+    let handoffs = crate::handoff::session_lines(store.as_ref(), &repo, session_id)?;
+    if events.is_empty() && handoffs.is_empty() {
         return Ok(format!("No activity recorded for session '{session_id}' in {repo}."));
     }
-    Ok(events.iter().map(|e| format!("- [{}] {}: {}", e.created_at, e.tool_name, e.description)).collect::<Vec<_>>().join("\n"))
+    let mut lines: Vec<String> = events.iter().map(|e| format!("- [{}] {}: {}", e.created_at, e.tool_name, e.description)).collect();
+    if !handoffs.is_empty() {
+        lines.push("Handoffs:".to_string());
+        lines.extend(handoffs);
+    }
+    Ok(lines.join("\n"))
 }
 
 /// The prioritized, size-budgeted counterpart to `get_session`'s flat
@@ -1823,6 +1838,30 @@ mod tests {
     /// note) that happen to share one `session_id` must show up as one
     /// correlated feed via `get_session`, protocol-native (nothing
     /// AgentOps-specific about how the caller got the id).
+    #[test]
+    fn a_handed_off_session_is_refused_writes_but_can_end_and_its_receiver_can_hand_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().to_string();
+        crate::scan::scan_and_persist(dir.path(), false).unwrap();
+        call_tool(AccessMode::Full, "add_note", &json!({ "path": path, "title": "Ledger plan", "body": "Move it to Postgres.", "note_type": "decision", "session_id": "s1" })).unwrap();
+        let text = |r: CallToolResult| serde_json::to_value(&r).unwrap().to_string();
+        let handed = call_tool(AccessMode::Full, "hand_off_session", &json!({ "path": path, "session_id": "s1", "to_agent": "codex" })).unwrap();
+        assert!(!handed.is_error, "{}", text(handed));
+
+        let refused = call_tool(AccessMode::Full, "add_note", &json!({ "path": path, "title": "Late note", "body": "x", "note_type": "gotcha", "session_id": "s1" })).unwrap();
+        assert!(refused.is_error && text(refused).contains("one writer per task"));
+        let ended = call_tool(AccessMode::Full, "end_session", &json!({ "path": path, "session_id": "s1" })).unwrap();
+        assert!(!text(ended).contains("one writer per task"), "session end still runs");
+        assert!(call_tool(AccessMode::Full, "get_session", &json!({ "path": path, "session_id": "s1" })).map(text).unwrap().contains("handed off to codex (pending)"));
+
+        let (store, repo) = repo_context(&json!({ "path": path })).unwrap();
+        let receipt = store.handoffs(&repo, Some("s1")).unwrap().remove(0);
+        crate::handoff::receive(store.as_ref(), &repo, "s2", "codex", receipt.receipt_id, &receipt.content_hash).unwrap();
+        assert!(call_tool(AccessMode::Full, "get_session", &json!({ "path": path, "session_id": "s2" })).map(text).unwrap().contains("received from claude-code session s1"));
+        let back = call_tool(AccessMode::Full, "hand_off_session", &json!({ "path": path, "session_id": "s2", "from_agent": "codex", "to_agent": "claude-code" })).unwrap();
+        assert!(!back.is_error, "the receiver hands back with a new handoff: {}", text(back));
+    }
+
     #[test]
     fn two_calls_sharing_a_session_id_produce_one_correlated_feed() {
         let dir = tempfile::tempdir().unwrap();

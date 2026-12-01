@@ -48,7 +48,15 @@ pub fn hand_off(store: &dyn GraphStore, repo: &str, from_session: &str, from_age
     if let Some(open) = store.open_handoff_from(repo, from_session)? {
         anyhow::bail!("session {from_session} is already handed off to {} (receipt {})", open.to_agent, open.receipt_id);
     }
-    let guide = crate::session_guide::build(store, repo, from_session)?;
+    let mut guide = crate::session_guide::build(store, repo, from_session)?;
+    // A session that took this task from another agent hands that context
+    // on too, so a quick hand-back loses nothing (capped like the guide).
+    if let Some(earlier) = store.handoffs(repo, Some(from_session))?.into_iter().filter(|h| h.to_session.as_deref() == Some(from_session)).next_back() {
+        if let Some(text) = store.get_node(repo, earlier.receipt_id)?.and_then(|n| n.content) {
+            let text: String = text.chars().take(crate::session_guide::GUIDE_CHAR_BUDGET).collect();
+            guide = format!("{guide}\n\n## Received from {} (receipt {})\n{}", earlier.from_agent, earlier.receipt_id, text.trim()).trim_start().to_string();
+        }
+    }
     anyhow::ensure!(!guide.is_empty(), "session {from_session} has no recorded activity to hand off");
     let intents: Vec<String> = store.session_events(repo, from_session)?.into_iter().filter(|e| e.event_kind == "user_intent").map(|e| e.description).collect();
     let fields = match llm {
@@ -90,6 +98,31 @@ pub fn receive(store: &dyn GraphStore, repo: &str, to_session: &str, agent: &str
     let text = store.get_node(repo, receipt_id)?.and_then(|n| n.content).ok_or_else(|| anyhow!("receipt {receipt_id}'s guide is gone"))?;
     anyhow::ensure!(agentops_security::api_key::sha256_hex(text.as_bytes()) == content_hash, "receipt {receipt_id}'s stored guide no longer matches its hash");
     Ok(text)
+}
+
+/// Why `session` may not write, when it handed its task off: the message
+/// its refused notes and tool events get. `None` when it may write.
+pub fn refusal(store: &dyn GraphStore, repo: &str, session: &str) -> Result<Option<String>> {
+    Ok(store.open_handoff_from(repo, session)?.map(|h| match h.to_session {
+        Some(to) => format!("AgentOps: this session handed its task to {} (session {to}, receipt {}), so it may no longer write: one writer per task. Hand it back from that session with a new handoff.", h.to_agent, h.receipt_id),
+        None => format!("AgentOps: this session handed its task to {} (receipt {}), so it may no longer write: one writer per task. Until {} starts, `agentops handoff --cancel` takes it back.", h.to_agent, h.receipt_id, h.to_agent),
+    }))
+}
+
+/// `get_session`'s lines for the handoffs `session` gave or took.
+pub fn session_lines(store: &dyn GraphStore, repo: &str, session: &str) -> Result<Vec<String>> {
+    Ok(store
+        .handoffs(repo, Some(session))?
+        .into_iter()
+        .map(|h| {
+            if h.from_session == session {
+                let state = if h.cancelled { "cancelled".to_string() } else { h.to_session.clone().map_or("pending".to_string(), |s| format!("session {s}")) };
+                format!("- [{}] handed off to {} ({state}), receipt {}", h.created_at, h.to_agent, h.receipt_id)
+            } else {
+                format!("- [{}] received from {} session {}, receipt {}", h.created_at, h.from_agent, h.from_session, h.receipt_id)
+            }
+        })
+        .collect())
 }
 
 /// Whether `receipt_id` is bound to `session`: what a client checks after
@@ -169,6 +202,8 @@ mod tests {
         assert!(is_bound_to(&store, "r", r.receipt_id, "s2").unwrap());
         assert_eq!(receive(&store, "r", "s2", "codex", r.receipt_id, &r.content_hash).unwrap(), guide, "a retried session start gets it again");
         assert!(refused("s3", "codex", &r.content_hash).contains("already taken by session s2"));
+        let back = hand_off(&store, "r", "s2", "codex", "claude-code", None, None).unwrap();
+        assert!(back.guide.contains("## Received from claude-code") && back.guide.contains("src/ledger.rs"), "a hand-back carries the task on: {}", back.guide);
         assert!(cancel(&store, "r", r.receipt_id).is_err(), "a taken receipt can't be cancelled");
 
         session(&store, "s4");

@@ -90,7 +90,14 @@ pub fn handle_with(store: &dyn GraphStore, repo: &str, event: &str, payload: &Va
 /// add up to `PERSONAL_SEED_MAX` of its memories, labelled `personal`.
 /// Work-time cues never use it: files and errors belong to the repo.
 pub fn handle_with_personal(store: &dyn GraphStore, repo: &str, personal: Option<&str>, event: &str, payload: &Value, embedder: Option<&'static (dyn agentops_embeddings::Embedder + Sync)>) -> Result<Option<Value>> {
-    match canonical_event(event).unwrap_or(event) {
+    let event = canonical_event(event).unwrap_or(event);
+    // A session that handed its task off (H4) records nothing more.
+    if event != "sessionstart" {
+        if let Some(reason) = crate::handoff::refusal(store, repo, session_id(payload))? {
+            return Ok(handed_off_output(event, payload, &reason));
+        }
+    }
+    match event {
         "posttooluse" => post_tool_use(store, repo, personal, payload, embedder),
         "posttoolusefailure" => post_tool_use_failure(store, repo, payload, embedder),
         "userpromptsubmit" => user_prompt_submit(store, repo, personal, payload, embedder),
@@ -98,6 +105,20 @@ pub fn handle_with_personal(store: &dyn GraphStore, repo: &str, personal: Option
         "pretooluse" => pre_tool_use(store, repo, payload, command_cues_enabled()),
         "subagentstart" => subagent_start(store, repo, personal, payload, embedder),
         other => anyhow::bail!("unknown hook event '{other}'"),
+    }
+}
+
+/// What a handed-off session's hook returns: a tool call is denied (except
+/// `agentops handoff` itself, so `--cancel` still runs), a prompt is told
+/// why, and everything else is silent. Nothing is recorded.
+fn handed_off_output(event: &str, payload: &Value, reason: &str) -> Option<Value> {
+    match event {
+        "pretooluse" => {
+            let command = payload.get("tool_input").and_then(|i| i.get("command")).and_then(Value::as_str).unwrap_or_default();
+            (!command.contains("agentops handoff")).then(|| serde_json::json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason } }))
+        }
+        "userpromptsubmit" => Some(hook_output("UserPromptSubmit", Some(reason), None)),
+        _ => None,
     }
 }
 
@@ -1614,6 +1635,27 @@ mod tests {
         assert!(is_relevant("prompt.submit", &json!({ "prompt": "fix it" })) && !is_relevant("prompt.submit", &json!({ "prompt": " " })));
         assert!(with_protocol_warning("session.open", &json!({}), None).is_some(), "session.open warns an old CLI like sessionstart");
         assert!(handle(store.as_ref(), &repo, "prompt.open", &json!({})).is_err(), "an unknown name is still refused");
+    }
+
+    #[test]
+    fn a_handed_off_session_is_denied_tools_records_nothing_and_cancel_lifts_it() {
+        let store = agentops_graph::SqliteGraphStore::open_in_memory().unwrap();
+        handle(&store, "r", "userpromptsubmit", &json!({ "session_id": "s1", "prompt": "migrate the ledger" })).unwrap();
+        let receipt = crate::handoff::hand_off(&store, "r", "s1", CLAUDE_CODE_AGENT, CODEX_AGENT, None, None).unwrap().receipt;
+        let before = store.session_events("r", "s1").unwrap().len();
+
+        let denied = handle(&store, "r", "pretooluse", &json!({ "session_id": "s1", "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs" } })).unwrap().unwrap();
+        assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], json!("deny"));
+        assert!(denied["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("--cancel"), "{denied}");
+        assert!(handle(&store, "r", "pretooluse", &json!({ "session_id": "s1", "tool_name": "Bash", "tool_input": { "command": "agentops handoff --cancel" } })).unwrap().is_none(), "cancel still runs");
+        assert!(handle(&store, "r", "posttooluse", &json!({ "session_id": "s1", "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs" }, "tool_response": {} })).unwrap().is_none());
+        let told = handle(&store, "r", "userpromptsubmit", &json!({ "session_id": "s1", "prompt": "keep going" })).unwrap().unwrap();
+        assert!(told["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("handed its task to codex"), "{told}");
+        assert_eq!(store.session_events("r", "s1").unwrap().len(), before, "nothing recorded after the handoff");
+        assert!(handle(&store, "r", "pretooluse", &json!({ "session_id": "s2", "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs" } })).unwrap().is_none(), "another session writes freely");
+
+        crate::handoff::cancel(&store, "r", receipt.receipt_id).unwrap();
+        assert!(handle(&store, "r", "pretooluse", &json!({ "session_id": "s1", "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs" } })).unwrap().is_none(), "cancelled: it writes again");
     }
 
     #[test]
