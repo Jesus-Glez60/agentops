@@ -43,9 +43,13 @@ pub fn verify_api_key(raw: &str, expected_hash: &str) -> Result<()> {
 /// without duplicating this logic — `verify_api_key` alone only helps once
 /// you already know *which* row's hash to compare against.
 pub fn hash_api_key(raw: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(raw.as_bytes());
-    hex_encode(&hasher.finalize())
+    sha256_hex(raw.as_bytes())
+}
+
+/// SHA-256 of `bytes` as 64 lowercase hex characters: the one helper for
+/// content hashes (a note slug's suffix, a handoff receipt).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex_encode(&Sha256::digest(bytes))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -75,6 +79,11 @@ pub fn check_bearer_api_key(headers: &axum::http::HeaderMap, expected_hash: Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_hex_matches_the_standard_test_vector() {
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
 
     #[test]
     fn a_freshly_generated_key_verifies_against_its_own_hash() {

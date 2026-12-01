@@ -83,13 +83,11 @@ pub fn slug(title: &str) -> String {
 /// different one, and the secret itself is never stored. The title is
 /// trimmed first, so `add_note` and `retitle_note` hash the same text.
 fn redacted_title_and_slug(title: &str) -> (agentops_security::RedactionResult, String) {
-    use sha2::{Digest, Sha256};
     let title = title.trim();
     let masked = agentops_security::redact(title);
     let mut slug = slug(&masked.text);
     if masked.redacted_count > 0 {
-        let digest: String = Sha256::digest(title.as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect();
-        slug = format!("{slug}-{digest}");
+        slug = format!("{slug}-{}", &agentops_security::api_key::sha256_hex(title.as_bytes())[..8]);
     }
     (masked, slug)
 }

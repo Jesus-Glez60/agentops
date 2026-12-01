@@ -452,6 +452,16 @@ mod tests {
         }
     }
 
+    /// Stored rejections and not-worth verdicts compare against this digest,
+    /// so its framing is pinned: a change here re-judges every stored one.
+    #[test]
+    fn the_sources_digest_framing_is_pinned() {
+        let r = Repo::new();
+        let (a, b) = (r.memory("Pool A", "Body A.", at(1.0)), r.memory("Pool B", "Body B.", at(0.9)));
+        let framed: String = [a.min(b), a.max(b)].iter().map(|&id| { let n = r.node(id).unwrap(); format!("{id}\u{1f}{}\u{1f}{}\u{1e}", n.name.unwrap_or_default(), n.content.unwrap_or_default()) }).collect();
+        assert_eq!(sources_digest(r.store.as_ref(), &r.repo, &[b, a]).unwrap(), agentops_security::api_key::sha256_hex(framed.as_bytes()));
+    }
+
     const MERGED: &str = r#"{"worth": true, "kind": "gotcha", "title": "The pool runs out under load", "body": "Both say the same."}"#;
     const NOT_WORTH: &str = r#"{"worth": false}"#;
 
