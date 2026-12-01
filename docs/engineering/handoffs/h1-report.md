@@ -8,7 +8,7 @@
 - There is no `stated` origin.
 - The model is joined at read time from `session_usage` instead of being stored on each memory.
 
-The production `classify-origins --apply` has **not** run; it waits for the author's approval of the dry-run counts in §2.
+The production `classify-origins --apply` ran after the author approved the dry-run counts in §2.
 
 | Done when | Result | |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ The production `classify-origins --apply` has **not** run; it waits for the auth
 | A rescan leaves the columns unchanged | `set_provenance_fills_only_empty_fields_survives_a_rescan...`, on both stores | Met |
 | No origin → `NeedsReview`; `legacy` stays as it was | Changed with the author: unknowns are recorded (`import` or `legacy`) and never demoted | Met as changed |
 | `migrate-graph` preserves the columns | `migrate_graph_copies_class_scope_claims_proposals_and_verdicts_and_skips_unmapped_ids` now also asserts provenance (Postgres, on CI) | Met |
-| `recall-stats --by-writer` prints one row per agent and model | `splits_shown_and_followed_by_writer_with_the_model_from_session_usage`. Live today it is one `unknown` row (585 shown, 4 followed), because nothing has been classified yet | Met; live rows wait for the apply |
+| `recall-stats --by-writer` prints one row per agent and model | `splits_shown_and_followed_by_writer_with_the_model_from_session_usage`; live rows in §2 | Met |
 | Shared gates hold | See `h2-report.md` (the same deploy) | Met |
 
 ## 1. What shipped (`eabb619`)
@@ -46,7 +46,20 @@ The command ran from the CI image on the app's network, with the app's `AGENTOPS
 | Consolidation tag → `consolidation` | 11 |
 | No evidence → `legacy` | 357 |
 
-77% land in `legacy`, as expected: hook events exist for few sessions (gotcha 195365). **`--apply` waits for the author's approval.**
+77% land in `legacy`, as expected: hook events exist for few sessions (gotcha 195365).
+
+**Applied 2026-12-01** with the author's approval. The apply wrote the same counts as the dry run, and a dry run afterwards reports all 463 memories as already classified.
+
+The live `recall/stats` writer split afterwards:
+
+| Agent | Model | Origin | Shown | Followed |
+| --- | --- | --- | --- | --- |
+| claude-code | claude-opus-5-5 | agent | 44 | 0 |
+| consolidation | unknown | consolidation | 5 | 0 |
+| unknown | unknown | import | 41 | 1 |
+| unknown | unknown | legacy | 501 | 3 |
+
+The model join works live. Classified consolidation proposals have no session (rule 1 can't recover one), so their model reads `unknown`.
 
 ## 3. Live checks
 
