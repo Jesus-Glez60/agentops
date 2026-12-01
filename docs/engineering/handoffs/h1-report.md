@@ -27,7 +27,7 @@ The production `classify-origins --apply` ran after the author approved the dry-
   - It is never set by `upsert_node`.
 - **Writers.** Each write path sets provenance only for a memory it created:
   - The `add_note` tool sets origin from the tags (import, consolidation, else agent), takes the session from `session_id`, and takes the agent from the MCP client's name, lowercased. The stdio server now captures `initialize.clientInfo.name` (`str::to_lowercase`). Hosted `/mcp` has no `clientInfo` and drops a caller-sent `_client`, so a caller can't name its own writer.
-  - The PostToolUse hook stamps `claude-code` and the session, but only for an `add_note` whose reply says `already_exists: false`. `set_memory_class` and `set_memory_scope` also log `memory_written`, and they never stamp (gotcha 460160).
+  - The PostToolUse hook stamps the agent and the session, but only for an `add_note` whose reply says `already_exists: false`. `set_memory_class` and `set_memory_scope` also log `memory_written`, and they never stamp (gotcha 460160). The agent was always `claude-code` here; since H3 (`c4b7148`) it is `codex` when the hook says `--agent codex`, else `claude-code`.
   - Consolidation proposals record `consolidation` and their session.
   - The MEMORY.md import records `import`.
   - A note file found on disk is recorded as `import` with an unknown writer. `ingest_vault` reports `created_ids`, so `add_note`'s own ingest never pre-empts the tool's `agent` origin.
@@ -73,6 +73,6 @@ The model join works live. Classified consolidation proposals have no session (r
 - Subagent memories are recorded as `claude-code`, with the parent session's model. `agent_id` is in `memory_written`, but H1 doesn't store it.
 - The model is the session's largest-output model, which can misattribute a subagent's model (gotcha 54236).
 - A session that never reaches SessionEnd has no usage row, so its model is unknown.
-- Hosted `add_note` without hooks (Codex over HTTP) leaves agent and session NULL until H3's events carry them.
+- Hosted `add_note` without hooks leaves agent and session NULL. H3 didn't change that: its events carry the agent on hook calls, not on hosted `/mcp`.
 - An origin from tags is a caller's assertion: anyone can add the import tag. On hosted `/mcp`, `session_id` is a caller's assertion too. It is kept, because callers pass it to correlate their activity.
 - Whether to demote any unknown-origin memories is decided in the Hermes doc's section 8, using `--by-writer` data after the apply.

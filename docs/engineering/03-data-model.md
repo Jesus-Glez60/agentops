@@ -121,7 +121,7 @@ A `References` edge whose target disappeared is deleted (`delete_edge`). The aut
 
 | Table | Purpose |
 | --- | --- |
-| `nodes` | All nodes. Indexes `(repo, kind)`, `(repo, path)`, `(repo, prominence)`. |
+| `nodes` | All nodes. Indexes `(repo, kind)`, `(repo, path)`, `(repo, prominence)`, `(repo, written_in_session)`. Provenance (H1): `written_by_agent`, `written_in_session`, `origin` (`agent`, `consolidation`, `import`, `legacy`), write-once through `set_provenance`, never set by `upsert_node`. |
 | `edges` | `src_id`, `dst_id` (FK to `nodes`), `relation`, `weight`, `updated_at`. Indexes `(repo, src_id)`, `(repo, dst_id)`. |
 | `scan_history` | One row per scan with added/changed/removed counts. |
 | `scan_history_entries` | Per-node changes of a scan. `node_id` is deliberately not an FK, since removed nodes are already deleted. |
@@ -130,6 +130,7 @@ A `References` edge whose target disappeared is deleted (`delete_edge`). The aut
 | `session_events` | Per-session activity and knowledge-reuse "hits" (`event_kind`, `node_id`). `agent_id` names the subagent an event came from (`NULL` for the main session), so work-time recall can keep each context apart (milestone 3b). |
 | `recall_shown` | One row per memory shown in one context of a session, keyed `(repo, session_id, context, node_id)`, with how it was shown (`source`: `prompt_seed`, `subagent_seed`, `file_cue`, `error_cue`). `context` is a subagent's id, or `main#<n>` after the main context's n-th compaction. `GraphStore::claim_shown` inserts with `ON CONFLICT DO NOTHING` and returns only the new rows, so parallel hooks can't show one memory twice (milestone 4, F71). |
 | `consolidation_proposals` | One row per consolidation proposal ([ADR 0056](adr/0056-consolidation-proposals.md)): `proposal_id` (the proposal's node), `source_ids` (comma-separated), `sources_digest` (SHA-256 of the sorted sources' ids, titles and bodies), `state` (`proposed`, `accepted` or `rejected`, a CHECK), `created_at` TEXT. A rejected row outlives its deleted node, so unchanged sources aren't proposed again. |
+| `hook_replies` | One row per hook event's idempotency key (H3), keyed `(repo, event_id)`: `state` `pending` or `done`, the stored `output`. A retried POST with a done key gets the stored reply; a failed event releases its key. |
 | `tasks`, `task_links` | Native tasks; partial unique index on `(external_source, external_id)` for synced issues. |
 | `nodes_fts` | FTS5 external-content index over `name`, `content`, kept in sync by triggers. |
 | `doc_pages` | One generated `DocPage` per repo, as opaque JSON. |
@@ -225,7 +226,7 @@ All SQLite, one shared file per store with a `tenant` column, except docbrain's 
 
 ### History
 
-The 20 SQLite graph steps, oldest first:
+The 29 SQLite graph steps, oldest first:
 
 1. `nodes`
 2. `edges`
@@ -253,6 +254,9 @@ The 20 SQLite graph steps, oldest first:
 24. `recall_shown` (milestone 4; Postgres: `CREATE TABLE IF NOT EXISTS` in `schema.sql`)
 25. `nodes.applies_to` (milestone 4: the hosts a memory is tied to, a JSON list; NULL for everywhere; Postgres: `ADD COLUMN IF NOT EXISTS`)
 26. `consolidation_proposals` (milestone 4, ADR 0056; Postgres: `CREATE TABLE IF NOT EXISTS`)
+27. `consolidation_not_worth` (milestone 5: "not worth" verdicts, so an unchanged candidate isn't sent to the LLM again)
+28. `nodes.written_by_agent`, `written_in_session`, `origin` (H1 provenance; nullable, no default; Postgres: `ADD COLUMN IF NOT EXISTS`)
+29. `hook_replies` (H3: idempotency keys for hook events; Postgres: `CREATE TABLE IF NOT EXISTS`)
 
 The vector table is created separately (`vec_table_migration`).
 

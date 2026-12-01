@@ -38,6 +38,16 @@ Every "Done when" row holds except one shared gate, which is marked not met. The
 - **Retry tail.** `prompt.submit` against a server that accepts but never answers took 6.1 s: two 3 s attempts. That's inside the 10 s hook timeout.
 - **Trust.** The live run used `--dangerously-bypass-hook-trust`. **Unverified:** a normal session after trusting the six hooks in `/hooks`.
 
+## Codex setup
+
+What a Codex user needs beyond `agentops connect --agents codex`:
+
+1. Trust the six AgentOps hooks in Codex's `/hooks` screen. Untrusted hooks don't run; the live check bypassed this with `--dangerously-bypass-hook-trust`.
+2. Set a model the account serves in `~/.codex/config.toml`. A ChatGPT login doesn't serve `gpt-5.5`; the live run used `-m gpt-5.6-terra`.
+3. Export `AGENTOPS_API_KEY` in the shell Codex starts from, so the hooks can reach the server.
+
+All tests in this report ran on thedamnserver through `agentops-test-remote`, not locally.
+
 ## 3. The work eval gate
 
 **Not met: graph drift, not code.** All three runs score 5/20 (MRR 0.250). H2's runs scored 6/20.
@@ -60,6 +70,6 @@ Restoring e09 means making the PM2-logs gotcha outrank a stale-port note for thi
 
 - **No error cues for Codex.** A failed Bash call fires a plain `PostToolUse` with an empty response and no exit code (gotcha 484565).
 - **Codex memories have no model.** Codex sends `model` on every hook, but there's no usage parser for its transcript, and H1 joins the model from usage.
-- **The `agent` field is the client's claim.** It's bounded to `claude-code` and `codex`, and write-once means it can never relabel a note.
+- **The `agent` field is the client's claim.** Any client can post `agent=codex`, and the first claim on a note is permanent: provenance is write-once, so a wrong claim can't be corrected either. It's bounded to `claude-code` and `codex`.
 - **Connecting a subset of agents un-ignores the others' files.** `agentops connect` for a subset of agents makes Ruler rewrite its `.gitignore` block for only those agents (gotcha 70750, seen again as 504051). In this repo, `.agents/skills` is left untracked.
 - **Two probe memories, 506321 and 508933,** are temporal and stop being recalled on 2026-12-03.
