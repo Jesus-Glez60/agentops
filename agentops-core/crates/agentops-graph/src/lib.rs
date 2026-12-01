@@ -818,6 +818,10 @@ pub struct Handoff {
     pub llm_fields: bool,
     pub created_at: String,
     pub cancelled: bool,
+    /// Unbound, uncancelled and older than `HANDOFF_TTL_HOURS`: it no longer
+    /// refuses the outgoing session and can't be bound. Computed by the
+    /// store; ignored by `record_handoff`.
+    pub expired: bool,
 }
 
 /// How long an unbound handoff waits for its incoming session.
@@ -1260,8 +1264,9 @@ pub trait GraphStore {
     fn finish_hook_reply(&self, repo: &str, key: &str, output: Option<&str>) -> Result<()>;
     /// Drops a claimed key whose event failed, so a retry runs it again.
     fn release_hook_reply(&self, repo: &str, key: &str) -> Result<()>;
-    /// Records a new, unbound handoff (H4). `to_session`, `created_at` and
-    /// `cancelled` in `handoff` are ignored: it starts unbound, now.
+    /// Records a new, unbound handoff (H4). `to_session`, `created_at`,
+    /// `cancelled` and `expired` in `handoff` are ignored: it starts
+    /// unbound, now.
     fn record_handoff(&self, repo: &str, handoff: &Handoff) -> Result<()>;
     /// Every handoff of `repo`, oldest first; with `session`, only those it
     /// handed off or received.
@@ -1273,8 +1278,8 @@ pub trait GraphStore {
     /// session. False when it isn't one; the caller checks the hash and
     /// agent first.
     fn bind_handoff(&self, repo: &str, receipt_id: i64, to_session: &str) -> Result<bool>;
-    /// Cancels an unbound handoff. False when it is bound, cancelled or
-    /// unknown.
+    /// Cancels an unbound, unexpired handoff. False when it is bound,
+    /// cancelled, expired or unknown.
     fn cancel_handoff(&self, repo: &str, receipt_id: i64) -> Result<bool>;
     /// Every event recorded for `repo` across *every* session_id, optionally
     /// filtered to one `event_kind` ("hit" or "activity") — unlike

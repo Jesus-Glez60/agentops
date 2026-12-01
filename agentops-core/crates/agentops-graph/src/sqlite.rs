@@ -477,10 +477,18 @@ const MIGRATIONS_SLICE: &[M<'_>] = &[
     ),
 ];
 
-const HANDOFF_SELECT: &str = "SELECT receipt_id, from_session, from_agent, to_agent, to_session, content_hash, reason, llm_fields, created_at, cancelled_at IS NOT NULL FROM session_handoffs";
+/// An unbound handoff still waiting for its incoming session: the one rule
+/// for "live" that refusing, binding, cancelling and `expired` share.
+fn handoff_live() -> String {
+    format!("(to_session IS NULL AND cancelled_at IS NULL AND created_at > datetime('now', '-{} hours'))", crate::HANDOFF_TTL_HOURS)
+}
+
+fn handoff_select() -> String {
+    format!("SELECT receipt_id, from_session, from_agent, to_agent, to_session, content_hash, reason, llm_fields, created_at, cancelled_at IS NOT NULL, (to_session IS NULL AND cancelled_at IS NULL AND NOT {}) FROM session_handoffs", handoff_live())
+}
 
 fn row_to_handoff(r: &rusqlite::Row) -> rusqlite::Result<crate::Handoff> {
-    Ok(crate::Handoff { receipt_id: r.get(0)?, from_session: r.get(1)?, from_agent: r.get(2)?, to_agent: r.get(3)?, to_session: r.get(4)?, content_hash: r.get(5)?, reason: r.get(6)?, llm_fields: r.get(7)?, created_at: r.get(8)?, cancelled: r.get(9)? })
+    Ok(crate::Handoff { receipt_id: r.get(0)?, from_session: r.get(1)?, from_agent: r.get(2)?, to_agent: r.get(3)?, to_session: r.get(4)?, content_hash: r.get(5)?, reason: r.get(6)?, llm_fields: r.get(7)?, created_at: r.get(8)?, cancelled: r.get(9)?, expired: r.get(10)? })
 }
 
 fn migrations() -> Migrations<'static> {
@@ -1215,23 +1223,23 @@ impl GraphStore for SqliteGraphStore {
     }
 
     fn handoffs(&self, repo: &str, session: Option<&str>) -> Result<Vec<crate::Handoff>> {
-        let mut stmt = self.conn.prepare(&format!("{HANDOFF_SELECT} WHERE repo = ?1 AND (?2 IS NULL OR from_session = ?2 OR to_session = ?2) ORDER BY created_at, rowid"))?;
+        let mut stmt = self.conn.prepare(&format!("{} WHERE repo = ?1 AND (?2 IS NULL OR from_session = ?2 OR to_session = ?2) ORDER BY created_at, rowid", handoff_select()))?;
         let rows = stmt.query_map(rusqlite::params![repo, session], row_to_handoff)?;
         rows.map(|r| r.map_err(anyhow::Error::from)).collect()
     }
 
     fn open_handoff_from(&self, repo: &str, session: &str) -> Result<Option<crate::Handoff>> {
-        let sql = format!("{HANDOFF_SELECT} WHERE repo = ?1 AND from_session = ?2 AND cancelled_at IS NULL AND (to_session IS NOT NULL OR created_at > datetime('now', '-{} hours')) ORDER BY created_at DESC, rowid DESC LIMIT 1", crate::HANDOFF_TTL_HOURS);
+        let sql = format!("{} WHERE repo = ?1 AND from_session = ?2 AND ((to_session IS NOT NULL AND cancelled_at IS NULL) OR {}) ORDER BY created_at DESC, rowid DESC LIMIT 1", handoff_select(), handoff_live());
         Ok(self.conn.query_row(&sql, rusqlite::params![repo, session], row_to_handoff).optional()?)
     }
 
     fn bind_handoff(&self, repo: &str, receipt_id: i64, to_session: &str) -> Result<bool> {
-        let sql = format!("UPDATE session_handoffs SET to_session = ?3 WHERE repo = ?1 AND receipt_id = ?2 AND to_session IS NULL AND cancelled_at IS NULL AND created_at > datetime('now', '-{} hours')", crate::HANDOFF_TTL_HOURS);
+        let sql = format!("UPDATE session_handoffs SET to_session = ?3 WHERE repo = ?1 AND receipt_id = ?2 AND {}", handoff_live());
         Ok(self.conn.execute(&sql, rusqlite::params![repo, receipt_id, to_session])? == 1)
     }
 
     fn cancel_handoff(&self, repo: &str, receipt_id: i64) -> Result<bool> {
-        Ok(self.conn.execute("UPDATE session_handoffs SET cancelled_at = CURRENT_TIMESTAMP WHERE repo = ?1 AND receipt_id = ?2 AND to_session IS NULL AND cancelled_at IS NULL", rusqlite::params![repo, receipt_id])? == 1)
+        Ok(self.conn.execute(&format!("UPDATE session_handoffs SET cancelled_at = CURRENT_TIMESTAMP WHERE repo = ?1 AND receipt_id = ?2 AND {}", handoff_live()), rusqlite::params![repo, receipt_id])? == 1)
     }
 
     fn record_not_worth(&self, repo: &str, candidate_id: &str, sources_digest: &str) -> Result<()> {
@@ -2026,7 +2034,7 @@ mod tests {
     }
 
     fn handoff(receipt_id: i64, from: &str) -> crate::Handoff {
-        crate::Handoff { receipt_id, from_session: from.into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: Some("quota".into()), llm_fields: false, created_at: String::new(), cancelled: false }
+        crate::Handoff { receipt_id, from_session: from.into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: Some("quota".into()), llm_fields: false, created_at: String::new(), cancelled: false, expired: false }
     }
 
     #[test]
@@ -2052,6 +2060,9 @@ mod tests {
         store.conn.execute("UPDATE session_handoffs SET created_at = datetime('now', '-25 hours') WHERE receipt_id = 9", []).unwrap();
         assert!(store.open_handoff_from("repo-a", "s6").unwrap().is_none(), "expired: closed");
         assert!(!store.bind_handoff("repo-a", 9, "s7").unwrap(), "an expired receipt doesn't bind");
+        assert!(!store.cancel_handoff("repo-a", 9).unwrap(), "nor cancels");
+        let expired = |id: i64| store.handoffs("repo-a", None).unwrap().into_iter().find(|h| h.receipt_id == id).unwrap().expired;
+        assert_eq!((expired(7), expired(8), expired(9)), (false, false, true), "only the unbound, uncancelled, old one is expired");
         assert_eq!(store.handoffs("repo-a", None).unwrap().iter().map(|h| h.receipt_id).collect::<Vec<_>>(), vec![9, 7, 8], "oldest first: 9 was backdated");
     }
 

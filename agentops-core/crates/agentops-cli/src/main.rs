@@ -3024,7 +3024,7 @@ mod tests {
         src.record_not_worth(&repo, &format!("d{a}-{c}"), "stale").unwrap();
         src.record_not_worth(&repo, &format!("m{a}-999999"), "d2").unwrap();
         let guide = src.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.clone(), path: Some("handoff:s1".into()), name: Some("handoff".into()), container: None, start_line: None, end_line: None, content: Some("guide".into()) }).unwrap();
-        let handoff = |receipt_id: i64| agentops_graph::Handoff { receipt_id, from_session: "s1".into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: Some("quota".into()), llm_fields: true, created_at: String::new(), cancelled: false };
+        let handoff = |receipt_id: i64| agentops_graph::Handoff { receipt_id, from_session: "s1".into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: Some("quota".into()), llm_fields: true, created_at: String::new(), cancelled: false, expired: false };
         src.record_handoff(&repo, &handoff(guide)).unwrap();
         src.bind_handoff(&repo, guide, "s2").unwrap();
         src.record_handoff(&repo, &handoff(999_999)).unwrap();

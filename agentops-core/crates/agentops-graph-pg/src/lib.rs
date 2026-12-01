@@ -356,10 +356,18 @@ fn row_to_scan_history(row: &tokio_postgres::Row) -> ScanHistory {
 
 const SCAN_HISTORY_COLUMNS: &str = "id, repo, started_at::text AS started_at, files_added, files_changed, files_removed, symbols_added, symbols_changed, symbols_removed, notes_added";
 
-const HANDOFF_SELECT: &str = "SELECT receipt_id, from_session, from_agent, to_agent, to_session, content_hash, reason, llm_fields, created_at::text, cancelled_at IS NOT NULL FROM session_handoffs";
+/// An unbound handoff still waiting for its incoming session: the one rule
+/// for "live" that refusing, binding, cancelling and `expired` share.
+fn handoff_live() -> String {
+    format!("(to_session IS NULL AND cancelled_at IS NULL AND created_at > now() - interval '{} hours')", agentops_graph::HANDOFF_TTL_HOURS)
+}
+
+fn handoff_select() -> String {
+    format!("SELECT receipt_id, from_session, from_agent, to_agent, to_session, content_hash, reason, llm_fields, created_at::text, cancelled_at IS NOT NULL, (to_session IS NULL AND cancelled_at IS NULL AND NOT {}) FROM session_handoffs", handoff_live())
+}
 
 fn row_to_handoff(r: &tokio_postgres::Row) -> agentops_graph::Handoff {
-    agentops_graph::Handoff { receipt_id: r.get(0), from_session: r.get(1), from_agent: r.get(2), to_agent: r.get(3), to_session: r.get(4), content_hash: r.get(5), reason: r.get(6), llm_fields: r.get(7), created_at: r.get(8), cancelled: r.get(9) }
+    agentops_graph::Handoff { receipt_id: r.get(0), from_session: r.get(1), from_agent: r.get(2), to_agent: r.get(3), to_session: r.get(4), content_hash: r.get(5), reason: r.get(6), llm_fields: r.get(7), created_at: r.get(8), cancelled: r.get(9), expired: r.get(10) }
 }
 
 impl GraphStore for PostgresGraphStore {
@@ -1080,7 +1088,7 @@ impl GraphStore for PostgresGraphStore {
     fn handoffs(&self, repo: &str, session: Option<&str>) -> Result<Vec<agentops_graph::Handoff>> {
         self.rt.block_on(async {
             let client = self.pool.get().await?;
-            let rows = client.query(&format!("{HANDOFF_SELECT} WHERE repo = $1 AND ($2::text IS NULL OR from_session = $2 OR to_session = $2) ORDER BY created_at, receipt_id"), &[&repo, &session]).await?;
+            let rows = client.query(&format!("{} WHERE repo = $1 AND ($2::text IS NULL OR from_session = $2 OR to_session = $2) ORDER BY created_at, receipt_id", handoff_select()), &[&repo, &session]).await?;
             Ok(rows.iter().map(row_to_handoff).collect())
         })
     }
@@ -1088,7 +1096,7 @@ impl GraphStore for PostgresGraphStore {
     fn open_handoff_from(&self, repo: &str, session: &str) -> Result<Option<agentops_graph::Handoff>> {
         self.rt.block_on(async {
             let client = self.pool.get().await?;
-            let sql = format!("{HANDOFF_SELECT} WHERE repo = $1 AND from_session = $2 AND cancelled_at IS NULL AND (to_session IS NOT NULL OR created_at > now() - interval '{} hours') ORDER BY created_at DESC, receipt_id DESC LIMIT 1", agentops_graph::HANDOFF_TTL_HOURS);
+            let sql = format!("{} WHERE repo = $1 AND from_session = $2 AND ((to_session IS NOT NULL AND cancelled_at IS NULL) OR {}) ORDER BY created_at DESC, receipt_id DESC LIMIT 1", handoff_select(), handoff_live());
             Ok(client.query_opt(&sql, &[&repo, &session]).await?.as_ref().map(row_to_handoff))
         })
     }
@@ -1096,7 +1104,7 @@ impl GraphStore for PostgresGraphStore {
     fn bind_handoff(&self, repo: &str, receipt_id: i64, to_session: &str) -> Result<bool> {
         self.rt.block_on(async {
             let client = self.pool.get().await?;
-            let sql = format!("UPDATE session_handoffs SET to_session = $3 WHERE repo = $1 AND receipt_id = $2 AND to_session IS NULL AND cancelled_at IS NULL AND created_at > now() - interval '{} hours'", agentops_graph::HANDOFF_TTL_HOURS);
+            let sql = format!("UPDATE session_handoffs SET to_session = $3 WHERE repo = $1 AND receipt_id = $2 AND {}", handoff_live());
             Ok(client.execute(&sql, &[&repo, &receipt_id, &to_session]).await? == 1)
         })
     }
@@ -1104,7 +1112,7 @@ impl GraphStore for PostgresGraphStore {
     fn cancel_handoff(&self, repo: &str, receipt_id: i64) -> Result<bool> {
         self.rt.block_on(async {
             let client = self.pool.get().await?;
-            Ok(client.execute("UPDATE session_handoffs SET cancelled_at = now() WHERE repo = $1 AND receipt_id = $2 AND to_session IS NULL AND cancelled_at IS NULL", &[&repo, &receipt_id]).await? == 1)
+            Ok(client.execute(&format!("UPDATE session_handoffs SET cancelled_at = now() WHERE repo = $1 AND receipt_id = $2 AND {}", handoff_live()), &[&repo, &receipt_id]).await? == 1)
         })
     }
 
@@ -1652,10 +1660,16 @@ mod tests {
     /// this anywhere), otherwise a local `pgvector/pgvector` container.
     /// Skips (not fails) when nothing is reachable, so this crate's test
     /// suite doesn't hard-require Docker/Postgres on every machine.
+    /// The test Postgres, or `None` to skip, but only when
+    /// `AGENTOPS_TEST_DATABASE_URL` is unset (a laptop run against the
+    /// default local port). With it set, as on the CI server, an
+    /// unreachable database fails the test (gotcha 54237).
     fn test_store() -> Option<PostgresGraphStore> {
-        let url = std::env::var("AGENTOPS_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:test@localhost:5433/agentops_test".to_string());
+        let set = std::env::var("AGENTOPS_TEST_DATABASE_URL").ok();
+        let url = set.clone().unwrap_or_else(|| "postgres://postgres:test@localhost:5433/agentops_test".to_string());
         match PostgresGraphStore::connect(&url) {
             Ok(store) => Some(store),
+            Err(e) if set.is_some() => panic!("AGENTOPS_TEST_DATABASE_URL is set but Postgres is unreachable: {e:#}"),
             Err(e) => {
                 eprintln!("skipping agentops-graph-pg live test: no Postgres reachable at {url} ({e})");
                 None
@@ -2210,7 +2224,7 @@ mod tests {
     fn handoffs_round_trip_on_postgres() {
         let store = require_store!();
         let repo = format!("pg-repo-handoffs-{}", std::process::id());
-        let h = |id: i64, from: &str| agentops_graph::Handoff { receipt_id: id, from_session: from.into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: None, llm_fields: true, created_at: String::new(), cancelled: false };
+        let h = |id: i64, from: &str| agentops_graph::Handoff { receipt_id: id, from_session: from.into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: None, llm_fields: true, created_at: String::new(), cancelled: false, expired: false };
         store.record_handoff(&repo, &h(7, "s1")).unwrap();
         store.record_handoff(&repo, &h(8, "s3")).unwrap();
         let open = store.open_handoff_from(&repo, "s1").unwrap().map(|h| (h.receipt_id, h.llm_fields));
@@ -2218,7 +2232,11 @@ mod tests {
         let cancelled = (store.cancel_handoff(&repo, 8).unwrap(), store.cancel_handoff(&repo, 7).unwrap());
         let closed = store.open_handoff_from(&repo, "s3").unwrap();
         let received = store.handoffs(&repo, Some("s2")).unwrap();
+        store.record_handoff(&repo, &h(9, "s6")).unwrap();
+        store.rt.block_on(async { store.pool.get().await.unwrap().execute("UPDATE session_handoffs SET created_at = now() - interval '25 hours' WHERE repo = $1 AND receipt_id = 9", &[&repo]).await.unwrap() });
+        let lapsed = (store.open_handoff_from(&repo, "s6").unwrap(), store.bind_handoff(&repo, 9, "s7").unwrap(), store.cancel_handoff(&repo, 9).unwrap(), store.handoffs(&repo, Some("s6")).unwrap().iter().map(|h| h.expired).collect::<Vec<_>>());
         store.wipe_repo(&repo).unwrap();
+        assert_eq!(lapsed, (None, false, false, vec![true]), "expired on Postgres: not open, not bindable, not cancellable, marked expired");
         assert_eq!(open, Some((7, true)));
         assert_eq!((bound, again), (true, false), "binds once");
         assert_eq!(cancelled, (true, false), "only an unbound one cancels");

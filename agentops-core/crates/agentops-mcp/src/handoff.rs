@@ -69,7 +69,7 @@ pub fn hand_off(store: &dyn GraphStore, repo: &str, from_session: &str, from_age
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
     let receipt_id = store.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.to_string(), path: Some(format!("handoff:{from_session}:{nanos}")), name: Some(format!("handoff to {to}")), container: None, start_line: None, end_line: None, content: Some(text.clone()) })?;
     let receipt = Receipt { receipt_id, content_hash: agentops_security::api_key::sha256_hex(text.as_bytes()), from_session: from_session.to_string(), to_agent: to.to_string(), llm_fields: matches!(fields, Some(Some(_))) };
-    store.record_handoff(repo, &Handoff { receipt_id, from_session: from_session.to_string(), from_agent: from.to_string(), to_agent: to.to_string(), to_session: None, content_hash: receipt.content_hash.clone(), reason: reason.map(String::from), llm_fields: receipt.llm_fields, created_at: String::new(), cancelled: false })?;
+    store.record_handoff(repo, &Handoff { receipt_id, from_session: from_session.to_string(), from_agent: from.to_string(), to_agent: to.to_string(), to_session: None, content_hash: receipt.content_hash.clone(), reason: reason.map(String::from), llm_fields: receipt.llm_fields, created_at: String::new(), cancelled: false, expired: false })?;
     store.record_session_event(repo, from_session, "handoff", &format!("handed off to {to} (receipt {receipt_id})"), Some(receipt_id), "handoff")?;
     Ok(HandedOff { receipt, guide: text })
 }
@@ -119,7 +119,7 @@ pub fn session_lines(store: &dyn GraphStore, repo: &str, session: &str) -> Resul
         .into_iter()
         .map(|h| {
             if h.from_session == session {
-                let state = if h.cancelled { "cancelled".to_string() } else { h.to_session.clone().map_or("pending".to_string(), |s| format!("session {s}")) };
+                let state = if h.cancelled { "cancelled".to_string() } else if h.expired { "expired".to_string() } else { h.to_session.clone().map_or("pending".to_string(), |s| format!("session {s}")) };
                 format!("- [{}] handed off to {} ({state}), receipt {}", h.created_at, h.to_agent, h.receipt_id)
             } else {
                 format!("- [{}] received from {} session {}, receipt {}", h.created_at, h.from_agent, h.from_session, h.receipt_id)
@@ -220,9 +220,13 @@ mod tests {
     #[test]
     fn a_session_hands_off_again_after_a_cancel_on_postgres() {
         let url = std::env::var("AGENTOPS_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:test@localhost:5433/agentops_test".to_string());
-        let Ok(pg) = agentops_graph_pg::PostgresGraphStore::connect(&url) else {
-            eprintln!("skipping a_session_hands_off_again_after_a_cancel_on_postgres: no Postgres reachable at {url}");
-            return;
+        let pg = match agentops_graph_pg::PostgresGraphStore::connect(&url) {
+            Ok(pg) => pg,
+            Err(e) if std::env::var("AGENTOPS_TEST_DATABASE_URL").is_ok() => panic!("AGENTOPS_TEST_DATABASE_URL is set but Postgres is unreachable: {e:#}"),
+            Err(_) => {
+                eprintln!("skipping a_session_hands_off_again_after_a_cancel_on_postgres: no Postgres reachable at {url}");
+                return;
+            }
         };
         let repo = format!("handoff-pg-{}", std::process::id());
         pg.record_session_event(&repo, "s1", "UserPromptSubmit", "migrate the ledger", None, "user_intent").unwrap();
@@ -234,6 +238,19 @@ mod tests {
         assert!(first.is_ok() && matches!(cancelled, Some(Ok(()))), "{first:?} {cancelled:?}");
         assert!(second.is_ok(), "{second:?}");
         assert_eq!(received, Some(true));
+    }
+
+    #[test]
+    fn get_session_lines_say_pending_then_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        let store = SqliteGraphStore::open(&db).unwrap();
+        session(&store, "s1");
+        let r = hand_off(&store, "r", "s1", "claude-code", "codex", None, None).unwrap().receipt;
+        assert!(session_lines(&store, "r", "s1").unwrap()[0].contains("(pending)"));
+        rusqlite::Connection::open(&db).unwrap().execute("UPDATE session_handoffs SET created_at = datetime('now', '-25 hours') WHERE receipt_id = ?1", [r.receipt_id]).unwrap();
+        assert!(session_lines(&store, "r", "s1").unwrap()[0].contains("(expired)"), "{:?}", session_lines(&store, "r", "s1"));
+        assert!(refusal(&store, "r", "s1").unwrap().is_none(), "expired: the session writes again");
     }
 
     #[test]
