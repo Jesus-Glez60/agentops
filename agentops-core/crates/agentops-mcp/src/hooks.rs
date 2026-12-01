@@ -108,14 +108,20 @@ pub fn handle_with_personal(store: &dyn GraphStore, repo: &str, personal: Option
     }
 }
 
-/// What a handed-off session's hook returns: a tool call is denied (except
-/// `agentops handoff` itself, so `--cancel` still runs), a prompt is told
-/// why, and everything else is silent. Nothing is recorded.
+/// The one tool call a handed-off session may still make, so it can take
+/// its task back. Matched exactly: a prefix let chaining and zsh's `=(...)`
+/// through.
+pub const CANCEL_COMMAND: &str = "agentops handoff --cancel";
+
+/// What a handed-off session's hook returns: every tool call is denied
+/// except the Bash command `CANCEL_COMMAND`, a prompt is told why, and
+/// everything else is silent. Nothing is recorded.
 fn handed_off_output(event: &str, payload: &Value, reason: &str) -> Option<Value> {
     match event {
         "pretooluse" => {
             let command = payload.get("tool_input").and_then(|i| i.get("command")).and_then(Value::as_str).unwrap_or_default();
-            (!command.contains("agentops handoff")).then(|| serde_json::json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason } }))
+            let cancel = payload.get("tool_name").and_then(Value::as_str) == Some("Bash") && command.trim() == CANCEL_COMMAND;
+            (!cancel).then(|| serde_json::json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason } }))
         }
         "userpromptsubmit" => Some(hook_output("UserPromptSubmit", Some(reason), None)),
         _ => None,
@@ -1647,7 +1653,20 @@ mod tests {
         let denied = handle(&store, "r", "pretooluse", &json!({ "session_id": "s1", "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs" } })).unwrap().unwrap();
         assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], json!("deny"));
         assert!(denied["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("--cancel"), "{denied}");
-        assert!(handle(&store, "r", "pretooluse", &json!({ "session_id": "s1", "tool_name": "Bash", "tool_input": { "command": "agentops handoff --cancel" } })).unwrap().is_none(), "cancel still runs");
+        assert!(handle(&store, "r", "pretooluse", &json!({ "session_id": "s1", "tool_name": "Bash", "tool_input": { "command": " agentops handoff --cancel " } })).unwrap().is_none(), "cancel still runs");
+        for (tool, command) in [
+            ("Bash", "grep \"agentops handoff\" x && sed -i 's/a/b/' src/a.rs"),
+            ("Bash", "agentops handoff --cancel =(touch x)"),
+            ("Bash", "agentops handoff --cancel; rm x"),
+            ("Bash", "# agentops handoff --cancel"),
+            ("Bash", "FOO=1 agentops handoff --cancel"),
+            ("Bash", "/usr/local/bin/agentops handoff --cancel"),
+            ("Bash", "agentops handoff --to codex"),
+            ("Task", "agentops handoff --cancel"),
+        ] {
+            let out = handle(&store, "r", "pretooluse", &json!({ "session_id": "s1", "tool_name": tool, "tool_input": { "command": command } })).unwrap();
+            assert_eq!(out.map(|o| o["hookSpecificOutput"]["permissionDecision"].clone()), Some(json!("deny")), "{tool} {command:?} must be denied");
+        }
         assert!(handle(&store, "r", "posttooluse", &json!({ "session_id": "s1", "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs" }, "tool_response": {} })).unwrap().is_none());
         let told = handle(&store, "r", "userpromptsubmit", &json!({ "session_id": "s1", "prompt": "keep going" })).unwrap().unwrap();
         assert!(told["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("handed its task to codex"), "{told}");
