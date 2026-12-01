@@ -867,6 +867,74 @@ pub fn propose_memory(config: &LlmConfig, purpose: ConsolidationPurpose, sources
     Ok((parse_proposal(&result.text), result))
 }
 
+/// Output tokens a handoff summary may use (H4): three short lists, with
+/// room for a reasoning model's thinking (consolidation saw 512 run out on
+/// Groq's gpt-oss, 2026-10-24).
+pub const HANDOFF_MAX_TOKENS: u32 = 2_048;
+
+/// Characters of session text a handoff prompt carries: the guide (itself
+/// capped at 2,000) plus the most recent stated intents that fit.
+pub const HANDOFF_INPUT_MAX: usize = 6_000;
+
+/// What a handoff summary adds to the session guide (H4): the parts the
+/// guide leaves out because they need judgment, not pattern-matching.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct HandoffFields {
+    pub rejected_approaches: Vec<String>,
+    pub constraints: Vec<String>,
+    pub blockers: Vec<String>,
+}
+
+/// The config and prompt for one handoff summary: `guide` and as many of
+/// the newest `intents` (oldest first) as fit in `HANDOFF_INPUT_MAX`.
+pub fn handoff_request(config: &LlmConfig, guide: &str, intents: &[String]) -> (LlmConfig, String) {
+    let task = "An agent is handing this coding session to another agent. From the session guide and what the user asked, list what the next agent must know that the guide doesn't say: approaches tried and rejected (and why), constraints the user set, and what is blocking the work. Only what the text supports; empty lists are fine.";
+    let reply = "Reply as JSON: rejected_approaches, constraints and blockers, each a list of short sentences.";
+    let mut room = HANDOFF_INPUT_MAX.saturating_sub(task.len() + reply.len() + guide.len());
+    let mut kept: Vec<&str> = Vec::new();
+    for intent in intents.iter().rev() {
+        if intent.len() + 3 > room {
+            break;
+        }
+        room -= intent.len() + 3;
+        kept.push(intent);
+    }
+    kept.reverse();
+    let asked = kept.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n");
+    let guide: String = guide.chars().take(HANDOFF_INPUT_MAX).collect();
+    let prompt = format!("{task}\n\nSession guide:\n{guide}\n\nWhat the user asked:\n{asked}\n\n{reply}");
+    (LlmConfig { max_tokens: HANDOFF_MAX_TOKENS, ..config.clone() }, prompt)
+}
+
+/// One handoff summary call. `None` when the reply can't be read; the call
+/// result is returned either way, for the token log.
+pub fn summarize_handoff(config: &LlmConfig, guide: &str, intents: &[String]) -> Result<(Option<HandoffFields>, LlmCallResult)> {
+    let (config, prompt) = handoff_request(config, guide, intents);
+    let list = serde_json::json!({ "type": "array", "items": { "type": "string" } });
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": { "rejected_approaches": list, "constraints": list, "blockers": list },
+        "required": ["rejected_approaches", "constraints", "blockers"],
+        "additionalProperties": false,
+    });
+    let result = call_json(&config, "handoff_summary", &prompt, schema)?;
+    Ok((serde_json::from_str(&result.text).ok(), result))
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    #[test]
+    fn a_handoff_request_stays_inside_its_budget_and_keeps_the_newest_intents() {
+        let intents: Vec<String> = (0..500).map(|n| format!("intent number {n} with some words")).collect();
+        let (config, prompt) = handoff_request(&LlmConfig::default(), &"g".repeat(2_000), &intents);
+        assert_eq!(config.max_tokens, HANDOFF_MAX_TOKENS);
+        assert!(prompt.len() <= HANDOFF_INPUT_MAX + 64, "{}", prompt.len());
+        assert!(prompt.contains("intent number 499") && !prompt.contains("intent number 0 "), "the newest intents are kept");
+    }
+}
+
 /// A consolidation reply: a proposal only when `worth` is true and kind,
 /// title and body are all there and sane; not worth only when `worth` is
 /// false.

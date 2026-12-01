@@ -384,13 +384,13 @@ pub fn reject(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn GraphStore
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{Read, Write};
 
     /// An Anthropic stand-in answering one request per reply, in order,
     /// each with `usage` tokens; returns its base URL.
-    fn mock_llm(replies: Vec<(&'static str, u64, u64)>) -> String {
+    pub(crate) fn mock_llm(replies: Vec<(&'static str, u64, u64)>) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -414,7 +414,7 @@ mod tests {
         url
     }
 
-    fn config(url: &str) -> LlmConfig {
+    pub(crate) fn config(url: &str) -> LlmConfig {
         LlmConfig { api_key: "k".into(), model: "claude-sonnet-5".into(), api_url: format!("{url}/v1/messages"), ..Default::default() }
     }
 

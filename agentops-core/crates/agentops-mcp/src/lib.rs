@@ -4,6 +4,7 @@
 //! identically by the CLI and the MCP `scan_repo` tool.
 
 pub mod budget;
+pub mod handoff;
 pub mod hooks;
 
 /// The contract between `agentops hook-capture` (the laptop CLI) and the
