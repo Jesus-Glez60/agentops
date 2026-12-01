@@ -523,12 +523,7 @@ fn record_follows(store: &dyn GraphStore, repo: &str, follow_repo: &str, session
 /// written, e.g. a dry run or a duplicate.
 /// The `result: {json}` line an agentops tool's reply ends with.
 fn result_line(tool_response: &Value) -> Option<Value> {
-    // An MCP tool's response may arrive as a list of content blocks.
-    let text = match tool_response {
-        Value::Array(blocks) => blocks.iter().map(render_tool_response).collect::<Vec<_>>().join("\n"),
-        other => render_tool_response(other),
-    };
-    text.lines().rev().find_map(|l| l.strip_prefix("result: ")).and_then(|l| serde_json::from_str::<Value>(l).ok())
+    render_tool_response(tool_response).lines().rev().find_map(|l| l.strip_prefix("result: ")).and_then(|l| serde_json::from_str::<Value>(l).ok())
 }
 
 /// The node an `add_note` reply says it created: written, and no node with
@@ -581,6 +576,8 @@ pub fn render_tool_response(value: &Value) -> String {
             _ => s.clone(),
         },
         Value::Null => String::new(),
+        // Claude Code's MCP tool response: a bare list of content blocks.
+        Value::Array(blocks) => blocks.iter().map(render_tool_response).collect::<Vec<_>>().join("\n"),
         // An MCP call result: its text blocks, in order.
         Value::Object(map) if map.get("content").is_some_and(Value::is_array) => map["content"].as_array().unwrap().iter().map(render_tool_response).collect::<Vec<_>>().join("\n"),
         Value::Object(map) => match map.get("text").or_else(|| map.get("content")).and_then(|v| v.as_str()) {

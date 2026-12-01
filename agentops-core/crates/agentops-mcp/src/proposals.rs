@@ -462,6 +462,28 @@ pub(crate) mod tests {
         assert_eq!(sources_digest(r.store.as_ref(), &r.repo, &[b, a]).unwrap(), agentops_security::api_key::sha256_hex(framed.as_bytes()));
     }
 
+    /// A handed-off session's end still consolidates (H4): `agentops
+    /// consolidate --session`, which the session-end hook spawns, and the
+    /// consolidate route both call `run_for_session`, which the one-writer
+    /// refusal never gates.
+    #[test]
+    fn a_handed_off_session_still_gets_its_needs_review_proposal_at_session_end() {
+        let r = Repo::new();
+        let a = r.memory("Pool exhaustion under load", "The connection pool runs out at 50 clients.", at(1.0));
+        let b = r.memory("Connection pool runs out", "At 50 clients the pool is exhausted.", at(0.88));
+        r.wrote("s", &[b]);
+        r.store.record_session_event(&r.repo, "s", "UserPromptSubmit", "fix the pool", None, "user_intent").unwrap();
+        crate::handoff::hand_off(r.store.as_ref(), &r.repo, "s", "claude-code", "codex", None, None).unwrap();
+        assert!(crate::handoff::refusal(r.store.as_ref(), &r.repo, "s").unwrap().is_some(), "the session is handed off");
+
+        let url = mock_llm(vec![(MERGED, 900, 100)]);
+        let reply = run_for_session(r.dir.path(), None, r.store.as_ref(), &r.repo, "s", Some(&config(&url))).unwrap();
+        let proposals = r.store.proposals(&r.repo).unwrap();
+        assert_eq!(proposals.len(), 1, "{reply}");
+        assert_eq!(r.node(proposals[0].proposal_id).unwrap().prominence, NodeProminence::NeedsReview);
+        assert_eq!(proposals[0].source_ids, { let mut v = vec![a, b]; v.sort(); v });
+    }
+
     const MERGED: &str = r#"{"worth": true, "kind": "gotcha", "title": "The pool runs out under load", "body": "Both say the same."}"#;
     const NOT_WORTH: &str = r#"{"worth": false}"#;
 

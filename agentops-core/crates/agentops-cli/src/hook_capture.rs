@@ -474,6 +474,23 @@ mod tests {
         assert!(process("pretooluse", false, &edit("sess-1")).unwrap().is_none(), "cancelled: the edit passes again");
     }
 
+    /// An agent that hands itself off through the MCP tool, not the CLI,
+    /// is listed from its PostToolUse, so its next ordinary edit is denied.
+    #[test]
+    fn a_session_handed_off_by_the_mcp_tool_is_listed_and_its_next_edit_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        process("userpromptsubmit", false, &payload(dir.path(), json!({ "prompt": "migrate the ledger to Postgres" }))).unwrap();
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        let done = agentops_mcp::handoff::hand_off(store.as_ref(), &agentops_mcp::repo_name(dir.path()), "sess-1", "claude-code", "codex", None, None).unwrap();
+        drop(store);
+        assert!(!crate::handoff_cmd::is_handed_off(dir.path(), "sess-1"));
+        let response = json!([{ "type": "text", "text": serde_json::to_string_pretty(&done).unwrap() }]);
+        process("posttooluse", false, &payload(dir.path(), json!({ "tool_name": "mcp__agentops__hand_off_session", "tool_input": {}, "tool_response": response }))).unwrap();
+        assert!(crate::handoff_cmd::is_handed_off(dir.path(), "sess-1"));
+        let edit = payload(dir.path(), json!({ "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs", "old_string": "a", "new_string": "b" } }));
+        assert_eq!(process("pretooluse", false, &edit).unwrap().unwrap()["hookSpecificOutput"]["permissionDecision"], json!("deny"));
+    }
+
     #[test]
     fn a_pending_receipt_is_taken_only_by_the_agent_it_names_and_then_removed() {
         let dir = tempfile::tempdir().unwrap();
