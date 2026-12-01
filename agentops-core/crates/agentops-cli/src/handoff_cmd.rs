@@ -79,9 +79,6 @@ pub(crate) fn read_pending(path: &Path) -> Option<PendingReceipt> {
     serde_json::from_str(&std::fs::read_to_string(pending_path(path)).ok()?).ok()
 }
 
-pub(crate) fn now_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
-}
 
 pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, from: Option<&str>, reason: Option<&str>, cancel: bool) -> Result<()> {
     let marker = read_remote_marker(path);
@@ -123,14 +120,16 @@ pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, from: Op
     };
     let done: agentops_mcp::handoff::HandedOff = serde_json::from_value(reply).context("reading the handoff reply")?;
     mark_handed_off(path, &done.receipt.from_session, true)?;
-    let pending = PendingReceipt { receipt_id: done.receipt.receipt_id, content_hash: done.receipt.content_hash.clone(), to_agent: done.receipt.to_agent.clone(), created_at: now_secs(), from_session: done.receipt.from_session.clone() };
+    let pending = PendingReceipt { receipt_id: done.receipt.receipt_id, content_hash: done.receipt.content_hash.clone(), to_agent: done.receipt.to_agent.clone(), created_at: crate::recall_eval::unix_secs(), from_session: done.receipt.from_session.clone() };
     std::fs::create_dir_all(path.join(".context"))?;
     std::fs::write(pending_path(path), serde_json::to_string_pretty(&pending)?)?;
     println!("{}", done.guide);
     if !done.receipt.llm_fields {
         eprintln!("Warning: no LLM filled rejected approaches, constraints and blockers; the guide says so.");
     }
-    eprintln!("Receipt {} ({}). Start {to} in this checkout: its session start picks the receipt up. This session's notes and tool events are refused from now on; `agentops handoff --cancel` undoes it until {to} starts.", pending.receipt_id, &pending.content_hash[..12]);
+    eprintln!("Receipt {} ({}). The first {to} session started in this checkout takes it.", pending.receipt_id, &pending.content_hash[..12]);
+    eprintln!("From now on every tool call in session {} is denied, in this checkout only (not a worktree or second clone).", pending.from_session);
+    eprintln!("`{}` undoes it until then; after {} hours untaken, it lapses.", agentops_mcp::hooks::CANCEL_COMMAND, agentops_graph::HANDOFF_TTL_HOURS);
     Ok(())
 }
 

@@ -170,8 +170,10 @@ enum Command {
         generate: Vec<String>,
     },
     /// Hands this checkout's session to another agent (H4): freezes its
-    /// guide under a receipt the other agent's session start picks up, and
-    /// refuses the session's writes from then on. The session defaults to
+    /// guide under a receipt the first session of that agent started in
+    /// this checkout picks up, and denies every tool call of the session
+    /// from then on, in this checkout (only `agentops handoff --cancel`
+    /// runs). The session defaults to
     /// the one the hooks last saw here. `--cancel` undoes a handoff the
     /// other agent hasn't picked up yet.
     Handoff {

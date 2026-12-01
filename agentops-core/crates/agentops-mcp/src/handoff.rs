@@ -66,7 +66,7 @@ pub fn hand_off(store: &dyn GraphStore, repo: &str, from_session: &str, from_age
     let text = agentops_security::redact(&render(from, from_session, reason, &guide, fields.as_ref())).text;
     // Unique per handoff, like captured tool output: Postgres enforces the
     // nodes' natural key, so a re-handoff after a cancel needs a new path.
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    let nanos = crate::hooks::now_nanos();
     let receipt_id = store.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.to_string(), path: Some(format!("handoff:{from_session}:{nanos}")), name: Some(format!("handoff to {to}")), container: None, start_line: None, end_line: None, content: Some(text.clone()) })?;
     let receipt = Receipt { receipt_id, content_hash: agentops_security::api_key::sha256_hex(text.as_bytes()), from_session: from_session.to_string(), to_agent: to.to_string(), llm_fields: matches!(fields, Some(Some(_))) };
     store.record_handoff(repo, &Handoff { receipt_id, from_session: from_session.to_string(), from_agent: from.to_string(), to_agent: to.to_string(), to_session: None, content_hash: receipt.content_hash.clone(), reason: reason.map(String::from), llm_fields: receipt.llm_fields, created_at: String::new(), cancelled: false, expired: false })?;
@@ -107,8 +107,8 @@ pub fn receive(store: &dyn GraphStore, repo: &str, to_session: &str, agent: &str
 /// its refused notes and tool events get. `None` when it may write.
 pub fn refusal(store: &dyn GraphStore, repo: &str, session: &str) -> Result<Option<String>> {
     Ok(store.open_handoff_from(repo, session)?.map(|h| match h.to_session {
-        Some(to) => format!("AgentOps: this session handed its task to {} (session {to}, receipt {}), so it may no longer write: one writer per task. Hand it back from that session with a new handoff.", h.to_agent, h.receipt_id),
-        None => format!("AgentOps: this session handed its task to {} (receipt {}), so it may no longer write: one writer per task. Until {} starts, `agentops handoff --cancel` takes it back.", h.to_agent, h.receipt_id, h.to_agent),
+        Some(to) => format!("AgentOps: this session handed its task to {} (session {to}, receipt {}). Every tool call here is denied and nothing more is recorded. Hand it back from that session with a new handoff.", h.to_agent, h.receipt_id),
+        None => format!("AgentOps: this session handed its task to {} (receipt {}). Every tool call here is denied and nothing more is recorded, so the task has one writer. Run `{}` to take it back before a {} session starts in this checkout; the hold also lifts after {} hours if none does.", h.to_agent, h.receipt_id, crate::hooks::CANCEL_COMMAND, h.to_agent, agentops_graph::HANDOFF_TTL_HOURS),
     }))
 }
 

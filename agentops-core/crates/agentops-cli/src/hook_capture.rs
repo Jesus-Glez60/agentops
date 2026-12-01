@@ -147,7 +147,7 @@ fn dispatch(event: &str, payload: &Value, agent: &str) -> Result<Option<Value>> 
     let marker = read_remote_marker(repo_path);
     payload["agentops_path"] = Value::String(marker.as_ref().map_or_else(|| repo_path.to_string_lossy().into_owned(), |m| m.connection_id.clone()));
     // A receipt waiting for this agent (H4) is presented at its session start.
-    let pending = (event == "sessionstart").then(|| crate::handoff_cmd::read_pending(repo_path)).flatten().filter(|p| p.to_agent == agent && crate::handoff_cmd::now_secs().saturating_sub(p.created_at) < u64::from(agentops_graph::HANDOFF_TTL_HOURS) * 3600);
+    let pending = (event == "sessionstart").then(|| crate::handoff_cmd::read_pending(repo_path)).flatten().filter(|p| p.to_agent == agent && crate::recall_eval::unix_secs().saturating_sub(p.created_at) < u64::from(agentops_graph::HANDOFF_TTL_HOURS) * 3600);
     if let Some(p) = &pending {
         payload[agentops_mcp::handoff::RECEIPT_FIELD] = serde_json::json!({ "receipt_id": p.receipt_id, "content_hash": p.content_hash });
     }

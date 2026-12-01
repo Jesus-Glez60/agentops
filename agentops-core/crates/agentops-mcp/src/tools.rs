@@ -207,7 +207,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "hand_off_session",
-            description: "Hands this session's work to another agent (H4): freezes the session guide, adds the rejected approaches, constraints and blockers when an LLM key is set, and returns a receipt (receipt_id, content_hash) the incoming agent presents at its session start. From then on this session's notes and tool events are refused, so the task has one writer; its session end still runs. Refused if the session is already handed off or has no recorded activity. to_agent and from_agent are claude-code or codex; from_agent defaults to this client.",
+            description: "Hands this session's work to another agent (H4): freezes the session guide, adds the rejected approaches, constraints and blockers when an LLM key is set, and returns a receipt (receipt_id, content_hash) the incoming agent presents at its session start. From then on every tool call in this session is denied (except the Bash command `agentops handoff --cancel`, in the checkout that holds the receipt) and nothing more is recorded, so the task has one writer; its session end still runs. Refused if the session is already handed off or has no recorded activity. to_agent and from_agent are claude-code or codex; from_agent defaults to this client.",
             access: AccessMode::Full,
             annotations: ToolAnnotations { read_only_hint: false, destructive_hint: false, idempotent_hint: false, open_world_hint: false },
             input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "session_id": { "type": "string" }, "to_agent": { "type": "string", "enum": ["claude-code", "codex"] }, "from_agent": { "type": "string", "enum": ["claude-code", "codex"] }, "reason": { "type": "string" } }, "required": ["path", "session_id", "to_agent"] }),
@@ -692,7 +692,7 @@ fn compress_json_then_cap(store: &dyn GraphStore, repo: &str, value: &Value, bud
         let node_id = store.add_node(NewNode {
             kind: NodeKind::ToolOutput,
             repo: repo.to_string(),
-            path: Some(format!("tool_output:compressed:{}", now_nanos())),
+            path: Some(format!("tool_output:compressed:{}", crate::hooks::now_nanos())),
             name: None,
             container: None,
             start_line: None,
@@ -719,15 +719,6 @@ fn compress_json_then_cap(store: &dyn GraphStore, repo: &str, value: &Value, bud
     }
     items.push(json!({ "_compressed_items_dropped": fetch_notes }));
     Ok(Value::Array(items))
-}
-
-// Only called from `compress_json_then_cap`, itself currently unreachable
-// from any live tool handler -- see that function's own doc comment.
-// Dead-code reachability doesn't propagate through an already-`#[allow]`ed
-// caller, so this needs its own annotation too.
-#[allow(dead_code)]
-fn now_nanos() -> u128 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
 }
 
 /// Companion to `budget::cap` — every truncated tool response points here by
@@ -1833,11 +1824,6 @@ mod tests {
         assert!(text.contains("⚠ reduced prominence — narrow edge case"), "{text}");
     }
 
-    /// Module 6's actual payoff: two separate MCP calls (simulating two
-    /// different clients/tools — e.g. Cursor scanning, Claude Code adding a
-    /// note) that happen to share one `session_id` must show up as one
-    /// correlated feed via `get_session`, protocol-native (nothing
-    /// AgentOps-specific about how the caller got the id).
     #[test]
     fn a_handed_off_session_is_refused_writes_but_can_end_and_its_receiver_can_hand_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -1849,9 +1835,9 @@ mod tests {
         assert!(!handed.is_error, "{}", text(handed));
 
         let refused = call_tool(AccessMode::Full, "add_note", &json!({ "path": path, "title": "Late note", "body": "x", "note_type": "gotcha", "session_id": "s1" })).unwrap();
-        assert!(refused.is_error && text(refused).contains("one writer per task"));
+        assert!(refused.is_error && text(refused).contains("Every tool call here is denied"));
         let ended = call_tool(AccessMode::Full, "end_session", &json!({ "path": path, "session_id": "s1" })).unwrap();
-        assert!(!text(ended).contains("one writer per task"), "session end still runs");
+        assert!(!text(ended).contains("Every tool call here is denied"), "session end still runs");
         assert!(call_tool(AccessMode::Full, "get_session", &json!({ "path": path, "session_id": "s1" })).map(text).unwrap().contains("handed off to codex (pending)"));
 
         let (store, repo) = repo_context(&json!({ "path": path })).unwrap();
@@ -1862,6 +1848,11 @@ mod tests {
         assert!(!back.is_error, "the receiver hands back with a new handoff: {}", text(back));
     }
 
+    /// Module 6's actual payoff: two separate MCP calls (simulating two
+    /// different clients/tools — e.g. Cursor scanning, Claude Code adding a
+    /// note) that happen to share one `session_id` must show up as one
+    /// correlated feed via `get_session`, protocol-native (nothing
+    /// AgentOps-specific about how the caller got the id).
     #[test]
     fn two_calls_sharing_a_session_id_produce_one_correlated_feed() {
         let dir = tempfile::tempdir().unwrap();

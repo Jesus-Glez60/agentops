@@ -1140,7 +1140,7 @@ fn session_start(store: &dyn GraphStore, repo: &str, personal: Option<&str>, pay
 /// unique (see `upsert_node`'s natural-key doc comment — `add_node` is used
 /// directly here instead, since each hook-capture event is a distinct
 /// occurrence to record, never one to update in place).
-fn now_nanos() -> u128 {
+pub(crate) fn now_nanos() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
 }
 
@@ -1666,7 +1666,7 @@ mod tests {
         }
         assert!(handle(&store, "r", "posttooluse", &json!({ "session_id": "s1", "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs" }, "tool_response": {} })).unwrap().is_none());
         let told = handle(&store, "r", "userpromptsubmit", &json!({ "session_id": "s1", "prompt": "keep going" })).unwrap().unwrap();
-        assert!(told["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("handed its task to codex"), "{told}");
+        assert!(told["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("handed its task to codex (receipt") && told.to_string().contains("Every tool call here is denied"), "{told}");
         assert_eq!(store.session_events("r", "s1").unwrap().len(), before, "nothing recorded after the handoff");
         assert!(handle(&store, "r", "pretooluse", &json!({ "session_id": "s2", "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs" } })).unwrap().is_none(), "another session writes freely");
 
