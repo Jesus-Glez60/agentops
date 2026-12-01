@@ -1228,7 +1228,7 @@ mod tests {
         let repo = repo_name(dir.path());
         let symbols = store.nodes_by_kind(&repo, NodeKind::Symbol).unwrap();
         let Some(generated) = symbols.iter().find(|s| s.name.as_deref() == Some("generated_forward")) else {
-            eprintln!("skipping assertions: no real rust-analyzer available in this environment (`rustup component add rust-analyzer`) -- the LSP pass silently no-ops per its best-effort contract, confirmed by {} symbols found: {symbols:?}", summary.symbols);
+            eprintln!("skipping assertions: no real rust-analyzer available in this environment (`rustup component add rust-analyzer rust-src`) -- the LSP pass silently no-ops per its best-effort contract, confirmed by {} symbols found: {symbols:?}", summary.symbols);
             return;
         };
 
@@ -1259,7 +1259,7 @@ mod tests {
         let repo = repo_name(dir.path());
         let symbols = store.nodes_by_kind(&repo, NodeKind::Symbol).unwrap();
         let Some(greet) = symbols.iter().find(|s| s.name.as_deref() == Some("greet")) else {
-            eprintln!("skipping assertions: no real rust-analyzer available in this environment (`rustup component add rust-analyzer`) -- the LSP pass silently no-ops per its best-effort contract, confirmed by {} symbols found", summary.symbols);
+            eprintln!("skipping assertions: no real rust-analyzer available in this environment (`rustup component add rust-analyzer rust-src`) -- the LSP pass silently no-ops per its best-effort contract, confirmed by {} symbols found", summary.symbols);
             return;
         };
         let Some(call_greet) = symbols.iter().find(|s| s.name.as_deref() == Some("call_greet")) else {

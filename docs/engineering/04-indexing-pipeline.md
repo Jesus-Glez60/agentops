@@ -128,7 +128,9 @@ Step 2 makes a paid LLM call only when the ranked file set changed since the sto
 2. `enrich_with_macro_expansions` starts one `rust-analyzer` (`agentops_lsp_client::LspClient`) and asks it to expand each site (`rust-analyzer/expandMacro`). Handshake timeout is 60 s, per-request 30 s (`install`).
 3. Each expansion is parsed by the same `extract_symbols`, so generated symbols look like hand-written ones. `persist` needs no changes.
 
-Every failure is skipped, never fatal: a missing binary, a workspace that does not build, a timeout, or a `#[derive(...)]` macro (which `expandMacro` cannot expand). Requests rejected with `ContentModified` are retried (commit `8565155`).
+It needs `rustup component add rust-analyzer rust-src`; `LspClient::spawn` checks for `rust-src` up front (`agentops_lsp_client::rust_src_path`).
+
+Every failure is skipped, never fatal: a missing binary or `rust-src`, a workspace that does not build, a timeout, or a `#[derive(...)]` macro (which `expandMacro` cannot expand). Requests rejected with `ContentModified` are retried (commit `8565155`).
 
 A cross-file `References` step (`find_cross_file_references`) runs with `agentops install --with-lsp`, through `persist_with_lsp` (fixed for `findings.md` F25).
 

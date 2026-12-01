@@ -196,12 +196,30 @@ pub struct LspClient {
     shut_down: bool,
 }
 
+/// The install command for everything this crate needs.
+pub const INSTALL_HINT: &str = "rustup component add rust-analyzer rust-src";
+
+/// The standard library's source, which rust-analyzer needs to index
+/// anything: the `rust-src` component, under `rustc --print sysroot`. A
+/// required dependency, checked up front. Without it rust-analyzer runs
+/// `rustup component add rust-src` itself on every start, which took 23s
+/// in CI (gotcha 465018) and left requests timing out with empty results.
+pub fn rust_src_path() -> Result<std::path::PathBuf> {
+    let out = std::process::Command::new("rustc").args(["--print", "sysroot"]).output().context("running `rustc --print sysroot`")?;
+    anyhow::ensure!(out.status.success(), "`rustc --print sysroot` failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let src = std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join("lib/rustlib/src/rust/library");
+    anyhow::ensure!(src.is_dir(), "the rust-src component is missing (no {}); install it: `{INSTALL_HINT}`", src.display());
+    Ok(src)
+}
+
 impl LspClient {
-    /// Spawns `rust-analyzer` (must already be on `PATH` -- see
-    /// `rustup component add rust-analyzer`) rooted at `workspace_root`, and
-    /// completes the `initialize`/`initialized` handshake, bounded by
-    /// `handshake_timeout`.
+    /// Spawns `rust-analyzer` (must already be on `PATH`, with the
+    /// `rust-src` component installed -- see `INSTALL_HINT`) rooted at
+    /// `workspace_root`, and completes the `initialize`/`initialized`
+    /// handshake, bounded by `handshake_timeout`. Refused up front when
+    /// `rust-src` is missing.
     pub fn spawn(workspace_root: &Path, handshake_timeout: Duration) -> Result<Self> {
+        rust_src_path()?;
         Self::spawn_with_binary(workspace_root, DEFAULT_RUST_ANALYZER_BIN, handshake_timeout)
     }
 
@@ -379,7 +397,7 @@ async fn spawn_and_handshake(workspace_root: std::path::PathBuf, binary: String,
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .with_context(|| format!("spawning `{binary}` -- is it installed? (`rustup component add rust-analyzer`)"))?;
+        .with_context(|| format!("spawning `{binary}` -- is it installed? (`{INSTALL_HINT}`)"))?;
     let stdout = child.stdout.take().context("rust-analyzer child had no stdout pipe")?.compat();
     let stdin = child.stdin.take().context("rust-analyzer child had no stdin pipe")?.compat_write();
 
@@ -519,6 +537,17 @@ mod tests {
         assert!(result.is_err(), "a missing binary must return Err, never panic");
     }
 
+    /// The LSP tests skip where rust-analyzer can't start, so a missing
+    /// `rust-src` would otherwise turn them into silent skips. Wherever
+    /// rust-analyzer is installed, `rust-src` must be too.
+    #[test]
+    fn rust_src_is_installed_wherever_rust_analyzer_is() {
+        let installed = std::process::Command::new(DEFAULT_RUST_ANALYZER_BIN).arg("--version").output().is_ok_and(|o| o.status.success());
+        if installed {
+            rust_src_path().expect("rust-analyzer is installed but rust-src isn't");
+        }
+    }
+
     #[test]
     fn spawn_fails_gracefully_for_a_nonexistent_workspace_root() {
         let result = LspClient::spawn(std::path::Path::new("/definitely/does/not/exist/xyz123"), Duration::from_secs(5));
@@ -527,7 +556,7 @@ mod tests {
 
     // Requires a real `rust-analyzer` on PATH -- skipped (not `#[ignore]`d
     // outright, but tolerant of a missing binary) so this test suite still
-    // passes in environments where `rustup component add rust-analyzer`
+    // passes in environments where `rustup component add rust-analyzer rust-src`
     // hasn't been run, consistent with this crate's own "best-effort, never
     // fatal" contract for the feature it backs.
     #[test]
@@ -535,7 +564,7 @@ mod tests {
         let mut client = match LspClient::spawn(&fixture_root(), Duration::from_secs(30)) {
             Ok(client) => client,
             Err(e) => {
-                eprintln!("skipping: could not spawn a real rust-analyzer ({e:#}) -- install via `rustup component add rust-analyzer` to run this test");
+                eprintln!("skipping: could not spawn a real rust-analyzer ({e:#}) -- install via `{INSTALL_HINT}` to run this test");
                 return;
             }
         };
@@ -559,7 +588,7 @@ mod tests {
         let mut client = match LspClient::spawn(&fixture_root(), Duration::from_secs(30)) {
             Ok(client) => client,
             Err(e) => {
-                eprintln!("skipping: could not spawn a real rust-analyzer ({e:#}) -- install via `rustup component add rust-analyzer` to run this test");
+                eprintln!("skipping: could not spawn a real rust-analyzer ({e:#}) -- install via `{INSTALL_HINT}` to run this test");
                 return;
             }
         };
@@ -586,7 +615,7 @@ mod tests {
         let mut client = match LspClient::spawn(&macro_fixture_root(), Duration::from_secs(30)) {
             Ok(client) => client,
             Err(e) => {
-                eprintln!("skipping: could not spawn a real rust-analyzer ({e:#}) -- install via `rustup component add rust-analyzer` to run this test");
+                eprintln!("skipping: could not spawn a real rust-analyzer ({e:#}) -- install via `{INSTALL_HINT}` to run this test");
                 return;
             }
         };
@@ -604,7 +633,7 @@ mod tests {
         let mut client = match LspClient::spawn(&macro_fixture_root(), Duration::from_secs(30)) {
             Ok(client) => client,
             Err(e) => {
-                eprintln!("skipping: could not spawn a real rust-analyzer ({e:#}) -- install via `rustup component add rust-analyzer` to run this test");
+                eprintln!("skipping: could not spawn a real rust-analyzer ({e:#}) -- install via `{INSTALL_HINT}` to run this test");
                 return;
             }
         };

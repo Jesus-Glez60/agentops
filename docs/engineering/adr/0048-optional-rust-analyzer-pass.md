@@ -12,7 +12,7 @@ Accepted. Rationale recorded 2026-10-14.
 
 ## Decision
 
-Keep it opt-in. Spawning rust-analyzer adds real latency to every scan, and it needs rust-analyzer installed (`rustup component add rust-analyzer`).
+Keep it opt-in. Spawning rust-analyzer adds real latency to every scan, and it needs rust-analyzer and the standard library's source installed (`rustup component add rust-analyzer rust-src`). `rust-src` is required, not optional: without it rust-analyzer installs it itself on every start, which in CI took longer than the requests' 30 s budget (gotcha 465018), so `LspClient::spawn` refuses to start without it.
 
 ## Alternatives considered
 
