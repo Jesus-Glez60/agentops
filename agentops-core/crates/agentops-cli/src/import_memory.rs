@@ -295,7 +295,7 @@ impl Sink for LocalSink {
             agentops_mcp::apply_memory_class(&self.repo, id, &r.title, None, &[])?;
             // The remote sink's add_note does this server-side from the tag.
             if !r.already_exists {
-                agentops_mcp::record_provenance(&self.repo, id, &agentops_graph::Provenance { origin: Some(agentops_mcp::origin_from_tags(tags)), ..Default::default() })?;
+                agentops_mcp::record_provenance(&self.repo, id, &agentops_graph::Provenance { origin: Some(agentops_mcp::origin_from_tags(tags).unwrap_or(agentops_graph::Origin::Agent)), ..Default::default() })?;
             }
         }
         Ok(NoteOutcome { note_type: note_type_str(r.note_type).into(), node_id: r.node_id, written: r.written, already_exists: r.already_exists, duplicate_of: r.duplicate_of.map(|(id, _)| id), similar_to: r.similar_to.iter().map(|(id, _)| *id).collect() })

@@ -2680,6 +2680,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_add_note_ignores_a_callers_client_name_since_hosted_has_no_client_info() {
+        let (store, secrets) = test_state();
+        let accounts = agentops_accounts::AccountStore::open_in_memory().unwrap();
+        let (user, token) = signup(&accounts, "dev@example.com");
+        {
+            let keypair = agentops_repo_access::generate_deploy_keypair_for_repo(secrets.as_ref(), &user.tenant, "own-repo").unwrap();
+            store.create_ssh_connection(&user.tenant, "own-repo", "git@github.com:acme/own.git", &keypair).unwrap();
+        }
+        let checkouts = tempfile::tempdir().unwrap();
+        let app = build_router(store, secrets, None, None, None, PathBuf::from("unused-docbrain-dir"), Some(accounts), None, test_indexing_store(), checkouts.path().to_path_buf(), None);
+
+        let mut req = mcp_request("tools/call", json!({ "name": "add_note", "arguments": { "path": "own-repo", "title": "Spoofed writer", "body": "plain text", "note_type": "gotcha", "_client": "spoofed", "session_id": "s1" } }), 1);
+        req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let body = body_json(app.oneshot(req).await.unwrap()).await;
+        assert_eq!(body["result"]["isError"], false, "{body:?}");
+
+        let checkout = crate::indexing::checkout_path(checkouts.path(), &user.tenant, "own-repo");
+        let graph = agentops_graph::SqliteGraphStore::open(&agentops_mcp::graph_db_path(&checkout)).unwrap();
+        let repo = agentops_mcp::repo_name(&checkout);
+        let note = agentops_graph::GraphStore::nodes_by_kind(&graph, &repo, agentops_graph::NodeKind::Gotcha).unwrap().into_iter().find(|n| n.name.as_deref() == Some("Spoofed writer")).expect("the note was written");
+        assert_eq!(note.provenance, agentops_graph::Provenance { agent: None, session: Some("s1".into()), origin: Some(agentops_graph::Origin::Agent) }, "the session is kept, the caller's client name is not");
+    }
+
+    #[tokio::test]
     async fn mcp_register_repo_creates_a_pending_discovered_connection_scoped_to_the_callers_tenant() {
         let (store, secrets) = test_state();
         let accounts = agentops_accounts::AccountStore::open_in_memory().unwrap();

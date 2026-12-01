@@ -871,7 +871,7 @@ fn tool_add_note(args: &Value) -> anyhow::Result<String> {
         // H1: only a note this call created gets a writer; `_client` is the
         // MCP client's own name, which the stdio server adds from `initialize`.
         if !result.already_exists {
-            let provenance = agentops_graph::Provenance { agent: get_str(args, "_client").map(String::from), session: get_str(args, "session_id").map(String::from), origin: Some(crate::notes::origin_from_tags(&tags)) };
+            let provenance = agentops_graph::Provenance { agent: get_str(args, "_client").map(String::from), session: get_str(args, "session_id").map(String::from), origin: Some(crate::notes::origin_from_tags(&tags).unwrap_or(agentops_graph::Origin::Agent)) };
             crate::notes::record_provenance(Path::new(path_str), id, &provenance)?;
         }
     }

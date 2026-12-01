@@ -68,17 +68,28 @@ pub fn add_note(repo_path: &Path, title: &str, body: &str, note_type: Option<age
     add_note_with(repo_path, title, body, note_type, tags, notes_path_override, with_embeddings, AddMode::Write)
 }
 
-/// `add_note` with a mode (milestone 2). `DryRun` and
-/// `WriteUnlessDuplicate` both need the body's embedding, so they compute
-/// it even without `with_embeddings`, and every check runs before the
-/// first write.
-#[allow(clippy::too_many_arguments)]
 /// A note title's file name stem: lowercase, every run of non-alphanumeric
 /// characters one `-`. A note lives at `vault:<slug>.md`, so the slug is
 /// half its natural key (the title is the other half).
 pub fn slug(title: &str) -> String {
     let dashed = title.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect::<String>();
     dashed.split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-")
+}
+
+/// A note title with its secrets masked, and the slug it is stored under
+/// (H2). Two titles that differ only in a secret mask to the same text, so
+/// a masked title's slug ends in 8 hex of the original title's SHA-256:
+/// the same title always lands on the same file, a different secret on a
+/// different one, and the secret itself is never stored.
+fn redacted_title_and_slug(title: &str) -> (agentops_security::RedactionResult, String) {
+    use sha2::{Digest, Sha256};
+    let masked = agentops_security::redact(title);
+    let mut slug = slug(&masked.text);
+    if masked.redacted_count > 0 {
+        let digest: String = Sha256::digest(title.as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect();
+        slug = format!("{slug}-{digest}");
+    }
+    (masked, slug)
 }
 
 /// Renames a gotcha, decision or note in place: a new title and the
@@ -93,15 +104,15 @@ pub fn slug(title: &str) -> String {
 /// holds the new key, or a different file already sits at the new path.
 /// Returns false when the note already has this title.
 pub fn retitle_note(store: &dyn agentops_graph::GraphStore, repo: &str, notes_dir: &Path, node_id: i64, title: &str) -> Result<bool> {
-    let title = agentops_security::redact(title.trim()).text;
-    let title = title.as_str();
+    let (title, new_slug) = redacted_title_and_slug(title.trim());
+    let title = title.text.as_str();
     anyhow::ensure!(!title.is_empty(), "a note's title can't be empty");
     let node = store.get_node(repo, node_id)?.ok_or_else(|| anyhow::anyhow!("no node {node_id}"))?;
     anyhow::ensure!(agentops_graph::similarity::MEMORY_KINDS.contains(&node.kind), "only gotchas, decisions and notes are retitled, not a {}", node.kind.as_db_str());
     let old_rel = node.path.as_deref().and_then(|p| p.strip_prefix("vault:")).map(std::path::PathBuf::from);
     let new_rel = match old_rel.as_ref().and_then(|r| r.parent()).filter(|d| !d.as_os_str().is_empty()) {
-        Some(dir) => dir.join(format!("{}.md", slug(title))),
-        None => std::path::PathBuf::from(format!("{}.md", slug(title))),
+        Some(dir) => dir.join(format!("{new_slug}.md")),
+        None => std::path::PathBuf::from(format!("{new_slug}.md")),
     };
     let new_path = format!("vault:{}", new_rel.to_string_lossy());
     if node.name.as_deref() == Some(title) && node.path.as_deref() == Some(new_path.as_str()) {
@@ -127,6 +138,11 @@ pub fn retitle_note(store: &dyn agentops_graph::GraphStore, repo: &str, notes_di
     Ok(true)
 }
 
+/// `add_note` with a mode (milestone 2). `DryRun` and
+/// `WriteUnlessDuplicate` both need the body's embedding, so they compute
+/// it even without `with_embeddings`, and every check runs before the
+/// first write.
+#[allow(clippy::too_many_arguments)]
 pub fn add_note_with(repo_path: &Path, title: &str, body: &str, note_type: Option<agentops_notes::NoteType>, tags: &[String], notes_path_override: Option<&Path>, with_embeddings: bool, mode: AddMode) -> Result<AddNoteResult> {
     use agentops_graph::similarity::{similar_memories, DUPLICATE_MIN_SCORE, SIMILAR_K, SIMILAR_MIN_SCORE};
     let store = crate::store::open_store(repo_path)?;
@@ -135,7 +151,7 @@ pub fn add_note_with(repo_path: &Path, title: &str, body: &str, note_type: Optio
     let matcher = agentops_notes::WordBoundaryMatcher::default();
     // Masked before anything reads them: the slug, the file, the graph and
     // the embedding only ever see the redacted text.
-    let (title, body) = (agentops_security::redact(title), agentops_security::redact(body));
+    let ((title, slug), body) = (redacted_title_and_slug(title), agentops_security::redact(body));
     let redacted = title.redacted_count + body.redacted_count;
     let (title, body) = (title.text.as_str(), body.text.as_str());
 
@@ -148,7 +164,6 @@ pub fn add_note_with(repo_path: &Path, title: &str, body: &str, note_type: Optio
     };
 
     let notes_dir = agentops_notes::resolve_notes_path(repo_path, notes_path_override);
-    let slug = slug(title);
     let file_path = notes_dir.join(format!("{slug}.md"));
 
     // Everything below up to the first write only reads. The note's own
@@ -195,7 +210,8 @@ pub fn add_note_with(repo_path: &Path, title: &str, body: &str, note_type: Optio
     std::fs::write(&file_path, &content)?;
 
     let notes = agentops_notes::walk_vault(&notes_dir, &classifier)?;
-    let this_note = notes.into_iter().find(|n| n.title == title).ok_or_else(|| anyhow::anyhow!("wrote note but failed to re-parse it"))?;
+    // By file as well as title: two notes can share a masked title.
+    let this_note = notes.into_iter().find(|n| n.title == title && n.source_path == Path::new(&format!("{slug}.md"))).ok_or_else(|| anyhow::anyhow!("wrote note but failed to re-parse it"))?;
     let summary = agentops_notes::ingest_vault(store.as_ref(), &repo, std::slice::from_ref(&this_note), &matcher, true)?;
 
     let vault_path = format!("vault:{}", this_note.source_path.to_string_lossy());
@@ -212,16 +228,17 @@ pub fn add_note_with(repo_path: &Path, title: &str, body: &str, note_type: Optio
 /// The tag a MEMORY.md import puts on every note it writes.
 pub const IMPORTED_TAG: &str = "imported:memory-md";
 
-/// A new note's origin from its tags (H1): the import and consolidation
-/// tags are the only evidence a note carries of how it was made, and a
-/// caller asserts them, so the record is only as honest as the caller.
-pub fn origin_from_tags(tags: &[String]) -> agentops_graph::Origin {
+/// A note's origin from its tags (H1), or `None` when it has neither tag.
+/// The import and consolidation tags are the only evidence a note carries
+/// of how it was made, and a caller asserts them, so the record is only as
+/// honest as the caller. `add_note` and `classify-origins` both use it.
+pub fn origin_from_tags(tags: &[String]) -> Option<agentops_graph::Origin> {
     if tags.iter().any(|t| t == IMPORTED_TAG) {
-        agentops_graph::Origin::Import
+        Some(agentops_graph::Origin::Import)
     } else if tags.iter().any(|t| t == crate::proposals::PROPOSED_TAG) {
-        agentops_graph::Origin::Consolidation
+        Some(agentops_graph::Origin::Consolidation)
     } else {
-        agentops_graph::Origin::Agent
+        None
     }
 }
 
@@ -429,6 +446,36 @@ mod tests {
         assert!(retitle_note(&store, &repo_name(dir.path()), &notes_dir, clean.node_id.unwrap(), &format!("Plain note {key}")).unwrap());
         let renamed = agentops_graph::GraphStore::get_node(&store, &repo_name(dir.path()), clean.node_id.unwrap()).unwrap().unwrap();
         assert_eq!(renamed.name.as_deref(), Some("Plain note [REDACTED:aws-access-key-id]"));
+    }
+
+    #[test]
+    fn two_titles_that_differ_only_in_the_secret_stay_two_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::scan::scan_and_persist(dir.path(), false).unwrap();
+        let (a, b) = ("AKIAABCDEFGHIJKLMNOP", "AKIAQRSTUVWXYZABCDEF");
+        let first = add_note(dir.path(), &format!("Deploy key {a}"), "The first key.", Some(agentops_notes::NoteType::Knowledge), &[], None, false).unwrap();
+        let second = add_note(dir.path(), &format!("Deploy key {b}"), "The second key.", Some(agentops_notes::NoteType::Knowledge), &[], None, false).unwrap();
+        assert_eq!(first.title, second.title, "both mask to the same title");
+        assert_ne!(first.file_path, second.file_path);
+        assert_ne!(first.node_id, second.node_id);
+        assert!(!second.already_exists, "the second is a new note, not a re-save of the first");
+        assert!(std::fs::read_to_string(&first.file_path).unwrap().contains("The first key."), "the first note is intact");
+        for path in [&first.file_path, &second.file_path] {
+            let name = path.to_string_lossy().to_lowercase();
+            assert!(!name.contains(&a.to_lowercase()) && !name.contains(&b.to_lowercase()), "{name}");
+        }
+
+        let again = add_note(dir.path(), &format!("Deploy key {a}"), "The first key, edited.", Some(agentops_notes::NoteType::Knowledge), &[], None, false).unwrap();
+        assert_eq!((again.already_exists, again.node_id, &again.file_path), (true, first.node_id, &first.file_path), "the same title is still a re-save");
+
+        let store = SqliteGraphStore::open(&graph_db_path(dir.path())).unwrap();
+        let repo = repo_name(dir.path());
+        let clean = add_note(dir.path(), "Plain note", "Nothing secret.", Some(agentops_notes::NoteType::Knowledge), &[], None, false).unwrap();
+        let notes_dir = agentops_notes::resolve_notes_path(dir.path(), None);
+        retitle_note(&store, &repo, &notes_dir, clean.node_id.unwrap(), &format!("Other key {a}")).unwrap();
+        let via_add = add_note_with(dir.path(), &format!("Other key {a}"), "x", Some(agentops_notes::NoteType::Knowledge), &[], None, false, AddMode::DryRun).unwrap();
+        let renamed = agentops_graph::GraphStore::get_node(&store, &repo, clean.node_id.unwrap()).unwrap().unwrap();
+        assert_eq!(renamed.path, Some(format!("vault:{}", via_add.file_path.file_name().unwrap().to_string_lossy())), "retitle and add_note agree on the slug");
     }
 
     #[test]

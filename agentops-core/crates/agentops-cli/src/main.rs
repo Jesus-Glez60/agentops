@@ -187,8 +187,8 @@ enum Command {
         by_writer: bool,
     },
     /// Gives every memory with no recorded origin one, from the evidence
-    /// the store holds: the consolidation and import tags, then an
-    /// `add_note` the hook saw, else `legacy` (H1). A dry run unless
+    /// the store holds: the import and consolidation tags, else `legacy`
+    /// (H1). A dry run unless
     /// `--apply`. Runs against this repo's store, or the shared Postgres
     /// when `AGENTOPS_DATABASE_URL` is set (pass `--repo` there).
     ClassifyOrigins {

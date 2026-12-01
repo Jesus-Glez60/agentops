@@ -26,12 +26,13 @@ The production `classify-origins --apply` ran after the author approved the dry-
   - `set_provenance` fills only NULL fields, so the first writer's record stands, and it errors on an unknown id.
   - It is never set by `upsert_node`.
 - **Writers.** Each write path sets provenance only for a memory it created:
-  - The `add_note` tool sets origin from the tags (import, consolidation, else agent), takes the session from `session_id`, and takes the agent from the MCP client's name. The stdio server now captures `initialize.clientInfo.name`.
+  - The `add_note` tool sets origin from the tags (import, consolidation, else agent), takes the session from `session_id`, and takes the agent from the MCP client's name, lowercased. The stdio server now captures `initialize.clientInfo.name` (`str::to_lowercase`). Hosted `/mcp` has no `clientInfo` and drops a caller-sent `_client`, so a caller can't name its own writer.
   - The PostToolUse hook stamps `claude-code` and the session, but only for an `add_note` whose reply says `already_exists: false`. `set_memory_class` and `set_memory_scope` also log `memory_written`, and they never stamp (gotcha 460160).
   - Consolidation proposals record `consolidation` and their session.
   - The MEMORY.md import records `import`.
   - A note file found on disk is recorded as `import` with an unknown writer. `ingest_vault` reports `created_ids`, so `add_note`'s own ingest never pre-empts the tool's `agent` origin.
-- **`agentops classify-origins [--apply]`.** It is a dry run by default and touches only NULL origins. The rules, in order: consolidation tag, import tag (both read with `tags_of`, gotcha 460161), an `add_note` the hook saw (the earliest session wins), else `legacy`.
+- **`agentops classify-origins [--apply]`.** It is a dry run by default and touches only NULL origins. The rules, in order: import tag, consolidation tag (both read with `tags_of`, gotcha 460161, through the same `origin_from_tags` that `add_note` uses), else `legacy`.
+  - **Changed after the apply below:** the first version also had an "`add_note` seen by the hook" rule. It took the earliest `add_note` `memory_written` event as the writer. That event is logged for re-saves too (gotcha 479619), so the rule counted re-saves as authorship. It is removed. The 48 production labels it wrote stay, and correcting them needs its own approved reset.
 - **`recall-stats --by-writer`.** Splits shown and followed counts by agent, the session's model (the `session_usage` row with the most output tokens) and origin. Every response carries this data; the flag only prints it.
 
 ## 2. Production dry run
@@ -73,5 +74,5 @@ The model join works live. Classified consolidation proposals have no session (r
 - The model is the session's largest-output model, which can misattribute a subagent's model (gotcha 54236).
 - A session that never reaches SessionEnd has no usage row, so its model is unknown.
 - Hosted `add_note` without hooks (Codex over HTTP) leaves agent and session NULL until H3's events carry them.
-- An origin from tags is a caller's assertion: anyone can add the import tag.
+- An origin from tags is a caller's assertion: anyone can add the import tag. On hosted `/mcp`, `session_id` is a caller's assertion too. It is kept, because callers pass it to correlate their activity.
 - Whether to demote any unknown-origin memories is decided in the Hermes doc's section 8, using `--by-writer` data after the apply.

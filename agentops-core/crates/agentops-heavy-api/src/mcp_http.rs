@@ -298,6 +298,10 @@ async fn handle_tools_call(state: &AppState, caller: &TenantCaller, id: Value, p
     // `add_note personal: true` is a fact about the person, not the repo:
     // it goes to the caller's personal connection (milestone 5 item 4).
     if let Some(obj) = arguments.as_object_mut() {
+        // `_client` is the stdio server's `clientInfo` name (H1). Hosted has
+        // none, so a value here is the caller's own claim, and provenance is
+        // write-once: a spoofed writer would stick.
+        obj.remove("_client");
         if obj.remove("personal").and_then(|v| v.as_bool()) == Some(true) && name == "add_note" {
             obj.insert("path".into(), json!(crate::personal::PERSONAL_ALIAS));
         }
