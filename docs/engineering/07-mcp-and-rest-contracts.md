@@ -129,6 +129,7 @@ Read tools also write, in a small way. Calls such as `get_symbol` and `list_gotc
 | `scan_repo` | Full | W | `path*`, `with_embeddings`, `session_id` | Files, symbols and dependency edges written; files and symbols pruned. |
 | `explain_symbol` | Full | W, open-world | `path*`, `symbol_id*`, `session_id`, `max_chars` | The explanation, stored as a `Definition` node. Costs one LLM call. |
 | `end_session` | Full | W | `path*`, `session_id*` | Embedding consolidation report; see [06-notes-and-consolidation.md](06-notes-and-consolidation.md). |
+| `hand_off_session` | Full | W | `path*`, `session_id*`, `to_agent*` (`claude-code` or `codex`), `from_agent` (defaults to the client), `reason` | The receipt (`receipt_id`, `content_hash`, `from_session`, `to_agent`, `llm_fields`) and the frozen guide, as JSON (H4). From then on the session's write tools are refused; see "Handoff" below. |
 | `report_usage` | Full | W | `path*`, `session_id*`, `agent*`, `calls`, `output_tokens`, `total_context_tokens`, `peak_context`, `categories` | "Recorded agent-estimated usage", or "Ignored" when a transcript-based report already exists; agent estimates never replace one. |
 | `create_task` | Full | W | `path*`, `title*`, `description`, `priority`, `assignee`, `session_id` | "Created task <id>: <title>". |
 | `update_task_status` | Full | W | `path*`, `task_id*`, `status*` | "Task <id> moved to <status>". |
@@ -248,6 +249,13 @@ Consolidation proposals (milestone 4, [ADR 0056](adr/0056-consolidation-proposal
 - `GET /repos/{id}/memories/proposals` lists waiting proposals with their sources.
 - `POST /repos/{id}/memories/proposals/{proposal_id}/accept|reject` is a person's decision. `POST .../nodes/{node_id}/curation` refuses a waiting proposal (409).
 - The CLI is `agentops consolidate --session <id> | --all --dry-run | --generate <id>...`.
+
+Handoff (H4), same auth as the hook route:
+- `POST /repos/{id}/sessions/handoff` with `{session_id, to_agent, from_agent?, reason?}` hands a session to another agent and replies `{receipt, guide}`, as `hand_off_session` does. The tenant's Anthropic, else Groq, key fills the guide's rejected approaches, constraints and blockers. Without one, the guide says they're missing and `receipt.llm_fields` is false. A refusal (unknown agent, already handed off, no activity) is a 500 with `{error}`.
+- `POST /repos/{id}/sessions/handoff/{receipt_id}/cancel` cancels an unbound handoff and replies `{cancelled}`. It is a POST, not a DELETE, like the proposal decisions.
+- A `sessionstart` payload may carry `handoff_receipt: {receipt_id, content_hash}`. The hook output then starts with the frozen guide, or with why it wasn't accepted. The envelope adds `handoff_bound` (true, false, or null when none was presented) beside `output` and `capabilities`, which always lists `handoff`.
+- Once a session hands off, its `pretooluse` returns `permissionDecision: deny`, except a Bash call running `agentops handoff`. Its `userpromptsubmit` returns the reason as context, and its other events return nothing; none of them record anything. MCP write tools carrying its `session_id` return an error, except `end_session`, `report_usage` and `hand_off_session`. The consolidate route and usage sync aren't gated.
+- The CLI is `agentops handoff --to <agent> [--session <id>] [--reason <text>] | --cancel`. `CLI_PROTOCOL` is 4.
 
 `GET /repos/{id}/recall/stats[?since=YYYY-MM-DD]` returns `recall-stats`' counts as JSON: `rows` (`source`, `memory_class`, `shown` or null for pins, `followed`), `sessions_shown`, `sessions_followed` and `total_followed` (milestone 4; [13-agent-integration.md](13-agent-integration.md), "Recording use"). Same auth as the hook route.
 
