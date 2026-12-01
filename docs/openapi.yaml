@@ -1668,6 +1668,7 @@ paths:
                 type: object
                 properties:
                   output: { type: object, nullable: true, description: "The hook's stdout JSON (hookSpecificOutput), or null when it has nothing to inject" }
+                  capabilities: { type: array, items: { type: string }, description: "sessionstart only (H3): what this server offers the session, e.g. command_cues" }
         "404": { description: Unknown event, or no such connection for this tenant }
 
   /activity:

@@ -706,6 +706,9 @@ pub(crate) async fn hook_event_json(State(state): State<AppState>, user: Option<
     .await;
 
     match result {
+        // Session start also says what this server offers (H3), beside the
+        // hook output, so neither host's strict output schema ever sees it.
+        Ok(Ok(Some(output))) if event == "sessionstart" => (StatusCode::OK, Json(json!({ "output": output, "capabilities": agentops_mcp::hooks::capabilities() }))),
         Ok(Ok(Some(output))) => (StatusCode::OK, Json(json!({ "output": output }))),
         Ok(Ok(None)) => (StatusCode::NOT_FOUND, Json(json!({ "error": "no such repo connection" }))),
         Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
@@ -1765,6 +1768,9 @@ mod tests {
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let body = body_json(app.clone().oneshot(post("session.open", &owner_token, json!({ "session_id": "s2", "source": "resume" }))).await.unwrap()).await;
         assert!(body["output"]["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or_default().contains("fix the signup bug"), "{body:?}");
+        assert!(body["capabilities"].is_array(), "session start says what the server offers: {body:?}");
+        let body = body_json(app.clone().oneshot(post("prompt.submit", &owner_token, json!({ "session_id": "s2", "prompt": "and the logout bug" }))).await.unwrap()).await;
+        assert!(body.get("capabilities").is_none(), "only session start carries them: {body:?}");
 
         let resp = app.clone().oneshot(post("nosuchevent", &owner_token, json!({}))).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);

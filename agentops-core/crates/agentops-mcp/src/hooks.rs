@@ -843,6 +843,17 @@ fn command_cues_enabled() -> bool {
     std::env::var(COMMAND_CUES_ENV).is_ok_and(|v| v.eq_ignore_ascii_case("on"))
 }
 
+/// What this server offers a session (H3), returned beside the
+/// `sessionstart` reply so a client can tell without guessing from its
+/// version. `handoff` joins in H4.
+pub fn capabilities() -> Vec<&'static str> {
+    capabilities_with(command_cues_enabled())
+}
+
+fn capabilities_with(command_cues: bool) -> Vec<&'static str> {
+    command_cues.then_some("command_cues").into_iter().collect()
+}
+
 /// A proactive secret-exposure warning that reuses the existing
 /// redaction/filename-classification code directly, joined with a command
 /// cue's recall when `command_cues`. Neither sets `permissionDecision`:
@@ -1586,6 +1597,12 @@ mod tests {
         assert!(is_relevant("prompt.submit", &json!({ "prompt": "fix it" })) && !is_relevant("prompt.submit", &json!({ "prompt": " " })));
         assert!(with_protocol_warning("session.open", &json!({}), None).is_some(), "session.open warns an old CLI like sessionstart");
         assert!(handle(store.as_ref(), &repo, "prompt.open", &json!({})).is_err(), "an unknown name is still refused");
+    }
+
+    #[test]
+    fn capabilities_name_what_is_switched_on() {
+        assert_eq!(capabilities_with(true), vec!["command_cues"]);
+        assert!(capabilities_with(false).is_empty());
     }
 
     const ME: &str = "personal--u1";
