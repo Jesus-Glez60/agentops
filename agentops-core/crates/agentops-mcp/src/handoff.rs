@@ -64,7 +64,10 @@ pub fn hand_off(store: &dyn GraphStore, repo: &str, from_session: &str, from_age
         None => None,
     };
     let text = agentops_security::redact(&render(from, from_session, reason, &guide, fields.as_ref())).text;
-    let receipt_id = store.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.to_string(), path: Some(format!("handoff:{from_session}")), name: Some(format!("handoff to {to}")), container: None, start_line: None, end_line: None, content: Some(text.clone()) })?;
+    // Unique per handoff, like captured tool output: Postgres enforces the
+    // nodes' natural key, so a re-handoff after a cancel needs a new path.
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or_default();
+    let receipt_id = store.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.to_string(), path: Some(format!("handoff:{from_session}:{nanos}")), name: Some(format!("handoff to {to}")), container: None, start_line: None, end_line: None, content: Some(text.clone()) })?;
     let receipt = Receipt { receipt_id, content_hash: agentops_security::api_key::sha256_hex(text.as_bytes()), from_session: from_session.to_string(), to_agent: to.to_string(), llm_fields: matches!(fields, Some(Some(_))) };
     store.record_handoff(repo, &Handoff { receipt_id, from_session: from_session.to_string(), from_agent: from.to_string(), to_agent: to.to_string(), to_session: None, content_hash: receipt.content_hash.clone(), reason: reason.map(String::from), llm_fields: receipt.llm_fields, created_at: String::new(), cancelled: false })?;
     store.record_session_event(repo, from_session, "handoff", &format!("handed off to {to} (receipt {receipt_id})"), Some(receipt_id), "handoff")?;
@@ -210,6 +213,27 @@ mod tests {
         let c = hand_off(&store, "r", "s4", "claude-code", "codex", None, None).unwrap().receipt;
         cancel(&store, "r", c.receipt_id).unwrap();
         assert!(receive(&store, "r", "s5", "codex", c.receipt_id, &c.content_hash).unwrap_err().to_string().contains("cancelled"));
+    }
+
+    /// Postgres enforces the nodes' natural key, which SQLite doesn't: a
+    /// second handoff of one session after a cancel must still store.
+    #[test]
+    fn a_session_hands_off_again_after_a_cancel_on_postgres() {
+        let url = std::env::var("AGENTOPS_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:test@localhost:5433/agentops_test".to_string());
+        let Ok(pg) = agentops_graph_pg::PostgresGraphStore::connect(&url) else {
+            eprintln!("skipping a_session_hands_off_again_after_a_cancel_on_postgres: no Postgres reachable at {url}");
+            return;
+        };
+        let repo = format!("handoff-pg-{}", std::process::id());
+        pg.record_session_event(&repo, "s1", "UserPromptSubmit", "migrate the ledger", None, "user_intent").unwrap();
+        let first = hand_off(&pg, &repo, "s1", "claude-code", "codex", None, None).map(|d| d.receipt);
+        let cancelled = first.as_ref().ok().map(|r| cancel(&pg, &repo, r.receipt_id));
+        let second = hand_off(&pg, &repo, "s1", "claude-code", "codex", None, None).map(|d| d.receipt);
+        let received = second.as_ref().ok().map(|r| receive(&pg, &repo, "s2", "codex", r.receipt_id, &r.content_hash).is_ok());
+        pg.wipe_repo(&repo).unwrap();
+        assert!(first.is_ok() && matches!(cancelled, Some(Ok(()))), "{first:?} {cancelled:?}");
+        assert!(second.is_ok(), "{second:?}");
+        assert_eq!(received, Some(true));
     }
 
     #[test]
