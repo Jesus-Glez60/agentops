@@ -111,7 +111,17 @@ fn dispatch(event: &str, payload: &Value, agent: &str) -> Result<Option<Value>> 
     if let Some(rel) = touched_rel_path(&payload, Path::new(cwd), repo_path) {
         payload[hooks::REL_PATH_FIELD] = Value::String(rel);
     }
-    if !hooks::is_relevant(event, &payload) {
+    // An agent that handed itself off through the MCP tool is listed too.
+    if event == "posttooluse" && payload.get("tool_name").and_then(Value::as_str) == Some("mcp__agentops__hand_off_session") {
+        let response = hooks::render_tool_response(payload.get("tool_response").unwrap_or(&Value::Null));
+        if let Some(session) = payload.get("session_id").and_then(Value::as_str).filter(|_| response.contains("\"receipt_id\"")) {
+            let _ = crate::handoff_cmd::mark_handed_off(repo_path, session, true);
+        }
+    }
+    // A session handed off from here (H4) forwards every tool call, so
+    // the server can deny it; the filter would drop most of them.
+    let handed_off = event == "pretooluse" && payload.get("session_id").and_then(Value::as_str).is_some_and(|s| crate::handoff_cmd::is_handed_off(repo_path, s));
+    if !handed_off && !hooks::is_relevant(event, &payload) {
         return Ok(None);
     }
     // The off switch travels in the payload, so a remote server honors it.
@@ -448,6 +458,20 @@ mod tests {
         let mut p = json!({ "session_id": "sess-1", "cwd": dir.to_string_lossy() });
         p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         p.to_string()
+    }
+
+    #[test]
+    fn a_handed_off_sessions_ordinary_edit_reaches_the_server_and_is_denied() {
+        let dir = tempfile::tempdir().unwrap();
+        process("userpromptsubmit", false, &payload(dir.path(), json!({ "prompt": "migrate the ledger to Postgres" }))).unwrap();
+        let edit = |session: &str| payload(dir.path(), json!({ "session_id": session, "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs", "old_string": "a", "new_string": "b" } }));
+        assert!(process("pretooluse", false, &edit("sess-1")).unwrap().is_none(), "before the handoff an edit passes untouched");
+        crate::handoff_cmd::run(dir.path(), Some("codex"), None, None, false).unwrap();
+        let denied = process("pretooluse", false, &edit("sess-1")).unwrap().unwrap();
+        assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], json!("deny"), "{denied}");
+        assert!(process("pretooluse", false, &edit("sess-9")).unwrap().is_none(), "another session isn't touched");
+        crate::handoff_cmd::run(dir.path(), None, None, None, true).unwrap();
+        assert!(process("pretooluse", false, &edit("sess-1")).unwrap().is_none(), "cancelled: the edit passes again");
     }
 
     #[test]

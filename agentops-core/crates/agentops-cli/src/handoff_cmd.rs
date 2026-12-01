@@ -32,6 +32,8 @@ pub(crate) struct PendingReceipt {
     pub(crate) to_agent: String,
     /// Unix seconds, so the hook skips a receipt the server has expired.
     pub(crate) created_at: u64,
+    #[serde(default)]
+    pub(crate) from_session: String,
 }
 
 fn last_session_path(path: &Path) -> PathBuf {
@@ -40,6 +42,29 @@ fn last_session_path(path: &Path) -> PathBuf {
 
 pub(crate) fn pending_path(path: &Path) -> PathBuf {
     path.join(".context").join("agentops-handoff.json")
+}
+
+/// The sessions handed off from this checkout. The hooks' client-side
+/// filter drops most tool calls before they reach the server (gotcha
+/// 518878), so a listed session's tool calls are forwarded for the server
+/// to deny. A stale entry only costs a round trip: the server decides.
+fn handed_off_path(path: &Path) -> PathBuf {
+    path.join(".context").join("agentops-handed-off.json")
+}
+
+pub(crate) fn is_handed_off(path: &Path, session: &str) -> bool {
+    std::fs::read_to_string(handed_off_path(path)).ok().and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()).is_some_and(|l| l.iter().any(|s| s == session))
+}
+
+pub(crate) fn mark_handed_off(path: &Path, session: &str, handed_off: bool) -> Result<()> {
+    let mut list: Vec<String> = std::fs::read_to_string(handed_off_path(path)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    list.retain(|s| s != session);
+    if handed_off {
+        list.push(session.to_string());
+    }
+    std::fs::create_dir_all(path.join(".context"))?;
+    std::fs::write(handed_off_path(path), serde_json::to_string(&list)?)?;
+    Ok(())
 }
 
 /// Called by the prompt and session-start hooks: remembers the session, so
@@ -69,6 +94,7 @@ pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, reason: 
             None => agentops_mcp::handoff::cancel(agentops_mcp::open_store(path)?.as_ref(), &agentops_mcp::repo_name(path), pending.receipt_id)?,
         }
         std::fs::remove_file(pending_path(path))?;
+        mark_handed_off(path, &pending.from_session, false)?;
         println!("Cancelled handoff receipt {}; the session can write again.", pending.receipt_id);
         return Ok(());
     }
@@ -89,7 +115,8 @@ pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, reason: 
         }
     };
     let done: agentops_mcp::handoff::HandedOff = serde_json::from_value(reply).context("reading the handoff reply")?;
-    let pending = PendingReceipt { receipt_id: done.receipt.receipt_id, content_hash: done.receipt.content_hash.clone(), to_agent: done.receipt.to_agent.clone(), created_at: now_secs() };
+    mark_handed_off(path, &done.receipt.from_session, true)?;
+    let pending = PendingReceipt { receipt_id: done.receipt.receipt_id, content_hash: done.receipt.content_hash.clone(), to_agent: done.receipt.to_agent.clone(), created_at: now_secs(), from_session: done.receipt.from_session.clone() };
     std::fs::create_dir_all(path.join(".context"))?;
     std::fs::write(pending_path(path), serde_json::to_string_pretty(&pending)?)?;
     println!("{}", done.guide);
@@ -119,8 +146,10 @@ mod tests {
         let store = agentops_mcp::open_store(dir.path()).unwrap();
         assert_eq!(store.open_handoff_from(&repo, "s1").unwrap().map(|h| (h.receipt_id, h.from_agent)), Some((pending.receipt_id, "claude-code".to_string())));
         drop(store);
+        assert!(is_handed_off(dir.path(), "s1"), "its tool calls will be forwarded");
         run(dir.path(), None, None, None, true).unwrap();
         assert!(read_pending(dir.path()).is_none());
+        assert!(!is_handed_off(dir.path(), "s1"));
         assert!(agentops_mcp::open_store(dir.path()).unwrap().open_handoff_from(&repo, "s1").unwrap().is_none());
     }
 }

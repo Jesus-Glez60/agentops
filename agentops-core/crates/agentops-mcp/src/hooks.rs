@@ -565,7 +565,7 @@ fn is_git_op(command: &str) -> bool {
 /// Extracts `.text`/`.content` when present; falls back to stringifying the
 /// whole value only if neither key holds a string, so an unrecognized shape
 /// still degrades gracefully instead of panicking or losing data outright.
-fn render_tool_response(value: &Value) -> String {
+pub fn render_tool_response(value: &Value) -> String {
     match value {
         // Codex sends an MCP call's result as that result's JSON text
         // (gotcha 484565). Only that shape is unwrapped: any other string,
