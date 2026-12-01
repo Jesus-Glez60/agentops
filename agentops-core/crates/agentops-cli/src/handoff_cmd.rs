@@ -83,26 +83,33 @@ pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
 }
 
-pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, reason: Option<&str>, cancel: bool) -> Result<()> {
+pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, from: Option<&str>, reason: Option<&str>, cancel: bool) -> Result<()> {
     let marker = read_remote_marker(path);
     if cancel {
         let pending = read_pending(path).with_context(|| format!("no pending handoff in {}", pending_path(path).display()))?;
-        match &marker {
-            Some(m) => {
-                remote_send_within(m, &format!("sessions/handoff/{}/cancel", pending.receipt_id), Some(&json!({})), TIMEOUT)?;
-            }
+        let reply: agentops_mcp::handoff::CancelReply = match &marker {
+            Some(m) => serde_json::from_value(remote_send_within(m, &format!("sessions/handoff/{}/cancel", pending.receipt_id), Some(&json!({})), TIMEOUT)?).context("reading the cancel reply")?,
             None => agentops_mcp::handoff::cancel(agentops_mcp::open_store(path)?.as_ref(), &agentops_mcp::repo_name(path), pending.receipt_id)?,
-        }
+        };
+        // Whatever the state, this receipt is done here; the session stays
+        // listed only while the server still refuses it.
         std::fs::remove_file(pending_path(path))?;
-        mark_handed_off(path, &pending.from_session, false)?;
-        println!("Cancelled handoff receipt {}; the session can write again.", pending.receipt_id);
+        if reply.still_refused.is_none() {
+            mark_handed_off(path, &pending.from_session, false)?;
+        }
+        println!("{}", reply.message());
         return Ok(());
     }
     let to = to.context("give --to <agent> (claude-code or codex), or --cancel")?;
     let last: Option<LastSession> = std::fs::read_to_string(last_session_path(path)).ok().and_then(|s| serde_json::from_str(&s).ok());
+    // No store records a session's agent, only the last-session file.
     let (session, from) = match (session, &last) {
-        (Some(s), _) => (s.to_string(), last.as_ref().filter(|l| l.session_id == s).map_or(agentops_mcp::hooks::CLAUDE_CODE_AGENT.to_string(), |l| l.agent.clone())),
-        (None, Some(l)) => (l.session_id.clone(), l.agent.clone()),
+        (Some(s), _) => match (from, last.as_ref().filter(|l| l.session_id == s)) {
+            (Some(f), _) => (s.to_string(), f.to_string()),
+            (None, Some(l)) => (s.to_string(), l.agent.clone()),
+            (None, None) => anyhow::bail!("Session {s} isn't the last one the hooks recorded here, so its agent is unknown: pass --from claude-code or --from codex."),
+        },
+        (None, Some(l)) => (l.session_id.clone(), from.map_or_else(|| l.agent.clone(), String::from)),
         (None, None) => anyhow::bail!("no session recorded in {}; pass --session <id>", last_session_path(path).display()),
     };
     eprintln!("Handing off {from} session {session} to {to}.");
@@ -138,18 +145,27 @@ mod tests {
         let repo = agentops_mcp::repo_name(dir.path());
         store.record_session_event(&repo, "s1", "UserPromptSubmit", "migrate the ledger", None, "user_intent").unwrap();
         drop(store);
-        assert!(run(dir.path(), Some("codex"), None, None, false).is_err(), "no session recorded yet");
+        assert!(run(dir.path(), Some("codex"), None, None, None, false).is_err(), "no session recorded yet");
         record_last_session(dir.path(), "s1", "claude-code").unwrap();
-        run(dir.path(), Some("codex"), None, Some("quota"), false).unwrap();
+        run(dir.path(), Some("codex"), None, None, Some("quota"), false).unwrap();
         let pending = read_pending(dir.path()).unwrap();
         assert_eq!(pending.to_agent, "codex");
         let store = agentops_mcp::open_store(dir.path()).unwrap();
         assert_eq!(store.open_handoff_from(&repo, "s1").unwrap().map(|h| (h.receipt_id, h.from_agent)), Some((pending.receipt_id, "claude-code".to_string())));
         drop(store);
         assert!(is_handed_off(dir.path(), "s1"), "its tool calls will be forwarded");
-        run(dir.path(), None, None, None, true).unwrap();
+        run(dir.path(), None, None, None, None, true).unwrap();
         assert!(read_pending(dir.path()).is_none());
         assert!(!is_handed_off(dir.path(), "s1"));
+
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        store.record_session_event(&repo, "s9", "UserPromptSubmit", "a Codex session", None, "user_intent").unwrap();
+        drop(store);
+        let err = run(dir.path(), Some("claude-code"), Some("s9"), None, None, false).unwrap_err().to_string();
+        assert!(err.contains("its agent is unknown: pass --from"), "{err}");
+        run(dir.path(), Some("claude-code"), Some("s9"), Some("codex"), None, false).unwrap();
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        assert_eq!(store.open_handoff_from(&repo, "s9").unwrap().map(|h| h.from_agent), Some("codex".to_string()));
         assert!(agentops_mcp::open_store(dir.path()).unwrap().open_handoff_from(&repo, "s1").unwrap().is_none());
     }
 }

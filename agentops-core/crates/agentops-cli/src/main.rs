@@ -182,9 +182,13 @@ enum Command {
         to: Option<String>,
         #[arg(long)]
         session: Option<String>,
+        /// The outgoing session's agent, claude-code or codex. Needed with
+        /// --session when that session isn't the last one recorded here.
+        #[arg(long)]
+        from: Option<String>,
         #[arg(long)]
         reason: Option<String>,
-        #[arg(long, conflicts_with_all = ["to", "session", "reason"])]
+        #[arg(long, conflicts_with_all = ["to", "session", "from", "reason"])]
         cancel: bool,
     },
     /// Per source and memory class: memories recall showed, how many the
@@ -927,7 +931,7 @@ fn main() -> Result<()> {
         Command::RecallEval { path, remote, embed, cases, mode, repeat } => recall_eval::run(&path, remote, embed, cases.as_deref(), mode, repeat),
         Command::WorkRecallEval { path, remote, embed, cases, baseline, repeat, sizing, replay, min_score, sources, sample, client_host } => work_recall_eval::run(&path, work_recall_eval::Options { remote, embed, cases: cases.as_deref(), baseline, repeat, sizing, replay: &replay, min_score, sources: sources.as_deref(), sample, client_host: client_host.as_deref() }),
         Command::Consolidate { path, session, all, dry_run, generate } => consolidate_cmd::run(&path, session.as_deref(), all, dry_run, &generate),
-        Command::Handoff { path, to, session, reason, cancel } => handoff_cmd::run(&path, to.as_deref(), session.as_deref(), reason.as_deref(), cancel),
+        Command::Handoff { path, to, session, from, reason, cancel } => handoff_cmd::run(&path, to.as_deref(), session.as_deref(), from.as_deref(), reason.as_deref(), cancel),
         Command::RecallStats { path, remote, since, by_writer } => recall_eval::stats(&path, remote, since.as_deref(), by_writer),
         Command::ClassifyOrigins { path, repo, apply } => {
             let repo = repo.unwrap_or_else(|| agentops_mcp::repo_name(&path));

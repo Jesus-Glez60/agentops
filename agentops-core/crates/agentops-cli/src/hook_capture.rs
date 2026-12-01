@@ -466,11 +466,11 @@ mod tests {
         process("userpromptsubmit", false, &payload(dir.path(), json!({ "prompt": "migrate the ledger to Postgres" }))).unwrap();
         let edit = |session: &str| payload(dir.path(), json!({ "session_id": session, "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs", "old_string": "a", "new_string": "b" } }));
         assert!(process("pretooluse", false, &edit("sess-1")).unwrap().is_none(), "before the handoff an edit passes untouched");
-        crate::handoff_cmd::run(dir.path(), Some("codex"), None, None, false).unwrap();
+        crate::handoff_cmd::run(dir.path(), Some("codex"), None, None, None, false).unwrap();
         let denied = process("pretooluse", false, &edit("sess-1")).unwrap().unwrap();
         assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], json!("deny"), "{denied}");
         assert!(process("pretooluse", false, &edit("sess-9")).unwrap().is_none(), "another session isn't touched");
-        crate::handoff_cmd::run(dir.path(), None, None, None, true).unwrap();
+        crate::handoff_cmd::run(dir.path(), None, None, None, None, true).unwrap();
         assert!(process("pretooluse", false, &edit("sess-1")).unwrap().is_none(), "cancelled: the edit passes again");
     }
 
@@ -478,7 +478,7 @@ mod tests {
     fn a_pending_receipt_is_taken_only_by_the_agent_it_names_and_then_removed() {
         let dir = tempfile::tempdir().unwrap();
         process("userpromptsubmit", false, &payload(dir.path(), json!({ "prompt": "migrate the ledger to Postgres" }))).unwrap();
-        crate::handoff_cmd::run(dir.path(), Some("codex"), None, None, false).unwrap();
+        crate::handoff_cmd::run(dir.path(), Some("codex"), None, None, None, false).unwrap();
         let pending = crate::handoff_cmd::read_pending(dir.path()).unwrap();
 
         let other = process("sessionstart", false, &payload(dir.path(), json!({ "session_id": "sess-2", "source": "startup" }))).unwrap();

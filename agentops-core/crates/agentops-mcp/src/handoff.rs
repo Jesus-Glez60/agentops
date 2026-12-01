@@ -136,9 +136,63 @@ pub fn is_bound_to(store: &dyn GraphStore, repo: &str, receipt_id: i64, session:
 
 /// Cancels an unbound handoff, so the outgoing session can write again.
 /// Refused once the incoming session has bound it.
-pub fn cancel(store: &dyn GraphStore, repo: &str, receipt_id: i64) -> Result<()> {
-    anyhow::ensure!(store.cancel_handoff(repo, receipt_id)?, "receipt {receipt_id} isn't an open, unbound handoff: it is bound, cancelled, expired or unknown");
-    Ok(())
+pub fn cancel(store: &dyn GraphStore, repo: &str, receipt_id: i64) -> Result<CancelReply> {
+    let cancelled_now = store.cancel_handoff(repo, receipt_id)?;
+    // The state comes from the row as it stands after the update, so a bind
+    // or an expiry racing the cancel is reported as what it is.
+    let row = store.handoffs(repo, None)?.into_iter().find(|h| h.receipt_id == receipt_id);
+    let outcome = match &row {
+        None => CancelOutcome::Unknown,
+        Some(_) if cancelled_now => CancelOutcome::Cancelled,
+        Some(h) if h.expired => CancelOutcome::Expired,
+        Some(Handoff { to_session: Some(to), .. }) => CancelOutcome::Bound { to_session: to.clone() },
+        Some(h) if h.cancelled => CancelOutcome::Cancelled,
+        Some(_) => CancelOutcome::Unknown,
+    };
+    let still_refused = match &row {
+        Some(h) => refusal(store, repo, &h.from_session)?,
+        None => None,
+    };
+    Ok(CancelReply { receipt_id, outcome, from_session: row.map(|h| h.from_session), still_refused })
+}
+
+/// What a cancel found: the receipt's state after the attempt.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum CancelOutcome {
+    Cancelled,
+    Expired,
+    Bound { to_session: String },
+    Unknown,
+}
+
+/// `cancel`'s reply, also the cancel route's body. `still_refused` is the
+/// outgoing session's refusal after the cancel, `None` when it can write.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CancelReply {
+    pub receipt_id: i64,
+    #[serde(flatten)]
+    pub outcome: CancelOutcome,
+    pub from_session: Option<String>,
+    pub still_refused: Option<String>,
+}
+
+impl CancelReply {
+    /// The line `agentops handoff --cancel` prints.
+    pub fn message(&self) -> String {
+        let (id, s) = (self.receipt_id, self.from_session.as_deref().unwrap_or("?"));
+        let line = match &self.outcome {
+            CancelOutcome::Cancelled => format!("Cancelled receipt {id}; session {s} can write again."),
+            CancelOutcome::Expired => format!("Receipt {id} had already expired; session {s} can write again."),
+            CancelOutcome::Bound { to_session } => format!("Receipt {id} was already taken by session {to_session}; session {s} stays refused. Hand back from {to_session}."),
+            CancelOutcome::Unknown => format!("No open handoff for receipt {id}; removed the local receipt."),
+        };
+        // Another open receipt from the same session keeps it refused.
+        match (&self.outcome, &self.still_refused) {
+            (CancelOutcome::Cancelled | CancelOutcome::Expired, Some(still)) => format!("{line} But it is still refused: {still}"),
+            _ => line,
+        }
+    }
 }
 
 /// The frozen text: who handed off and why, the guide, then the LLM's
@@ -207,7 +261,7 @@ mod tests {
         assert!(refused("s3", "codex", &r.content_hash).contains("already taken by session s2"));
         let back = hand_off(&store, "r", "s2", "codex", "claude-code", None, None).unwrap();
         assert!(back.guide.contains("## Received from claude-code") && back.guide.contains("src/ledger.rs"), "a hand-back carries the task on: {}", back.guide);
-        assert!(cancel(&store, "r", r.receipt_id).is_err(), "a taken receipt can't be cancelled");
+        assert!(matches!(cancel(&store, "r", r.receipt_id).unwrap().outcome, CancelOutcome::Bound { .. }), "a taken receipt can't be cancelled");
 
         session(&store, "s4");
         let c = hand_off(&store, "r", "s4", "claude-code", "codex", None, None).unwrap().receipt;
@@ -235,9 +289,40 @@ mod tests {
         let second = hand_off(&pg, &repo, "s1", "claude-code", "codex", None, None).map(|d| d.receipt);
         let received = second.as_ref().ok().map(|r| receive(&pg, &repo, "s2", "codex", r.receipt_id, &r.content_hash).is_ok());
         pg.wipe_repo(&repo).unwrap();
-        assert!(first.is_ok() && matches!(cancelled, Some(Ok(()))), "{first:?} {cancelled:?}");
+        assert!(first.is_ok() && matches!(&cancelled, Some(Ok(c)) if c.outcome == CancelOutcome::Cancelled), "{first:?} {cancelled:?}");
         assert!(second.is_ok(), "{second:?}");
         assert_eq!(received, Some(true));
+    }
+
+    #[test]
+    fn cancel_reports_the_receipts_real_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("graph.db");
+        let store = SqliteGraphStore::open(&db).unwrap();
+        for s in ["s1", "s3", "s5"] {
+            session(&store, s);
+        }
+        let open = hand_off(&store, "r", "s1", "claude-code", "codex", None, None).unwrap().receipt;
+        let c = cancel(&store, "r", open.receipt_id).unwrap();
+        assert_eq!((&c.outcome, c.still_refused.is_none()), (&CancelOutcome::Cancelled, true));
+        assert!(c.message().contains("can write again"), "{}", c.message());
+
+        let taken = hand_off(&store, "r", "s3", "claude-code", "codex", None, None).unwrap().receipt;
+        receive(&store, "r", "s4", "codex", taken.receipt_id, &taken.content_hash).unwrap();
+        let c = cancel(&store, "r", taken.receipt_id).unwrap();
+        assert_eq!(c.outcome, CancelOutcome::Bound { to_session: "s4".into() });
+        assert!(c.still_refused.is_some() && c.message().contains("stays refused"), "{}", c.message());
+
+        let lapsed = hand_off(&store, "r", "s5", "claude-code", "codex", None, None).unwrap().receipt;
+        rusqlite::Connection::open(&db).unwrap().execute("UPDATE session_handoffs SET created_at = datetime('now', '-25 hours') WHERE receipt_id = ?1", [lapsed.receipt_id]).unwrap();
+        let c = cancel(&store, "r", lapsed.receipt_id).unwrap();
+        assert_eq!((&c.outcome, c.still_refused.is_none()), (&CancelOutcome::Expired, true));
+        assert!(c.message().starts_with(&format!("Receipt {} had already expired", lapsed.receipt_id)), "{}", c.message());
+        assert!(store.handoffs("r", Some("s5")).unwrap()[0].expired, "an expired receipt isn't cancelled over");
+
+        let c = cancel(&store, "r", 999_999).unwrap();
+        assert_eq!((c.outcome, c.from_session), (CancelOutcome::Unknown, None));
+        assert_eq!(serde_json::to_value(cancel(&store, "r", taken.receipt_id).unwrap()).unwrap()["state"], serde_json::json!("bound"), "the route's body carries state");
     }
 
     #[test]

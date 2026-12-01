@@ -1188,7 +1188,9 @@ pub(crate) async fn handoff_json(State(state): State<AppState>, user: Option<axu
 }
 
 /// `POST /repos/{id}/sessions/handoff/{receipt_id}/cancel` -- cancels an
-/// unbound handoff (H4), so the outgoing session can write again.
+/// unbound handoff (H4), so the outgoing session can write again. Always
+/// 200 with the receipt's state (`cancelled`, `expired`, `bound`,
+/// `unknown`) and `still_refused`, so the CLI can clear its local receipt.
 pub(crate) async fn cancel_handoff_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, receipt_id)): AxumPath<(String, i64)>, Query(q): Query<TenantQuery>) -> (StatusCode, Json<Value>) {
     let tenant = match tenant_and_capability(&state, &user, q.tenant.as_deref()).await {
         Ok(t) => t,
@@ -1196,8 +1198,7 @@ pub(crate) async fn cancel_handoff_json(State(state): State<AppState>, user: Opt
     };
     let result = tokio::task::spawn_blocking(move || {
         with_connection(&state, &tenant, &id, |_, _, store, repo| {
-            agentops_mcp::handoff::cancel(store, repo, receipt_id)?;
-            Ok(json!({ "cancelled": receipt_id }))
+            Ok(serde_json::to_value(agentops_mcp::handoff::cancel(store, repo, receipt_id)?)?)
         })
     })
     .await;
@@ -1868,7 +1869,9 @@ mod tests {
         let (status, _) = post(&format!("sessions/handoff/{receipt}/cancel"), json!({})).await;
         assert_eq!(status, axum::http::StatusCode::OK);
         let (status, body) = post(&format!("sessions/handoff/{receipt}/cancel"), json!({})).await;
-        assert!(status.is_server_error(), "cancels once: {body:?}");
+        assert_eq!((status, &body["state"], &body["still_refused"]), (axum::http::StatusCode::OK, &json!("cancelled"), &Value::Null), "a second cancel is still 200 with the state: {body:?}");
+        let (status, body) = post("sessions/handoff/999999/cancel", json!({})).await;
+        assert_eq!((status, &body["state"]), (axum::http::StatusCode::OK, &json!("unknown")), "{body:?}");
         let (status, again) = post("sessions/handoff", json!({ "session_id": "s1", "to_agent": "codex" })).await;
         assert_eq!(status, axum::http::StatusCode::OK, "after a cancel the session can hand off again");
         let (status, body) = post("sessions/handoff", json!({ "session_id": "s1", "to_agent": "gemini" })).await;
@@ -1881,6 +1884,9 @@ mod tests {
         assert!(wrong["output"]["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("not accepted"), "{wrong:?}");
         let (_, taken) = post("hooks/sessionstart", json!({ "session_id": "s2", "source": "startup", "agent": "codex", "handoff_receipt": presented })).await;
         assert_eq!(taken["handoff_bound"], json!(true), "{taken:?}");
+        let (status, body) = post(&format!("sessions/handoff/{}/cancel", presented["receipt_id"]), json!({})).await;
+        assert_eq!((status, &body["state"], &body["to_session"]), (axum::http::StatusCode::OK, &json!("bound"), &json!("s2")), "{body:?}");
+        assert!(body["still_refused"].as_str().is_some_and(|r| r.contains("receipt")), "a taken receipt keeps the session refused: {body:?}");
         assert!(taken["output"]["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("migrate the ledger"), "{taken:?}");
         let (_, plain) = post("hooks/sessionstart", json!({ "session_id": "s3", "source": "startup" })).await;
         assert!(plain["handoff_bound"].is_null(), "no receipt, no field value: {plain:?}");
