@@ -73,7 +73,7 @@ The marker is how everything else knows the repo is remote: `docs/vault-protocol
 
 ### CLI protocol
 
-`agentops_mcp::CLI_PROTOCOL` is the contract between the laptop CLI and the server. Every remote hook carries it (`cli_protocol`). At session start, a CLI that sends a lower number, or none (counted as 0), gets a top-level `systemMessage` telling the person to reinstall (`hooks::with_protocol_warning`). **Bump it whenever the CLI must change for a server feature to work**: a new hook relevance rule, a payload field the server reads, a command a server feature depends on. Without it a stale CLI silently filters new cues out before the server sees them (gotchas 235644, 331536).
+`agentops_mcp::CLI_PROTOCOL` is the contract between the laptop CLI and the server. Every remote hook carries it (`cli_protocol`). At session start, a CLI that sends a lower number, or none (counted as 0), gets a top-level `systemMessage` telling the person to reinstall (`hooks::with_protocol_warning`). **Bump it whenever the CLI must change for a server feature to work**: a new hook relevance rule, a payload field the server reads, a command a server feature depends on. Without it a stale CLI silently filters new cues out before the server sees them (gotchas 235644, 331536). Protocol 3 (H3) adds the `agent` field: `hook-capture --agent <name>` (default `claude-code`) names the coding tool, and the PostToolUse stamp records it as a created note's writer when it is `codex`, else `claude-code` (`hooks::stamped_agent`). The client asserts it, so only known names are stored.
 
 ### Guest connect (every other repo)
 

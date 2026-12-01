@@ -40,10 +40,10 @@ pub(crate) const REMOTE_HOOK_TIMEOUT: Duration = Duration::from_secs(3);
 /// read by the `pretooluse` branch (see `Connect`'s `--compress-commands`
 /// doc comment in `main.rs` for why this is opt-in) — every other event
 /// ignores it.
-pub fn run(event: &str, compress: bool) -> Result<()> {
+pub fn run(event: &str, compress: bool, agent: &str) -> Result<()> {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input).context("reading hook payload from stdin")?;
-    if let Some(output) = process(event, compress, &input)? {
+    if let Some(output) = process_as(event, compress, agent, &input)? {
         println!("{output}");
     }
     Ok(())
@@ -51,7 +51,13 @@ pub fn run(event: &str, compress: bool) -> Result<()> {
 
 /// Everything `run` does except the stdin read and the stdout write, so
 /// tests can drive it with fixture payloads.
+#[cfg(test)]
 fn process(event: &str, compress: bool, input: &str) -> Result<Option<Value>> {
+    process_as(event, compress, hooks::CLAUDE_CODE_AGENT, input)
+}
+
+/// `process` for the host `agent` that ran the hook (`--agent`, H3).
+fn process_as(event: &str, compress: bool, agent: &str, input: &str) -> Result<Option<Value>> {
     // A host-neutral name (`prompt.submit`, H3) becomes its internal one
     // here, so everything below, and the server, sees today's names.
     let event = hooks::canonical_event(event).unwrap_or(event);
@@ -66,7 +72,7 @@ fn process(event: &str, compress: bool, input: &str) -> Result<Option<Value>> {
         // `PreToolUse` is the one event whose nonzero exit can actually
         // block the tool call it's reacting to (confirmed against Claude
         // Code's real hook docs). This handler must never surface an `Err`.
-        "pretooluse" => match process_pre_tool_use(input, compress) {
+        "pretooluse" => match process_pre_tool_use(input, compress, agent) {
             Ok(output) => Ok(output),
             Err(e) => {
                 eprintln!("agentops hook-capture --event pretooluse: {e:#} (non-fatal, continuing)");
@@ -75,7 +81,7 @@ fn process(event: &str, compress: bool, input: &str) -> Result<Option<Value>> {
         },
         event if hooks::STORE_EVENTS.contains(&event) => {
             let payload: Value = serde_json::from_str(input).with_context(|| format!("parsing {event} payload"))?;
-            dispatch(event, &payload)
+            dispatch(event, &payload, agent)
         }
         other => anyhow::bail!("unknown hook event '{other}'"),
     }
@@ -89,7 +95,7 @@ pub(crate) fn hostname() -> Option<String> {
 
 /// Runs `event`'s store logic locally or on the server (see the module doc
 /// comment). Returns the hook's stdout JSON, if any.
-fn dispatch(event: &str, payload: &Value) -> Result<Option<Value>> {
+fn dispatch(event: &str, payload: &Value, agent: &str) -> Result<Option<Value>> {
     let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str()) else {
         return Ok(None);
     };
@@ -115,6 +121,8 @@ fn dispatch(event: &str, payload: &Value) -> Result<Option<Value>> {
     if let Some(host) = hostname().as_deref().and_then(hooks::normalize_host) {
         payload[hooks::CLIENT_HOST_FIELD] = Value::String(host);
     }
+    // Which coding tool ran the hook, so a note it writes is stamped with it.
+    payload[hooks::AGENT_FIELD] = Value::String(agent.to_string());
     let marker = read_remote_marker(repo_path);
     payload["agentops_path"] = Value::String(marker.as_ref().map_or_else(|| repo_path.to_string_lossy().into_owned(), |m| m.connection_id.clone()));
     let payload = &payload;
@@ -212,11 +220,11 @@ struct PreToolUsePayload {
 /// `classify_for_compression`). The compression path sets `updatedInput`
 /// only, never `permissionDecision`, so it changes *what* runs, never
 /// *whether* it runs. A failure to reach the store never drops the rewrite.
-fn process_pre_tool_use(input: &str, compress: bool) -> Result<Option<Value>> {
+fn process_pre_tool_use(input: &str, compress: bool, agent: &str) -> Result<Option<Value>> {
     let value: Value = serde_json::from_str(input).context("parsing PreToolUse payload")?;
     let payload: PreToolUsePayload = serde_json::from_value(value.clone()).context("parsing PreToolUse payload")?;
     let rewrite = if compress { detect_command_rewrite(&payload.tool_name, &payload.tool_input) } else { None };
-    let warning = match dispatch("pretooluse", &value) {
+    let warning = match dispatch("pretooluse", &value, agent) {
         Ok(output) => output,
         Err(e) => {
             eprintln!("agentops hook-capture --event pretooluse: {e:#} (non-fatal, continuing)");
@@ -530,9 +538,10 @@ mod tests {
         // What the client adds to Claude Code's payload: its own fields, and
         // from the environment only the normalized hostname.
         let sent: std::collections::BTreeSet<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
-        let expected: std::collections::BTreeSet<&str> = ["prompt", "session_id", "hook_event_name", "agentops_path", "client_host", hooks::CLI_PROTOCOL_FIELD].into_iter().collect();
+        let expected: std::collections::BTreeSet<&str> = ["prompt", "session_id", "hook_event_name", "agentops_path", "client_host", hooks::AGENT_FIELD, hooks::CLI_PROTOCOL_FIELD].into_iter().collect();
         assert_eq!(sent.difference(&expected).collect::<Vec<_>>(), Vec::<&&str>::new(), "{body}");
         assert_eq!(body["client_host"], json!(hostname().as_deref().and_then(hooks::normalize_host)), "{body}");
+        assert_eq!(body[hooks::AGENT_FIELD], hooks::CLAUDE_CODE_AGENT, "the hook's agent travels with it: {body}");
         assert!(!dir.path().join(".context").join("graph.db").exists());
     }
 
@@ -605,7 +614,7 @@ mod tests {
 
         // Without --compress: silent, no rewrite (and no credential in this
         // command, so no warning either).
-        process_pre_tool_use(&payload, false).unwrap();
+        process_pre_tool_use(&payload, false, hooks::CLAUDE_CODE_AGENT).unwrap();
     }
 
     /// Confirms the actual shell mechanism `rewrite_command`'s `Pipe`

@@ -195,8 +195,8 @@ fn post_tool_use(store: &dyn GraphStore, repo: &str, personal: Option<&str>, pay
             store.record_session_event_in(repo, session_id, &payload.tool_name, &format!("ids {}", ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")), None, MEMORY_WRITTEN, agent_id(raw))?;
         }
     }
-    // H1: a note this call created was written by Claude Code in this
-    // session. Only `add_note`, only a new note: reclassifying or re-saving
+    // H1: a note this call created was written in this session by the
+    // hook's agent (H3: Claude Code or Codex). Only `add_note`, only a new note: reclassifying or re-saving
     // isn't authorship. Bookkeeping, so a failure is only logged.
     if payload.tool_name == ADD_NOTE_TOOL {
         if let Some(id) = created_note_id(&payload.tool_response) {
@@ -204,7 +204,7 @@ fn post_tool_use(store: &dyn GraphStore, repo: &str, personal: Option<&str>, pay
                 (Some(personal), Some(PERSONAL_PATH)) => personal,
                 _ => repo,
             };
-            let provenance = agentops_graph::Provenance { agent: Some(CLAUDE_CODE_AGENT.to_string()), session: Some(session_id.to_string()), origin: None };
+            let provenance = agentops_graph::Provenance { agent: Some(stamped_agent(raw).to_string()), session: Some(session_id.to_string()), origin: None };
             if let Err(e) = store.set_provenance(note_repo, id, &provenance) {
                 eprintln!("agentops: recording who wrote note {id} failed (non-fatal): {e:#}");
             }
@@ -411,6 +411,20 @@ pub const ADD_NOTE_TOOL: &str = "mcp__agentops__add_note";
 /// `written_by_agent` for a note whose writer only Claude Code's hooks saw:
 /// the hooks are Claude Code's, so the writer is too (H1).
 pub const CLAUDE_CODE_AGENT: &str = "claude-code";
+/// The payload field naming the coding tool whose hook this is
+/// (`hook-capture --agent`, H3). A CLI before protocol 3 sends none.
+pub const AGENT_FIELD: &str = "agent";
+
+/// The writer to stamp on a note a hook saw created: the payload's agent
+/// when it is one this server knows, else Claude Code. The client asserts
+/// it, so it is bounded to known names; write-once fills only an empty
+/// writer, so it can never relabel one.
+fn stamped_agent(payload: &Value) -> &'static str {
+    match payload.get(AGENT_FIELD).and_then(Value::as_str) {
+        Some("codex") => "codex",
+        _ => CLAUDE_CODE_AGENT,
+    }
+}
 const MEMORY_WRITE_TOOLS: &[&str] = &[ADD_NOTE_TOOL, "mcp__agentops__ingest_notes", "mcp__agentops__set_memory_class", "mcp__agentops__set_memory_scope"];
 pub const MEMORY_WRITTEN: &str = "memory_written";
 
@@ -527,8 +541,16 @@ fn is_git_op(command: &str) -> bool {
 /// still degrades gracefully instead of panicking or losing data outright.
 fn render_tool_response(value: &Value) -> String {
     match value {
-        Value::String(s) => s.clone(),
+        // Codex sends an MCP call's result as that result's JSON text
+        // (gotcha 484565). Only that shape is unwrapped: any other string,
+        // a JSON file's contents included, stays as it is.
+        Value::String(s) => match serde_json::from_str::<Value>(s) {
+            Ok(result) if result.get("content").is_some_and(Value::is_array) => render_tool_response(&result),
+            _ => s.clone(),
+        },
         Value::Null => String::new(),
+        // An MCP call result: its text blocks, in order.
+        Value::Object(map) if map.get("content").is_some_and(Value::is_array) => map["content"].as_array().unwrap().iter().map(render_tool_response).collect::<Vec<_>>().join("\n"),
         Value::Object(map) => match map.get("text").or_else(|| map.get("content")).and_then(|v| v.as_str()) {
             Some(s) => s.to_string(),
             None => value.to_string(),
@@ -1163,6 +1185,37 @@ mod tests {
     }
 
     #[test]
+    fn a_codex_add_note_is_stamped_codex_and_an_unknown_agent_falls_back_to_claude_code() {
+        let (_dir, store, repo) = store();
+        let provenance = |id: i64| store.get_node(&repo, id).unwrap().unwrap().provenance;
+        // Codex's PostToolUse for an MCP tool, as the H3 step 0 probe saw it:
+        // the call result arrives as its JSON text (gotcha 484565).
+        let codex_post = |id: i64, agent: &str, session: &str| {
+            let result = json!({ "content": [{ "type": "text", "text": format!("Wrote x.md (gotcha).\nresult: {{\"node_id\":{id},\"written\":true,\"already_exists\":false}}") }], "isError": false });
+            handle(store.as_ref(), &repo, "tool.after", &json!({ "tool_name": "mcp__agentops__add_note", "tool_input": { "path": repo }, "tool_response": result.to_string(), "session_id": session, "model": "gpt-5.6-terra", "agent": agent })).unwrap();
+        };
+
+        let by_codex = gotcha(store.as_ref(), &repo, "Written from Codex", "x");
+        codex_post(by_codex, "codex", "c1");
+        assert_eq!(provenance(by_codex), agentops_graph::Provenance { agent: Some("codex".into()), session: Some("c1".into()), origin: None });
+        let written: Vec<i64> = store.session_events(&repo, "c1").unwrap().iter().filter(|e| e.event_kind == MEMORY_WRITTEN).flat_map(|e| parse_injected(&e.description)).collect();
+        assert_eq!(written, vec![by_codex], "it also counts as written in that session");
+
+        let by_other = gotcha(store.as_ref(), &repo, "Written by an unknown tool", "x");
+        codex_post(by_other, "some-other-tool", "c2");
+        assert_eq!(provenance(by_other).agent.as_deref(), Some(CLAUDE_CODE_AGENT), "an agent this server doesn't know is never stored");
+    }
+
+    #[test]
+    fn only_an_mcp_result_string_is_unwrapped() {
+        let result = json!({ "content": [{ "type": "text", "text": "first" }, { "type": "text", "text": "second" }], "isError": false });
+        assert_eq!(render_tool_response(&json!(result.to_string())), "first\nsecond");
+        assert_eq!(render_tool_response(&result), "first\nsecond");
+        let json_file = r#"{"name": "agentops", "version": "1"}"#;
+        assert_eq!(render_tool_response(&json!(json_file)), json_file, "a JSON file's contents stay as they are");
+    }
+
+    #[test]
     fn a_memory_the_session_wrote_is_never_recalled_in_that_session_but_is_in_a_fresh_one() {
         let (_dir, store, repo) = store();
         let id = gotcha(store.as_ref(), &repo, "Release tagging needs the changelog bumped first", "Tagging a release fails unless docs/release.md has the changelog entry.");
@@ -1511,6 +1564,7 @@ mod tests {
         assert!(kept["systemMessage"].is_string());
         assert_eq!(warn("sessionstart", json!({ CLI_PROTOCOL_FIELD: crate::CLI_PROTOCOL }), Some(guide.clone())), Some(guide.clone()), "up to date: unchanged");
         assert_eq!(warn("userpromptsubmit", json!({}), None), None, "only session start warns");
+        assert!(warn("sessionstart", json!({ CLI_PROTOCOL_FIELD: 2 }), None).is_some(), "protocol 2 (before the agent field) is behind");
     }
 
     #[test]

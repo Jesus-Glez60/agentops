@@ -587,6 +587,11 @@ enum Command {
         /// self-describing.
         #[arg(long)]
         compress: bool,
+        /// The coding tool running the hook (H3): `claude-code` or `codex`.
+        /// A note it creates is stamped with it; the server falls back to
+        /// `claude-code` for any other value.
+        #[arg(long, default_value = agentops_mcp::hooks::CLAUDE_CODE_AGENT)]
+        agent: String,
     },
     /// Internal: reads a command's raw output from stdin, compresses it
     /// according to `--kind`, and writes the compressed result to stdout —
@@ -986,7 +991,7 @@ fn main() -> Result<()> {
             let settings = if user { dirs::home_dir().context("no home directory")?.join(".claude").join("settings.json") } else { path.join(".claude").join("settings.local.json") };
             guest_connect::memory_off(&settings)
         }
-        Command::HookCapture { event, compress } => hook_capture::run(&event, compress),
+        Command::HookCapture { event, compress, agent } => hook_capture::run(&event, compress, &agent),
         Command::CompressOutput { kind } => compress_output::run(kind),
         Command::MigrateGraph { from, to, repo, wipe_target } => migrate_graph(&from, &to, &repo, wipe_target),
     }
