@@ -305,6 +305,8 @@ fn build_router_with_tools_flag(
         .route("/repos/{id}/memories/consolidate/candidates", post(dashboard::consolidate_candidates_json))
         .route("/repos/{id}/memories/proposals", get(dashboard::proposals_json))
         .route("/repos/{id}/memories/proposals/{proposal_id}/{decision}", post(dashboard::decide_proposal_json))
+        .route("/repos/{id}/sessions/handoff", post(dashboard::handoff_json))
+        .route("/repos/{id}/sessions/handoff/{receipt_id}/cancel", post(dashboard::cancel_handoff_json))
         .route("/libraries", get(libraries_http::list_libraries_json))
         .route("/libraries/tools/{name}", post(libraries_http::call_library_tool_json))
         .route("/libraries/{slug}", get(libraries_http::get_library_json));
@@ -2169,6 +2171,15 @@ mod tests {
         let app = build_router(store, secrets, None, Some(hash), None, PathBuf::from("unused-docbrain-dir"), None, None, test_indexing_store(), std::env::temp_dir(), None);
         let resp = app.oneshot(Request::builder().uri("/repos?tenant=acme").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_handoff_route_rejects_a_call_without_the_key() {
+        let (store, secrets) = test_state();
+        let (_, hash) = agentops_security::api_key::generate_api_key().unwrap();
+        let app = build_router(store, secrets, None, Some(hash), None, PathBuf::from("unused-docbrain-dir"), None, None, test_indexing_store(), std::env::temp_dir(), None);
+        let req = Request::builder().method("POST").uri("/repos/x/sessions/handoff").header("content-type", "application/json").body(Body::from(r#"{"session_id":"s1","to_agent":"codex"}"#)).unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

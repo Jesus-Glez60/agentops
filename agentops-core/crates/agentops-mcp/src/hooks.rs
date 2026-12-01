@@ -847,13 +847,13 @@ fn command_cues_enabled() -> bool {
 
 /// What this server offers a session (H3), returned beside the
 /// `sessionstart` reply so a client can tell without guessing from its
-/// version. `handoff` joins in H4.
+/// version. `handoff` (H4) needs no key, so it is always on.
 pub fn capabilities() -> Vec<&'static str> {
     capabilities_with(command_cues_enabled())
 }
 
 fn capabilities_with(command_cues: bool) -> Vec<&'static str> {
-    command_cues.then_some("command_cues").into_iter().collect()
+    command_cues.then_some("command_cues").into_iter().chain(["handoff"]).collect()
 }
 
 /// A proactive secret-exposure warning that reuses the existing
@@ -1603,8 +1603,8 @@ mod tests {
 
     #[test]
     fn capabilities_name_what_is_switched_on() {
-        assert_eq!(capabilities_with(true), vec!["command_cues"]);
-        assert!(capabilities_with(false).is_empty());
+        assert_eq!(capabilities_with(true), vec!["command_cues", "handoff"]);
+        assert_eq!(capabilities_with(false), vec!["handoff"]);
     }
 
     const ME: &str = "personal--u1";

@@ -206,6 +206,14 @@ fn tool_specs() -> Vec<ToolSpec> {
             handler: tool_end_session,
         },
         ToolSpec {
+            name: "hand_off_session",
+            description: "Hands this session's work to another agent (H4): freezes the session guide, adds the rejected approaches, constraints and blockers when an LLM key is set, and returns a receipt (receipt_id, content_hash) the incoming agent presents at its session start. From then on this session's notes and tool events are refused, so the task has one writer; its session end still runs. Refused if the session is already handed off or has no recorded activity. to_agent and from_agent are claude-code or codex; from_agent defaults to this client.",
+            access: AccessMode::Full,
+            annotations: ToolAnnotations { read_only_hint: false, destructive_hint: false, idempotent_hint: false, open_world_hint: false },
+            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "session_id": { "type": "string" }, "to_agent": { "type": "string", "enum": ["claude-code", "codex"] }, "from_agent": { "type": "string", "enum": ["claude-code", "codex"] }, "reason": { "type": "string" } }, "required": ["path", "session_id", "to_agent"] }),
+            handler: tool_hand_off_session,
+        },
+        ToolSpec {
             name: "report_usage",
             description: "Fallback for agents with no local session transcript (e.g. Cursor, Codex): records this session's token usage as an agent-estimated report, shown on the usage dashboard labelled as estimated. Claude Code sessions are reported automatically from their transcript -- do not call this from Claude Code. Never overwrites a transcript-based report for the same session_id.",
             access: AccessMode::Full,
@@ -1146,6 +1154,16 @@ fn tool_report_usage(args: &Value) -> anyhow::Result<String> {
         Some(_) => format!("Recorded agent-estimated usage for session '{session_id}' in {repo}."),
         None => format!("Ignored: session '{session_id}' in {repo} already has a transcript-based report, which agent estimates never replace."),
     })
+}
+
+fn tool_hand_off_session(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = repo_context(args)?;
+    let session_id = get_str(args, "session_id").ok_or_else(|| anyhow::anyhow!("missing required 'session_id'"))?;
+    let to_agent = get_str(args, "to_agent").ok_or_else(|| anyhow::anyhow!("missing required 'to_agent'"))?;
+    let from_agent = get_str(args, "from_agent").or_else(|| get_str(args, "_client").and_then(crate::handoff::known_agent)).unwrap_or(crate::hooks::CLAUDE_CODE_AGENT);
+    let config = agentops_llm::LlmConfig::from_env().ok();
+    let done = crate::handoff::hand_off(store.as_ref(), &repo, session_id, from_agent, to_agent, get_str(args, "reason"), config.as_ref())?;
+    Ok(serde_json::to_string_pretty(&done)?)
 }
 
 fn tool_end_session(args: &Value) -> anyhow::Result<String> {

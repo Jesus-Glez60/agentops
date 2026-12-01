@@ -14,6 +14,7 @@ mod classify_memories;
 mod classify_scope;
 mod compress_output;
 mod consolidate_cmd;
+mod handoff_cmd;
 mod librarian;
 mod import_memory;
 mod mcp_client;
@@ -167,6 +168,24 @@ enum Command {
         /// Candidate ids from the dry run.
         #[arg(long, num_args = 1..)]
         generate: Vec<String>,
+    },
+    /// Hands this checkout's session to another agent (H4): freezes its
+    /// guide under a receipt the other agent's session start picks up, and
+    /// refuses the session's writes from then on. The session defaults to
+    /// the one the hooks last saw here. `--cancel` undoes a handoff the
+    /// other agent hasn't picked up yet.
+    Handoff {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// claude-code or codex.
+        #[arg(long, required_unless_present = "cancel")]
+        to: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, conflicts_with_all = ["to", "session", "reason"])]
+        cancel: bool,
     },
     /// Per source and memory class: memories recall showed, how many the
     /// agent then looked up, and the rate (milestone 4). Leaves out
@@ -908,6 +927,7 @@ fn main() -> Result<()> {
         Command::RecallEval { path, remote, embed, cases, mode, repeat } => recall_eval::run(&path, remote, embed, cases.as_deref(), mode, repeat),
         Command::WorkRecallEval { path, remote, embed, cases, baseline, repeat, sizing, replay, min_score, sources, sample, client_host } => work_recall_eval::run(&path, work_recall_eval::Options { remote, embed, cases: cases.as_deref(), baseline, repeat, sizing, replay: &replay, min_score, sources: sources.as_deref(), sample, client_host: client_host.as_deref() }),
         Command::Consolidate { path, session, all, dry_run, generate } => consolidate_cmd::run(&path, session.as_deref(), all, dry_run, &generate),
+        Command::Handoff { path, to, session, reason, cancel } => handoff_cmd::run(&path, to.as_deref(), session.as_deref(), reason.as_deref(), cancel),
         Command::RecallStats { path, remote, since, by_writer } => recall_eval::stats(&path, remote, since.as_deref(), by_writer),
         Command::ClassifyOrigins { path, repo, apply } => {
             let repo = repo.unwrap_or_else(|| agentops_mcp::repo_name(&path));

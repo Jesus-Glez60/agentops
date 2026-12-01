@@ -1,0 +1,126 @@
+//! `agentops handoff` (H4): hands this checkout's current session to
+//! another agent, locally or through the server, and leaves the receipt
+//! in `.context/agentops-handoff.json` for the incoming agent's session
+//! start. Two small local files carry what the CLI can't otherwise see:
+//! the session the hooks last saw here, and the pending receipt.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::recall_eval::remote_send_within;
+use crate::remote_marker::read_remote_marker;
+
+/// One handoff makes at most one LLM call.
+const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The session the hooks last saw in this checkout, and its agent.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub(crate) struct LastSession {
+    pub(crate) session_id: String,
+    pub(crate) agent: String,
+}
+
+/// A receipt waiting for the incoming agent's session start.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct PendingReceipt {
+    pub(crate) receipt_id: i64,
+    pub(crate) content_hash: String,
+    pub(crate) to_agent: String,
+    /// Unix seconds, so the hook skips a receipt the server has expired.
+    pub(crate) created_at: u64,
+}
+
+fn last_session_path(path: &Path) -> PathBuf {
+    path.join(".context").join("agentops-session.json")
+}
+
+pub(crate) fn pending_path(path: &Path) -> PathBuf {
+    path.join(".context").join("agentops-handoff.json")
+}
+
+/// Called by the prompt and session-start hooks: remembers the session, so
+/// `agentops handoff` knows which one to hand off without asking.
+pub(crate) fn record_last_session(path: &Path, session_id: &str, agent: &str) -> Result<()> {
+    std::fs::create_dir_all(path.join(".context"))?;
+    std::fs::write(last_session_path(path), serde_json::to_string(&LastSession { session_id: session_id.into(), agent: agent.into() })?)?;
+    Ok(())
+}
+
+pub(crate) fn read_pending(path: &Path) -> Option<PendingReceipt> {
+    serde_json::from_str(&std::fs::read_to_string(pending_path(path)).ok()?).ok()
+}
+
+pub(crate) fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
+}
+
+pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, reason: Option<&str>, cancel: bool) -> Result<()> {
+    let marker = read_remote_marker(path);
+    if cancel {
+        let pending = read_pending(path).with_context(|| format!("no pending handoff in {}", pending_path(path).display()))?;
+        match &marker {
+            Some(m) => {
+                remote_send_within(m, &format!("sessions/handoff/{}/cancel", pending.receipt_id), Some(&json!({})), TIMEOUT)?;
+            }
+            None => agentops_mcp::handoff::cancel(agentops_mcp::open_store(path)?.as_ref(), &agentops_mcp::repo_name(path), pending.receipt_id)?,
+        }
+        std::fs::remove_file(pending_path(path))?;
+        println!("Cancelled handoff receipt {}; the session can write again.", pending.receipt_id);
+        return Ok(());
+    }
+    let to = to.context("give --to <agent> (claude-code or codex), or --cancel")?;
+    let last: Option<LastSession> = std::fs::read_to_string(last_session_path(path)).ok().and_then(|s| serde_json::from_str(&s).ok());
+    let (session, from) = match (session, &last) {
+        (Some(s), _) => (s.to_string(), last.as_ref().filter(|l| l.session_id == s).map_or(agentops_mcp::hooks::CLAUDE_CODE_AGENT.to_string(), |l| l.agent.clone())),
+        (None, Some(l)) => (l.session_id.clone(), l.agent.clone()),
+        (None, None) => anyhow::bail!("no session recorded in {}; pass --session <id>", last_session_path(path).display()),
+    };
+    eprintln!("Handing off {from} session {session} to {to}.");
+    let reply: Value = match &marker {
+        Some(m) => remote_send_within(m, "sessions/handoff", Some(&json!({ "session_id": session, "to_agent": to, "from_agent": from, "reason": reason })), TIMEOUT)?,
+        None => {
+            let store = agentops_mcp::open_store(path)?;
+            let config = agentops_llm::LlmConfig::from_env().ok();
+            serde_json::to_value(agentops_mcp::handoff::hand_off(store.as_ref(), &agentops_mcp::repo_name(path), &session, &from, to, reason, config.as_ref())?)?
+        }
+    };
+    let done: agentops_mcp::handoff::HandedOff = serde_json::from_value(reply).context("reading the handoff reply")?;
+    let pending = PendingReceipt { receipt_id: done.receipt.receipt_id, content_hash: done.receipt.content_hash.clone(), to_agent: done.receipt.to_agent.clone(), created_at: now_secs() };
+    std::fs::create_dir_all(path.join(".context"))?;
+    std::fs::write(pending_path(path), serde_json::to_string_pretty(&pending)?)?;
+    println!("{}", done.guide);
+    if !done.receipt.llm_fields {
+        eprintln!("Warning: no LLM filled rejected approaches, constraints and blockers; the guide says so.");
+    }
+    eprintln!("Receipt {} ({}). Start {to} in this checkout: its session start picks the receipt up. This session's notes and tool events are refused from now on; `agentops handoff --cancel` undoes it until {to} starts.", pending.receipt_id, &pending.content_hash[..12]);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_local_handoff_uses_the_last_session_and_leaves_a_pending_receipt_that_cancel_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        let repo = agentops_mcp::repo_name(dir.path());
+        store.record_session_event(&repo, "s1", "UserPromptSubmit", "migrate the ledger", None, "user_intent").unwrap();
+        drop(store);
+        assert!(run(dir.path(), Some("codex"), None, None, false).is_err(), "no session recorded yet");
+        record_last_session(dir.path(), "s1", "claude-code").unwrap();
+        run(dir.path(), Some("codex"), None, Some("quota"), false).unwrap();
+        let pending = read_pending(dir.path()).unwrap();
+        assert_eq!(pending.to_agent, "codex");
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        assert_eq!(store.open_handoff_from(&repo, "s1").unwrap().map(|h| (h.receipt_id, h.from_agent)), Some((pending.receipt_id, "claude-code".to_string())));
+        drop(store);
+        run(dir.path(), None, None, None, true).unwrap();
+        assert!(read_pending(dir.path()).is_none());
+        assert!(agentops_mcp::open_store(dir.path()).unwrap().open_handoff_from(&repo, "s1").unwrap().is_none());
+    }
+}

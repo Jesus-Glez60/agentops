@@ -243,7 +243,9 @@ pub(crate) fn remote_send_within(marker: &RemoteMcpMarker, rest: &str, body: Opt
     };
     let mut response = response.with_context(|| format!("calling {method} {url}"))?;
     if !response.status().is_success() {
-        bail!("{method} {url} returned {}", response.status().as_u16());
+        let status = response.status().as_u16();
+        let error = response.body_mut().read_json::<Value>().ok().and_then(|v| v.get("error").and_then(Value::as_str).map(String::from));
+        bail!("{method} {url} returned {status}{}", error.map(|e| format!(": {e}")).unwrap_or_default());
     }
     response.body_mut().read_json().with_context(|| format!("parsing {method} {url} response"))
 }

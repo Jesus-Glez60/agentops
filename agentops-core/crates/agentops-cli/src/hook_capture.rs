@@ -128,6 +128,12 @@ fn dispatch(event: &str, payload: &Value, agent: &str) -> Result<Option<Value>> 
     }
     // Which coding tool ran the hook, so a note it writes is stamped with it.
     payload[hooks::AGENT_FIELD] = Value::String(agent.to_string());
+    // The session `agentops handoff` hands off by default (H4).
+    if let Some(session) = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty() && matches!(event, "userpromptsubmit" | "sessionstart")) {
+        if let Err(e) = crate::handoff_cmd::record_last_session(repo_path, session, agent) {
+            eprintln!("agentops hook-capture: recording the session: {e:#} (non-fatal)");
+        }
+    }
     let marker = read_remote_marker(repo_path);
     payload["agentops_path"] = Value::String(marker.as_ref().map_or_else(|| repo_path.to_string_lossy().into_owned(), |m| m.connection_id.clone()));
     let payload = &payload;

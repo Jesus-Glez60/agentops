@@ -1145,6 +1145,56 @@ pub(crate) async fn consolidate_json(State(state): State<AppState>, user: Option
     reply(result)
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct HandoffBody {
+    session_id: String,
+    to_agent: String,
+    #[serde(default)]
+    from_agent: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// `POST /repos/{id}/sessions/handoff` -- hands a session to another agent
+/// (H4) and returns its receipt and frozen guide. The tenant's Anthropic,
+/// else Groq, key fills the guide's last three fields; without one the
+/// handoff still goes through and says they're missing.
+pub(crate) async fn handoff_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath(id): AxumPath<String>, Query(q): Query<TenantQuery>, Json(body): Json<HandoffBody>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_and_capability(&state, &user, q.tenant.as_deref()).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let config = {
+        let credentials = state.credentials.lock().unwrap();
+        crate::resolve_judge_config(&credentials, state.secrets.as_ref(), &tenant)
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        with_connection(&state, &tenant, &id, |_, _, store, repo| {
+            let from = body.from_agent.as_deref().unwrap_or(agentops_mcp::hooks::CLAUDE_CODE_AGENT);
+            Ok(serde_json::to_value(agentops_mcp::handoff::hand_off(store, repo, &body.session_id, from, &body.to_agent, body.reason.as_deref(), config.as_ref())?)?)
+        })
+    })
+    .await;
+    reply(result)
+}
+
+/// `POST /repos/{id}/sessions/handoff/{receipt_id}/cancel` -- cancels an
+/// unbound handoff (H4), so the outgoing session can write again.
+pub(crate) async fn cancel_handoff_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, receipt_id)): AxumPath<(String, i64)>, Query(q): Query<TenantQuery>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_and_capability(&state, &user, q.tenant.as_deref()).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        with_connection(&state, &tenant, &id, |_, _, store, repo| {
+            agentops_mcp::handoff::cancel(store, repo, receipt_id)?;
+            Ok(json!({ "cancelled": receipt_id }))
+        })
+    })
+    .await;
+    reply(result)
+}
+
 /// `POST /repos/{id}/memories/consolidate/candidates` -- the batch dry
 /// run: every near-duplicate pair in the repo not already proposed or
 /// rejected unchanged, with titles. Writes nothing; needs no key.
@@ -1778,6 +1828,42 @@ mod tests {
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND, "session end is client-only: no store handler");
         let resp = app.oneshot(post("userpromptsubmit", &other_token, json!({ "session_id": "s1", "prompt": "x" }))).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND, "another tenant must never reach the owner's store");
+    }
+
+    #[tokio::test]
+    async fn a_session_hands_off_through_the_route_once_and_an_unbound_handoff_can_be_cancelled() {
+        let (store, secrets) = test_state();
+        let checkouts_dir = tempfile::tempdir().unwrap();
+        let accounts = agentops_accounts::AccountStore::open_in_memory().unwrap();
+        let (owner, token) = signup(&accounts, "owner@example.com");
+        let teams = agentops_teams::TeamStore::open_in_memory().unwrap();
+        teams.add_member(&owner.tenant, owner.id, "admin").unwrap();
+        let connection_id = seed_active_indexed_connection(checkouts_dir.path(), &store, secrets.as_ref(), &owner.tenant, "widgets");
+        let app = crate::build_router(store, secrets, None, None, None, std::path::PathBuf::from("unused-docbrain-dir"), Some(accounts), Some(teams), agentops_repo_access::indexing_store::IndexingStore::open_in_memory().unwrap(), checkouts_dir.path().to_path_buf(), None);
+        let post = |rest: &str, payload: Value| {
+            let req = Request::builder().method("POST").uri(format!("/repos/{connection_id}/{rest}")).header("authorization", format!("Bearer {token}")).header("content-type", "application/json").body(Body::from(payload.to_string())).unwrap();
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                (resp.status(), body_json(resp).await)
+            }
+        };
+        post("hooks/userpromptsubmit", json!({ "session_id": "s1", "prompt": "migrate the ledger" })).await;
+
+        let (status, body) = post("sessions/handoff", json!({ "session_id": "s1", "to_agent": "codex", "reason": "quota" })).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body:?}");
+        let receipt = body["receipt"]["receipt_id"].as_i64().unwrap();
+        assert!(body["guide"].as_str().unwrap().contains("migrate the ledger") && body["receipt"]["content_hash"].as_str().unwrap().len() == 64, "{body:?}");
+        let (status, body) = post("sessions/handoff", json!({ "session_id": "s1", "to_agent": "codex" })).await;
+        assert!(status.is_server_error() && body["error"].as_str().unwrap().contains("already handed off"), "{body:?}");
+        let (status, _) = post(&format!("sessions/handoff/{receipt}/cancel"), json!({})).await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+        let (status, body) = post(&format!("sessions/handoff/{receipt}/cancel"), json!({})).await;
+        assert!(status.is_server_error(), "cancels once: {body:?}");
+        let (status, _) = post("sessions/handoff", json!({ "session_id": "s1", "to_agent": "codex" })).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "after a cancel the session can hand off again");
+        let (status, body) = post("sessions/handoff", json!({ "session_id": "s1", "to_agent": "gemini" })).await;
+        assert!(status.is_server_error() && body["error"].as_str().unwrap().contains("unknown agent"), "{body:?}");
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@
 use agentops_graph::{GraphStore, Handoff, NewNode, NodeKind};
 use agentops_llm::{HandoffFields, LlmConfig};
 use anyhow::{anyhow, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::hooks::{CLAUDE_CODE_AGENT, CODEX_AGENT};
 
@@ -20,7 +20,7 @@ pub fn known_agent(name: &str) -> Option<&'static str> {
 
 /// What the outgoing side hands over: the incoming session presents
 /// `receipt_id` and `content_hash` at its start.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Receipt {
     pub receipt_id: i64,
     pub content_hash: String,
@@ -32,7 +32,7 @@ pub struct Receipt {
 }
 
 /// A handoff's receipt and the guide text it froze.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandedOff {
     pub receipt: Receipt,
     pub guide: String,
@@ -61,6 +61,13 @@ pub fn hand_off(store: &dyn GraphStore, repo: &str, from_session: &str, from_age
     store.record_handoff(repo, &Handoff { receipt_id, from_session: from_session.to_string(), from_agent: from.to_string(), to_agent: to.to_string(), to_session: None, content_hash: receipt.content_hash.clone(), reason: reason.map(String::from), llm_fields: receipt.llm_fields, created_at: String::new(), cancelled: false })?;
     store.record_session_event(repo, from_session, "handoff", &format!("handed off to {to} (receipt {receipt_id})"), Some(receipt_id), "handoff")?;
     Ok(HandedOff { receipt, guide: text })
+}
+
+/// Cancels an unbound handoff, so the outgoing session can write again.
+/// Refused once the incoming session has bound it.
+pub fn cancel(store: &dyn GraphStore, repo: &str, receipt_id: i64) -> Result<()> {
+    anyhow::ensure!(store.cancel_handoff(repo, receipt_id)?, "receipt {receipt_id} isn't an open, unbound handoff: it is bound, cancelled, expired or unknown");
+    Ok(())
 }
 
 /// The frozen text: who handed off and why, the guide, then the LLM's
