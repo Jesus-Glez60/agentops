@@ -80,9 +80,11 @@ pub fn slug(title: &str) -> String {
 /// (H2). Two titles that differ only in a secret mask to the same text, so
 /// a masked title's slug ends in 8 hex of the original title's SHA-256:
 /// the same title always lands on the same file, a different secret on a
-/// different one, and the secret itself is never stored.
+/// different one, and the secret itself is never stored. The title is
+/// trimmed first, so `add_note` and `retitle_note` hash the same text.
 fn redacted_title_and_slug(title: &str) -> (agentops_security::RedactionResult, String) {
     use sha2::{Digest, Sha256};
+    let title = title.trim();
     let masked = agentops_security::redact(title);
     let mut slug = slug(&masked.text);
     if masked.redacted_count > 0 {
@@ -104,7 +106,7 @@ fn redacted_title_and_slug(title: &str) -> (agentops_security::RedactionResult, 
 /// holds the new key, or a different file already sits at the new path.
 /// Returns false when the note already has this title.
 pub fn retitle_note(store: &dyn agentops_graph::GraphStore, repo: &str, notes_dir: &Path, node_id: i64, title: &str) -> Result<bool> {
-    let (title, new_slug) = redacted_title_and_slug(title.trim());
+    let (title, new_slug) = redacted_title_and_slug(title);
     let title = title.text.as_str();
     anyhow::ensure!(!title.is_empty(), "a note's title can't be empty");
     let node = store.get_node(repo, node_id)?.ok_or_else(|| anyhow::anyhow!("no node {node_id}"))?;
@@ -476,6 +478,9 @@ mod tests {
         let via_add = add_note_with(dir.path(), &format!("Other key {a}"), "x", Some(agentops_notes::NoteType::Knowledge), &[], None, false, AddMode::DryRun).unwrap();
         let renamed = agentops_graph::GraphStore::get_node(&store, &repo, clean.node_id.unwrap()).unwrap().unwrap();
         assert_eq!(renamed.path, Some(format!("vault:{}", via_add.file_path.file_name().unwrap().to_string_lossy())), "retitle and add_note agree on the slug");
+
+        let padded = add_note(dir.path(), &format!("Deploy key {a} "), "The first key, padded.", Some(agentops_notes::NoteType::Knowledge), &[], None, false).unwrap();
+        assert_eq!((padded.already_exists, padded.node_id, &padded.file_path), (true, first.node_id, &first.file_path), "a trailing space is the same note");
     }
 
     #[test]
