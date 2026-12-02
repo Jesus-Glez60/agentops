@@ -72,12 +72,13 @@ pub fn hand_off(store: &dyn GraphStore, repo: &str, from_session: &str, from_age
     // The store's guard is the real check: a concurrent handoff of this
     // session may have won since the one above. A loser drops its guide.
     let recorded = store.record_handoff(repo, &Handoff { receipt_id, from_session: from_session.to_string(), from_agent: from.to_string(), to_agent: to.to_string(), to_session: None, content_hash: receipt.content_hash.clone(), reason: reason.map(String::from), llm_fields: receipt.llm_fields, created_at: String::new(), cancelled: false, expired: false });
-    if !matches!(recorded, Ok(true)) {
+    // An error leaves the guide: the row may have been committed anyway.
+    if !recorded? {
         let _ = store.delete_nodes(repo, &[receipt_id]);
-        recorded?;
-        let open = store.open_handoff_from(repo, from_session)?;
-        let (agent, id) = open.map_or(("another agent".to_string(), 0), |h| (h.to_agent, h.receipt_id));
-        anyhow::bail!("session {from_session} is already handed off to {agent} (receipt {id})");
+        match store.open_handoff_from(repo, from_session)? {
+            Some(h) => anyhow::bail!("session {from_session} is already handed off to {} (receipt {}): a concurrent handoff won", h.to_agent, h.receipt_id),
+            None => anyhow::bail!("session {from_session} lost a concurrent handoff, and the one that won is already closed; hand off again"),
+        }
     }
     store.record_session_event(repo, from_session, "handoff", &format!("handed off to {to} (receipt {receipt_id})"), Some(receipt_id), "handoff")?;
     Ok(HandedOff { receipt, guide: text })
@@ -124,21 +125,33 @@ pub enum Layer {
     Mcp,
 }
 
+/// Where a bound handoff's refusal starts saying who returns the task, which
+/// the cancel reply's Bound line reuses.
+const BOUND_TAIL: &str = "It doesn't lapse.";
+
 /// Why `session` is denied, when it handed its task off: the message its
 /// denied calls get at `layer`. `None` when it may work.
 pub fn refusal(store: &dyn GraphStore, repo: &str, session: &str, layer: Layer) -> Result<Option<String>> {
     Ok(store.open_handoff_from(repo, session)?.map(|h| {
-        let head = match &h.to_session {
-            Some(to) => format!("AgentOps: this session handed its task to {} (receipt {}), and session {to} took it.", h.to_agent, h.receipt_id),
-            None => format!("AgentOps: this session handed its task to {} (receipt {}).", h.to_agent, h.receipt_id),
+        let cancel = crate::hooks::CANCEL_COMMAND;
+        let hook = "Every tool call of this session is denied in the checkout that handed it off, AgentOps MCP tools included";
+        let (head, hook_scope, tail) = match &h.to_session {
+            Some(to) => (
+                format!("AgentOps: this session handed its task to {} (receipt {}), and session {to} took it.", h.to_agent, h.receipt_id),
+                format!("{hook}; its events are no longer recorded."),
+                format!("{BOUND_TAIL} To return the task, session {to} runs `agentops handoff --to {}`.", h.from_agent),
+            ),
+            None => (
+                format!("AgentOps: this session handed its task to {} (receipt {}).", h.to_agent, h.receipt_id),
+                format!("{hook}, except the Bash command `{cancel}`; its events are no longer recorded."),
+                format!("To take it back, run `{cancel}` in the checkout that handed it off, before a {} session starts there; do that only if the user asks you to take the task back. Untaken, it lapses after {} hours.", h.to_agent, agentops_graph::HANDOFF_TTL_HOURS),
+            ),
         };
         let scope = match layer {
-            Layer::Hook => format!("Every tool call of this session is denied in this checkout, AgentOps MCP tools included, except the Bash command `{}`; its events are no longer recorded.", crate::hooks::CANCEL_COMMAND),
-            Layer::Mcp => "AgentOps write tools called with this session's id are denied; read tools, end_session, report_usage and hand_off_session still run.".to_string(),
-        };
-        let tail = match &h.to_session {
-            Some(to) => format!("It doesn't lapse. To return the task, session {to} runs `agentops handoff --to {}`.", h.from_agent),
-            None => format!("To take it back, run `{}` in the checkout that handed it off, before a {} session starts there. Untaken, it lapses after {} hours.", crate::hooks::CANCEL_COMMAND, h.to_agent, agentops_graph::HANDOFF_TTL_HOURS),
+            Layer::Hook => hook_scope,
+            // hand_off_session passes this gate, but the store refuses a
+            // second handoff of an open session.
+            Layer::Mcp => "AgentOps write tools called with this session's id are denied; read tools, end_session and report_usage still run.".to_string(),
         };
         format!("{head} {scope} {tail}")
     }))
@@ -220,7 +233,8 @@ impl CancelReply {
             (CancelOutcome::Expired, Some(still)) => format!("Receipt {id} had already expired, but session {s} is still denied: {still}"),
             (CancelOutcome::Cancelled, None) => format!("Cancelled receipt {id}; session {s} can work again."),
             (CancelOutcome::Expired, None) => format!("Receipt {id} had already expired; session {s} can work again."),
-            (CancelOutcome::Bound { to_session }, _) => format!("Receipt {id} was already taken by session {to_session}; session {s} stays denied. To return the task, session {to_session} runs `agentops handoff --to <agent>`."),
+            // The refusal's tail names who returns the task, and how.
+            (CancelOutcome::Bound { to_session }, still) => format!("Receipt {id} was already taken by session {to_session}; session {s} stays denied. {}", still.as_deref().and_then(|r| r.find(BOUND_TAIL).map(|i| &r[i..])).unwrap_or_default()).trim_end().to_string(),
             (CancelOutcome::Unknown, _) => format!("No open handoff for receipt {id}; removed the local receipt."),
         }
     }
@@ -298,6 +312,48 @@ mod tests {
         let c = hand_off(&store, "r", "s4", "claude-code", "codex", None, None).unwrap().receipt;
         cancel(&store, "r", c.receipt_id).unwrap();
         assert!(receive(&store, "r", "s5", "codex", c.receipt_id, &c.content_hash).unwrap_err().to_string().contains("cancelled"));
+    }
+
+    /// Two handoffs of one session at once: one wins, and a loser that got
+    /// past the early check drops its guide. Rounds where both got past it
+    /// are counted, since only those exercise the cleanup.
+    #[test]
+    fn concurrent_handoffs_of_a_session_leave_one_receipt_and_no_orphan_guide_on_postgres() {
+        let url = std::env::var("AGENTOPS_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:test@localhost:5433/agentops_test".to_string());
+        let connect = || match agentops_graph_pg::PostgresGraphStore::connect(&url) {
+            Ok(pg) => Some(pg),
+            Err(e) if std::env::var("AGENTOPS_TEST_DATABASE_URL").is_ok() => panic!("AGENTOPS_TEST_DATABASE_URL is set but Postgres is unreachable: {e:#}"),
+            Err(_) => None,
+        };
+        let (Some(a), Some(b)) = (connect(), connect()) else {
+            eprintln!("skipping concurrent_handoffs_of_a_session_leave_one_receipt_and_no_orphan_guide_on_postgres: no Postgres reachable at {url}");
+            return;
+        };
+        let repo = format!("handoff-race-{}", std::process::id());
+        let mut overlaps = 0;
+        for round in 0..20 {
+            let session = format!("race-{round}");
+            a.record_session_event(&repo, &session, "UserPromptSubmit", "migrate the ledger", None, "user_intent").unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            let (x, y) = std::thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    barrier.wait();
+                    hand_off(&a, &repo, &session, "claude-code", "codex", None, None)
+                });
+                let second = scope.spawn(|| {
+                    barrier.wait();
+                    hand_off(&b, &repo, &session, "claude-code", "codex", None, None)
+                });
+                (first.join().unwrap(), second.join().unwrap())
+            });
+            assert_eq!(usize::from(x.is_ok()) + usize::from(y.is_ok()), 1, "round {round}: exactly one wins: {:?} {:?}", x.as_ref().err(), y.as_ref().err());
+            overlaps += [&x, &y].iter().filter(|r| r.as_ref().err().is_some_and(|e| e.to_string().contains("a concurrent handoff won"))).count();
+            let prefix = format!("handoff:{session}:");
+            let guides = a.all_nodes(&repo).unwrap().into_iter().filter(|n| n.path.as_deref().is_some_and(|p| p.starts_with(&prefix))).count();
+            assert_eq!((guides, a.handoffs(&repo, Some(&session)).unwrap().len()), (1, 1), "round {round}: one guide for one receipt");
+        }
+        a.wipe_repo(&repo).unwrap();
+        eprintln!("concurrent handoffs: {overlaps} of 20 rounds had the loser get past the early check");
     }
 
     /// Postgres enforces the nodes' natural key, which SQLite doesn't: a

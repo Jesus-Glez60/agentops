@@ -1838,7 +1838,7 @@ mod tests {
 
         let refused = call_tool(AccessMode::Full, "add_note", &json!({ "path": path, "title": "Late note", "body": "x", "note_type": "gotcha", "session_id": "s1" })).unwrap();
         let (refused_is_error, refused) = (refused.is_error, text(refused));
-        assert!(refused_is_error && refused.contains("AgentOps write tools called with this session's id are denied"), "{refused}");
+        assert!(refused_is_error && refused.contains("AgentOps write tools called with this session's id are denied; read tools, end_session and report_usage still run."), "{refused}");
         let ended = call_tool(AccessMode::Full, "end_session", &json!({ "path": path, "session_id": "s1" })).unwrap();
         assert!(!text(ended).contains("are denied"), "session end still runs");
         // A write tool that takes no session_id can't be tied to the
@@ -1856,6 +1856,29 @@ mod tests {
         assert!(call_tool(AccessMode::Full, "get_session", &json!({ "path": path, "session_id": "s2" })).map(text).unwrap().contains("received from claude-code session s1"));
         let back = call_tool(AccessMode::Full, "hand_off_session", &json!({ "path": path, "session_id": "s2", "from_agent": "codex", "to_agent": "claude-code" })).unwrap();
         assert!(!back.is_error, "the receiver hands back with a new handoff: {}", text(back));
+        let db = rusqlite::Connection::open(agentops_store_open::graph_db_path(dir.path())).unwrap();
+        db.execute("UPDATE session_handoffs SET created_at = datetime('now', '-25 hours') WHERE from_session = 's2'", []).unwrap();
+        assert!(call_tool(AccessMode::Full, "get_session", &json!({ "path": path, "session_id": "s2" })).map(text).unwrap().contains("handed off to claude-code (expired)"), "an untaken handoff past its TTL reads as expired");
+    }
+
+    /// The write tools the handoff gate can't tie to a session (doc 07,
+    /// "Handoff"): those whose schema has no `session_id`, and those where
+    /// it is optional, which the gate checks only when it's passed.
+    #[test]
+    fn the_write_tools_the_handoff_gate_cant_always_see_are_the_documented_ones() {
+        let (mut absent, mut optional) = (Vec::new(), Vec::new());
+        for spec in tool_specs().into_iter().filter(|s| !s.annotations.read_only_hint) {
+            let schema = (spec.input_schema)();
+            if schema["properties"].get("session_id").is_none() {
+                absent.push(spec.name);
+            } else if !schema["required"].as_array().is_some_and(|r| r.iter().any(|v| v == "session_id")) {
+                optional.push(spec.name);
+            }
+        }
+        absent.sort_unstable();
+        optional.sort_unstable();
+        assert_eq!(absent, ["generate_docs", "init_agents_md", "set_memory_class", "set_memory_scope", "update_task_status"]);
+        assert_eq!(optional, ["add_note", "create_task", "explain_symbol", "ingest_notes", "persist_blueprint_doc", "scan_repo"]);
     }
 
     /// Module 6's actual payoff: two separate MCP calls (simulating two

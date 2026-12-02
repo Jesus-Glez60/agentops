@@ -117,13 +117,20 @@ fn dispatch(event: &str, payload: &Value, agent: &str) -> Result<Option<Value>> 
     // a remote CLI has no store to look the receipt up in.
     if event == "posttooluse" && payload.get("tool_name").and_then(Value::as_str) == Some("mcp__agentops__hand_off_session") {
         let response = hooks::render_tool_response(payload.get("tool_response").unwrap_or(&Value::Null));
-        if let Ok(done) = serde_json::from_str::<agentops_mcp::handoff::HandedOff>(response.trim()) {
-            let pending = crate::handoff_cmd::PendingReceipt::from(&done.receipt);
-            let kept = crate::handoff_cmd::write_pending(repo_path, &pending).and_then(|()| crate::handoff_cmd::mark_handed_off(repo_path, &pending.from_session, true));
-            if let Err(e) = kept {
-                let message = format!("AgentOps: session {} handed off (receipt {}), but this checkout couldn't keep its receipt: {e:#}. Its tool calls here aren't denied, and no receiver here will take it: cancel receipt {} with `POST /repos/<id>/sessions/handoff/{}/cancel`, or let it lapse after {} hours.", pending.from_session, pending.receipt_id, pending.receipt_id, pending.receipt_id, agentops_graph::HANDOFF_TTL_HOURS);
+        match serde_json::from_str::<agentops_mcp::handoff::HandedOff>(response.trim()) {
+            Ok(done) => {
+                if let Err(message) = crate::handoff_cmd::keep_handoff(repo_path, &done.receipt, REMOTE_HOOK_TIMEOUT) {
+                    return Ok(Some(hooks::hook_output("PostToolUse", None, Some(&message))));
+                }
+            }
+            // A reply that names a receipt but can't be read keeps nothing:
+            // a session listed without its receipt couldn't be cancelled.
+            Err(_) if response.contains("\"receipt_id\"") => {
+                let session = payload.get("session_id").and_then(Value::as_str).unwrap_or("?");
+                let message = format!("AgentOps couldn't read the hand_off_session reply, so this checkout kept no receipt and didn't list session {session}. If the handoff happened, AgentOps write tools called with this session's id are refused until it lapses in {} hours; other tools here run. `get_session` shows its receipt.", agentops_graph::HANDOFF_TTL_HOURS);
                 return Ok(Some(hooks::hook_output("PostToolUse", None, Some(&message))));
             }
+            Err(_) => {}
         }
     }
     // A session handed off from here (H4) forwards every tool call, so
@@ -155,7 +162,7 @@ fn dispatch(event: &str, payload: &Value, agent: &str) -> Result<Option<Value>> 
     let marker = read_remote_marker(repo_path);
     payload["agentops_path"] = Value::String(marker.as_ref().map_or_else(|| repo_path.to_string_lossy().into_owned(), |m| m.connection_id.clone()));
     // A receipt waiting for this agent (H4) is presented at its session start.
-    let pending = (event == "sessionstart").then(|| crate::handoff_cmd::read_pending(repo_path)).flatten().filter(|p| p.to_agent == agent && crate::recall_eval::unix_secs().saturating_sub(p.created_at) < u64::from(agentops_graph::HANDOFF_TTL_HOURS) * 3600);
+    let pending = (event == "sessionstart").then(|| crate::handoff_cmd::read_pending(repo_path)).flatten().filter(|p| p.to_agent == agent && p.is_live());
     if let Some(p) = &pending {
         payload[agentops_mcp::handoff::RECEIPT_FIELD] = serde_json::json!({ "receipt_id": p.receipt_id, "content_hash": p.content_hash });
     }
@@ -488,6 +495,17 @@ mod tests {
         assert!(process("pretooluse", false, &edit("sess-1")).unwrap().is_none(), "cancelled: the edit passes again");
     }
 
+    /// A hand_off_session reply the hook can't read keeps nothing, and says
+    /// so: a session listed without its receipt couldn't be cancelled.
+    #[test]
+    fn an_unreadable_hand_off_reply_keeps_nothing_and_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let response = json!([{ "type": "text", "text": "{\"receipt_id\": 7, \"truncated" }]);
+        let warned = process("posttooluse", false, &payload(dir.path(), json!({ "tool_name": "mcp__agentops__hand_off_session", "tool_input": {}, "tool_response": response }))).unwrap().unwrap();
+        assert!(warned["systemMessage"].as_str().is_some_and(|m| m.contains("couldn't read the hand_off_session reply") && m.contains("sess-1")), "{warned}");
+        assert!(crate::handoff_cmd::read_pending(dir.path()).is_none() && !crate::handoff_cmd::is_handed_off(dir.path(), "sess-1"));
+    }
+
     /// An agent that hands itself off through the MCP tool, not the CLI,
     /// gets from its PostToolUse what the CLI leaves: a place on the list,
     /// so its next ordinary edit is denied, and the pending receipt, so a
@@ -518,6 +536,10 @@ mod tests {
         assert!(warned["systemMessage"].as_str().is_some_and(|m| m.contains(&format!("receipt {}", second.receipt.receipt_id)) && m.contains("only one fits")), "{warned}");
         assert_eq!(crate::handoff_cmd::read_pending(dir.path()).unwrap().receipt_id, pending.receipt_id, "the first receipt isn't overwritten");
         assert!(!crate::handoff_cmd::is_handed_off(dir.path(), "sess-2"), "nothing kept for the second");
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        assert!(store.open_handoff_from(&agentops_mcp::repo_name(dir.path()), "sess-2").unwrap().is_none(), "and its handoff was cancelled: {warned}");
+        drop(store);
+        assert!(warned["systemMessage"].as_str().unwrap().contains("so the handoff was cancelled"), "{warned}");
 
         let out = process_as("sessionstart", false, "codex", &payload(dir.path(), json!({ "session_id": "sess-3", "source": "startup" }))).unwrap().unwrap();
         assert!(out["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("handed this task to you"), "{out}");

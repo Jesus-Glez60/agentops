@@ -1221,8 +1221,8 @@ impl GraphStore for SqliteGraphStore {
     }
 
     fn record_handoff(&self, repo: &str, h: &crate::Handoff) -> Result<bool> {
-        // One statement is one write transaction, so the check and the
-        // insert can't interleave with another writer's.
+        // One statement is one write transaction, so it can't double-insert;
+        // under contention it errors instead (no busy_timeout).
         let sql = format!(
             "INSERT INTO session_handoffs (repo, receipt_id, from_session, from_agent, to_agent, content_hash, reason, llm_fields, created_at, to_session, cancelled_at) \
              SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, COALESCE(datetime(NULLIF(?9, '')), CURRENT_TIMESTAMP), ?10, CASE WHEN ?11 THEN CURRENT_TIMESTAMP END \
