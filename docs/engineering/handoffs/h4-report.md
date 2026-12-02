@@ -150,3 +150,15 @@ The wrap of §7 (council and chair, `8284fdc..d7e5a8e`) was clear with changes. 
 | Concurrency | `a4626a7` | A Postgres race of `hand_off` itself, 20 rounds: one winner each round, one guide per receipt, and the loser got past the early check in **20 of 20** rounds, so the cleanup ran every time (`.context/h4-round3/overlap-measure.log`) |
 | Write tools the gate can't see | `a4626a7` | A test pins the two `tool_specs` lists that doc 07 quotes (it found `explain_symbol`, which the hand count missed) |
 | Report | this section | §5 states the lost-reply gap; §7's probe and run B rows say where their evidence comes from |
+
+**Deploy:** the gate at `f2fff82` failed one unrelated test, `verify_triggers_indexing_and_the_job_reaches_succeeded_over_http` (known flaky, gotcha 62447; round 3 changed nothing in `agentops-heavy-api`). An empty commit, `ff22daa`, passed and is live.
+
+**Live, at `ff22daa`** (outputs in `.context/h4-round3/`):
+- **M2, an MCP self-handoff this checkout can't keep.** `.context/agentops-handoff.json` was made a directory, and a fresh `claude -p` session called `hand_off_session` (receipt 563916). The hook cancelled it: `get_session` shows "handed off to codex (cancelled)", and the session wasn't listed. On resume, an `add_note` dry run carrying the session's id, the one call an open handoff refuses, went through (`m2-*.txt`). The hook's `systemMessage` reaches the user, not the model, so this headless run checked the store, not the message (the message is pinned by unit tests).
+- **M1, the CLI on the remote route.** With the same directory, `agentops handoff --to codex` printed "AgentOps couldn't keep receipt 563917 in this checkout (Is a directory (os error 21)), so the handoff was cancelled. Session … can work again; hand off again once that's fixed." `get_session` shows it cancelled, and the session wasn't listed (`m1-cli.txt`).
+- **M3, the new refusal text.** A self-handoff (563918), then a Write on resume, was denied with "…Every tool call of this session is denied in the checkout that handed it off, AgentOps MCP tools included, except the Bash command `agentops handoff --cancel`… do that only if the user asks you to take the task back. Untaken, it lapses after 24 hours." The cancel then printed "Cancelled receipt 563918; session … can work again." (`m3-*.txt`).
+
+**Gates:**
+- The full suite at `f2fff82`: Rust 1438/0, web 202, marketing 7 (`test-full.log`).
+- Prompt eval at `ff22daa`: 14/20, MRR 0.427, p95 184 ms over 200 runs.
+- Work eval: 4/20, the re-baselined gate (note 548878).
