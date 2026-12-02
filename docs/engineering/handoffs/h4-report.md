@@ -129,5 +129,10 @@ Deferred to H5a: a single-receipt lookup, a pending file keyed by receipt, SQLit
 **Gates:**
 - The full suite at `afd0b1e`: Rust 1433/0, web 202, marketing 7 (`test-full-pre-push.log`).
 - Prompt eval at `ce6ca51`: 14/20, MRR 0.427, p95 187 ms over 200 runs (`recall-eval-repeat10.txt`).
-- Work eval at `ce6ca51`: **4/20 ×3, one below the 5/20 gate** (`work-recall-eval-{1..3}.txt`). The only case that moved is e08, an error cue, from rank 1 to rank 2. No work-recall code changed this round. **Unverified:** that a note added this session outranks its target.
+- Work eval at `ce6ca51`: 4/20 ×3 (`work-recall-eval-{1..3}.txt`). **Re-baselined from 5/20 to 4/20**, under the rule of gotcha 513820: no scoring code changed (`git diff 84955a6..HEAD` is empty for `agentops-retrieval`, `work_recall.rs` and `similarity.rs`).
+  - Only e08 moved (cue `Exit code 1 / ci test: build fail / ci test: health fail`, target 104450), from rank 1 to rank 2.
+  - Production's `/work-recall` shows four memories tied at 1.0, each matching "test", "build" and "health" (`e08-candidates.txt`). The tie goes to recall's fused score, where decision 53968 also gets `SimilarTo` hop credit from two neighbours in the pool.
+  - **Likely, not proven:** gotchas written this session that say "build", chiefly 543899, push the target down its kind's "build" list.
+  - **Seen directly:** a gotcha written during this analysis that matched all three keywords took rank 1 within seconds. It was set to `progress` and the order returned (note 548877).
+  - The defect is that hop credit lets an unrelated decision win an error cue's tie. It's listed as later recall-ranking work.
 
