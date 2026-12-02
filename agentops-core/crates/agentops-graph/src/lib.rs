@@ -1264,10 +1264,14 @@ pub trait GraphStore {
     fn finish_hook_reply(&self, repo: &str, key: &str, output: Option<&str>) -> Result<()>;
     /// Drops a claimed key whose event failed, so a retry runs it again.
     fn release_hook_reply(&self, repo: &str, key: &str) -> Result<()>;
-    /// Records a new, unbound handoff (H4). `to_session`, `created_at`,
-    /// `cancelled` and `expired` in `handoff` are ignored: it starts
-    /// unbound, now.
-    fn record_handoff(&self, repo: &str, handoff: &Handoff) -> Result<()>;
+    /// Records a new, unbound handoff (H4), unless `from_session` already
+    /// has an open one (`open_handoff_from`): false then, and nothing is
+    /// written. The check and the insert are one atomic step, so two
+    /// concurrent handoffs of a session leave one receipt. `expired` is
+    /// ignored (it is computed). A new handoff passes no `to_session`, not
+    /// `cancelled`, and an empty `created_at` (now); migrate-graph passes
+    /// the original row, so a bound, cancelled or expired one stays so.
+    fn record_handoff(&self, repo: &str, handoff: &Handoff) -> Result<bool>;
     /// Every handoff of `repo`, oldest first; with `session`, only those it
     /// handed off or received.
     fn handoffs(&self, repo: &str, session: Option<&str>) -> Result<Vec<Handoff>>;

@@ -1089,11 +1089,13 @@ fn migrate_recall_and_consolidation(src: &dyn agentops_graph::GraphStore, dst: &
         if dst.handoffs(repo, Some(&h.from_session))?.iter().any(|d| d.receipt_id == receipt) {
             continue;
         }
-        dst.record_handoff(repo, &agentops_graph::Handoff { receipt_id: receipt, ..h.clone() })?;
-        if let Some(to) = &h.to_session {
-            dst.bind_handoff(repo, receipt, to)?;
-        } else if h.cancelled {
-            dst.cancel_handoff(repo, receipt)?;
+        // The whole row travels: binding or cancelling it again would fail
+        // once it is older than the TTL, and created_at keeps an expired
+        // one expired.
+        if !dst.record_handoff(repo, &agentops_graph::Handoff { receipt_id: receipt, ..h.clone() })? {
+            eprintln!("migrate-graph: skipped handoff receipt {}: session {} already has an open one in the destination", h.receipt_id, h.from_session);
+            skipped += 1;
+            continue;
         }
         copied += 1;
     }
@@ -3033,7 +3035,9 @@ mod tests {
         let handoff = |receipt_id: i64| agentops_graph::Handoff { receipt_id, from_session: "s1".into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: Some("quota".into()), llm_fields: true, created_at: String::new(), cancelled: false, expired: false };
         src.record_handoff(&repo, &handoff(guide)).unwrap();
         src.bind_handoff(&repo, guide, "s2").unwrap();
-        src.record_handoff(&repo, &handoff(999_999)).unwrap();
+        src.record_handoff(&repo, &agentops_graph::Handoff { from_session: "s3".into(), ..handoff(999_999) }).unwrap();
+        let lapsed = src.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.clone(), path: Some("handoff:s4".into()), name: Some("handoff".into()), container: None, start_line: None, end_line: None, content: Some("old guide".into()) }).unwrap();
+        src.record_handoff(&repo, &agentops_graph::Handoff { from_session: "s4".into(), created_at: "2020-01-01 00:00:00".into(), ..handoff(lapsed) }).unwrap();
         drop(src);
 
         for _ in 0..2 {
@@ -3041,10 +3045,14 @@ mod tests {
         }
         let by_name = |name: &str| dst.all_nodes(&repo).unwrap().into_iter().find(|n| n.name.as_deref() == Some(name)).unwrap();
         let (na, nb, nc) = (by_name("a"), by_name("b"), by_name("c"));
-        assert_eq!(dst.all_nodes(&repo).unwrap().len(), 4, "wipe then copy twice: no duplicates");
-        let guide = dst.all_nodes(&repo).unwrap().into_iter().find(|n| n.path.as_deref() == Some("handoff:s1")).unwrap();
+        assert_eq!(dst.all_nodes(&repo).unwrap().len(), 5, "wipe then copy twice: no duplicates");
+        let node_at = |path: &str| dst.all_nodes(&repo).unwrap().into_iter().find(|n| n.path.as_deref() == Some(path)).unwrap().id;
         let handoffs = dst.handoffs(&repo, None).unwrap();
-        assert_eq!(handoffs.iter().map(|h| (h.receipt_id, h.to_session.as_deref(), h.llm_fields)).collect::<Vec<_>>(), vec![(guide.id, Some("s2"), true)], "remapped and still bound; the unmapped one skipped");
+        assert_eq!(
+            handoffs.iter().map(|h| (h.receipt_id, h.to_session.as_deref(), h.llm_fields, h.expired)).collect::<Vec<_>>(),
+            vec![(node_at("handoff:s4"), None, true, true), (node_at("handoff:s1"), Some("s2"), true, false)],
+            "remapped, still bound, an old one still expired; the unmapped one skipped"
+        );
         assert_eq!((na.memory_class, na.class_until.as_deref()), (MemoryClass::Temporal, Some("2026-12-31")));
         assert_eq!(nb.applies_to, Some(vec!["build-box".to_string()]));
         assert_eq!((&na.provenance, &nb.provenance), (&written_by, &agentops_graph::Provenance::default()));

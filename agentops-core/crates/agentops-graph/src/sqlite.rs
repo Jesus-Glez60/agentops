@@ -483,6 +483,12 @@ fn handoff_live() -> String {
     format!("(to_session IS NULL AND cancelled_at IS NULL AND created_at > datetime('now', '-{} hours'))", crate::HANDOFF_TTL_HOURS)
 }
 
+/// A handoff that keeps its session from writing: bound and uncancelled,
+/// or live. `open_handoff_from` and `record_handoff`'s guard share it.
+fn handoff_open() -> String {
+    format!("((to_session IS NOT NULL AND cancelled_at IS NULL) OR {})", handoff_live())
+}
+
 fn handoff_select() -> String {
     format!("SELECT receipt_id, from_session, from_agent, to_agent, to_session, content_hash, reason, llm_fields, created_at, cancelled_at IS NOT NULL, (to_session IS NULL AND cancelled_at IS NULL AND NOT {}) FROM session_handoffs", handoff_live())
 }
@@ -1214,12 +1220,16 @@ impl GraphStore for SqliteGraphStore {
         Ok(())
     }
 
-    fn record_handoff(&self, repo: &str, h: &crate::Handoff) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO session_handoffs (repo, receipt_id, from_session, from_agent, to_agent, content_hash, reason, llm_fields) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            rusqlite::params![repo, h.receipt_id, h.from_session, h.from_agent, h.to_agent, h.content_hash, h.reason, h.llm_fields],
-        )?;
-        Ok(())
+    fn record_handoff(&self, repo: &str, h: &crate::Handoff) -> Result<bool> {
+        // One statement is one write transaction, so the check and the
+        // insert can't interleave with another writer's.
+        let sql = format!(
+            "INSERT INTO session_handoffs (repo, receipt_id, from_session, from_agent, to_agent, content_hash, reason, llm_fields, created_at, to_session, cancelled_at) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, COALESCE(datetime(NULLIF(?9, '')), CURRENT_TIMESTAMP), ?10, CASE WHEN ?11 THEN CURRENT_TIMESTAMP END \
+             WHERE NOT EXISTS (SELECT 1 FROM session_handoffs WHERE repo = ?1 AND from_session = ?3 AND {})",
+            handoff_open()
+        );
+        Ok(self.conn.execute(&sql, rusqlite::params![repo, h.receipt_id, h.from_session, h.from_agent, h.to_agent, h.content_hash, h.reason, h.llm_fields, h.created_at, h.to_session, h.cancelled])? == 1)
     }
 
     fn handoffs(&self, repo: &str, session: Option<&str>) -> Result<Vec<crate::Handoff>> {
@@ -1229,7 +1239,7 @@ impl GraphStore for SqliteGraphStore {
     }
 
     fn open_handoff_from(&self, repo: &str, session: &str) -> Result<Option<crate::Handoff>> {
-        let sql = format!("{} WHERE repo = ?1 AND from_session = ?2 AND ((to_session IS NOT NULL AND cancelled_at IS NULL) OR {}) ORDER BY created_at DESC, rowid DESC LIMIT 1", handoff_select(), handoff_live());
+        let sql = format!("{} WHERE repo = ?1 AND from_session = ?2 AND {} ORDER BY created_at DESC, rowid DESC LIMIT 1", handoff_select(), handoff_open());
         Ok(self.conn.query_row(&sql, rusqlite::params![repo, session], row_to_handoff).optional()?)
     }
 
@@ -2064,6 +2074,27 @@ mod tests {
         let expired = |id: i64| store.handoffs("repo-a", None).unwrap().into_iter().find(|h| h.receipt_id == id).unwrap().expired;
         assert_eq!((expired(7), expired(8), expired(9)), (false, false, true), "only the unbound, uncancelled, old one is expired");
         assert_eq!(store.handoffs("repo-a", None).unwrap().iter().map(|h| h.receipt_id).collect::<Vec<_>>(), vec![9, 7, 8], "oldest first: 9 was backdated");
+    }
+
+    #[test]
+    fn a_session_has_one_open_handoff_and_may_hand_off_again_once_it_closes() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        assert!(store.record_handoff("repo-a", &handoff(1, "s1")).unwrap());
+        assert!(!store.record_handoff("repo-a", &handoff(2, "s1")).unwrap(), "a live one blocks a second");
+        assert!(store.record_handoff("repo-b", &handoff(2, "s1")).unwrap(), "per repo");
+        assert!(store.cancel_handoff("repo-a", 1).unwrap());
+        assert!(store.record_handoff("repo-a", &handoff(3, "s1")).unwrap(), "after a cancel");
+        assert!(store.bind_handoff("repo-a", 3, "s2").unwrap());
+        assert!(!store.record_handoff("repo-a", &handoff(4, "s1")).unwrap(), "a bound one blocks too");
+
+        assert!(store.record_handoff("repo-a", &handoff(5, "s5")).unwrap());
+        store.conn.execute("UPDATE session_handoffs SET created_at = datetime('now', '-25 hours') WHERE receipt_id = 5", []).unwrap();
+        assert!(store.record_handoff("repo-a", &handoff(6, "s5")).unwrap(), "an expired receipt doesn't block a new handoff");
+
+        let old = crate::Handoff { created_at: "2020-01-01 00:00:00".into(), ..handoff(7, "s7") };
+        assert!(store.record_handoff("repo-a", &old).unwrap());
+        let copied = store.handoffs("repo-a", Some("s7")).unwrap();
+        assert_eq!((copied[0].created_at.as_str(), copied[0].expired), ("2020-01-01 00:00:00", true), "a given created_at is kept, so a copied old handoff stays expired");
     }
 
     #[test]

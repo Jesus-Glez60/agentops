@@ -362,6 +362,12 @@ fn handoff_live() -> String {
     format!("(to_session IS NULL AND cancelled_at IS NULL AND created_at > now() - interval '{} hours')", agentops_graph::HANDOFF_TTL_HOURS)
 }
 
+/// A handoff that keeps its session from writing: bound and uncancelled,
+/// or live. `open_handoff_from` and `record_handoff`'s guard share it.
+fn handoff_open() -> String {
+    format!("((to_session IS NOT NULL AND cancelled_at IS NULL) OR {})", handoff_live())
+}
+
 fn handoff_select() -> String {
     format!("SELECT receipt_id, from_session, from_agent, to_agent, to_session, content_hash, reason, llm_fields, created_at::text, cancelled_at IS NOT NULL, (to_session IS NULL AND cancelled_at IS NULL AND NOT {}) FROM session_handoffs", handoff_live())
 }
@@ -1072,16 +1078,25 @@ impl GraphStore for PostgresGraphStore {
         })
     }
 
-    fn record_handoff(&self, repo: &str, h: &agentops_graph::Handoff) -> Result<()> {
+    fn record_handoff(&self, repo: &str, h: &agentops_graph::Handoff) -> Result<bool> {
         self.rt.block_on(async {
-            let client = self.pool.get().await?;
-            client
-                .execute(
-                    "INSERT INTO session_handoffs (repo, receipt_id, from_session, from_agent, to_agent, content_hash, reason, llm_fields) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                    &[&repo, &h.receipt_id, &h.from_session, &h.from_agent, &h.to_agent, &h.content_hash, &h.reason, &h.llm_fields],
-                )
-                .await?;
-            Ok(())
+            let mut client = self.pool.get().await?;
+            let txn = client.transaction().await?;
+            // The guard needs READ COMMITTED: each statement then sees rows
+            // committed before it, so after the lock the insert sees a
+            // concurrent handoff's row. Under REPEATABLE READ the snapshot
+            // would predate the lock and both would insert.
+            txn.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED").await?;
+            txn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1 || chr(31) || $2, 0))", &[&repo, &h.from_session]).await?;
+            let sql = format!(
+                "INSERT INTO session_handoffs (repo, receipt_id, from_session, from_agent, to_agent, content_hash, reason, llm_fields, created_at, to_session, cancelled_at) \
+                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, COALESCE(NULLIF($9, '')::timestamptz, now()), $10, CASE WHEN $11 THEN now() END \
+                 WHERE NOT EXISTS (SELECT 1 FROM session_handoffs WHERE repo = $1 AND from_session = $3 AND {})",
+                handoff_open()
+            );
+            let inserted = txn.execute(&sql, &[&repo, &h.receipt_id, &h.from_session, &h.from_agent, &h.to_agent, &h.content_hash, &h.reason, &h.llm_fields, &h.created_at, &h.to_session, &h.cancelled]).await? == 1;
+            txn.commit().await?;
+            Ok(inserted)
         })
     }
 
@@ -1096,7 +1111,7 @@ impl GraphStore for PostgresGraphStore {
     fn open_handoff_from(&self, repo: &str, session: &str) -> Result<Option<agentops_graph::Handoff>> {
         self.rt.block_on(async {
             let client = self.pool.get().await?;
-            let sql = format!("{} WHERE repo = $1 AND from_session = $2 AND ((to_session IS NOT NULL AND cancelled_at IS NULL) OR {}) ORDER BY created_at DESC, receipt_id DESC LIMIT 1", handoff_select(), handoff_live());
+            let sql = format!("{} WHERE repo = $1 AND from_session = $2 AND {} ORDER BY created_at DESC, receipt_id DESC LIMIT 1", handoff_select(), handoff_open());
             Ok(client.query_opt(&sql, &[&repo, &session]).await?.as_ref().map(row_to_handoff))
         })
     }
@@ -2243,6 +2258,43 @@ mod tests {
         assert!(closed.is_none());
         assert_eq!(received.iter().map(|h| h.to_session.clone()).collect::<Vec<_>>(), vec![Some("s2".to_string())]);
         assert!(store.handoffs(&repo, None).unwrap().is_empty(), "wipe_repo clears them");
+    }
+
+    #[test]
+    fn a_session_has_one_open_handoff_on_postgres_even_under_concurrent_handoffs() {
+        let (store, other) = (require_store!(), require_store!());
+        let repo = format!("pg-repo-handoff-guard-{}", std::process::id());
+        let h = |id: i64, from: &str| agentops_graph::Handoff { receipt_id: id, from_session: from.into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: None, llm_fields: false, created_at: String::new(), cancelled: false, expired: false };
+        let sequential = (store.record_handoff(&repo, &h(1, "s1")).unwrap(), store.record_handoff(&repo, &h(2, "s1")).unwrap());
+        store.rt.block_on(async { store.pool.get().await.unwrap().execute("UPDATE session_handoffs SET created_at = now() - interval '25 hours' WHERE repo = $1 AND receipt_id = 1", &[&repo]).await.unwrap() });
+        let after_expiry = store.record_handoff(&repo, &h(3, "s1")).unwrap();
+        let old = agentops_graph::Handoff { created_at: "2020-01-01 00:00:00+00".into(), ..h(4, "s4") };
+        let copied = (store.record_handoff(&repo, &old).unwrap(), store.handoffs(&repo, Some("s4")).unwrap().iter().map(|h| h.expired).collect::<Vec<_>>());
+        // Both stores connect before the barrier; the threads then race the
+        // check-and-insert for one session, 20 times.
+        let mut winners = Vec::new();
+        for round in 0..20_i64 {
+            let session = format!("race-{round}");
+            let barrier = std::sync::Barrier::new(2);
+            let (a, b) = std::thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    barrier.wait();
+                    store.record_handoff(&repo, &h(1000 + 2 * round, &session)).unwrap()
+                });
+                let second = scope.spawn(|| {
+                    barrier.wait();
+                    other.record_handoff(&repo, &h(1001 + 2 * round, &session)).unwrap()
+                });
+                (first.join().unwrap(), second.join().unwrap())
+            });
+            winners.push(usize::from(a) + usize::from(b));
+        }
+        let rows = store.handoffs(&repo, None).unwrap().iter().filter(|h| h.from_session.starts_with("race-")).count();
+        store.wipe_repo(&repo).unwrap();
+        assert_eq!(sequential, (true, false), "a live one blocks a second");
+        assert!(after_expiry, "an expired receipt doesn't block a new handoff");
+        assert_eq!(copied, (true, vec![true]), "a given created_at is kept, so a copied old handoff stays expired");
+        assert_eq!((winners.iter().filter(|&&w| w == 1).count(), rows), (20, 20), "exactly one of two concurrent handoffs wins, every round: {winners:?}");
     }
 
     #[test]

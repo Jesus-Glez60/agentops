@@ -69,7 +69,16 @@ pub fn hand_off(store: &dyn GraphStore, repo: &str, from_session: &str, from_age
     let nanos = crate::hooks::now_nanos();
     let receipt_id = store.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.to_string(), path: Some(format!("handoff:{from_session}:{nanos}")), name: Some(format!("handoff to {to}")), container: None, start_line: None, end_line: None, content: Some(text.clone()) })?;
     let receipt = Receipt { receipt_id, content_hash: agentops_security::api_key::sha256_hex(text.as_bytes()), from_session: from_session.to_string(), to_agent: to.to_string(), llm_fields: matches!(fields, Some(Some(_))) };
-    store.record_handoff(repo, &Handoff { receipt_id, from_session: from_session.to_string(), from_agent: from.to_string(), to_agent: to.to_string(), to_session: None, content_hash: receipt.content_hash.clone(), reason: reason.map(String::from), llm_fields: receipt.llm_fields, created_at: String::new(), cancelled: false, expired: false })?;
+    // The store's guard is the real check: a concurrent handoff of this
+    // session may have won since the one above. A loser drops its guide.
+    let recorded = store.record_handoff(repo, &Handoff { receipt_id, from_session: from_session.to_string(), from_agent: from.to_string(), to_agent: to.to_string(), to_session: None, content_hash: receipt.content_hash.clone(), reason: reason.map(String::from), llm_fields: receipt.llm_fields, created_at: String::new(), cancelled: false, expired: false });
+    if !matches!(recorded, Ok(true)) {
+        let _ = store.delete_nodes(repo, &[receipt_id]);
+        recorded?;
+        let open = store.open_handoff_from(repo, from_session)?;
+        let (agent, id) = open.map_or(("another agent".to_string(), 0), |h| (h.to_agent, h.receipt_id));
+        anyhow::bail!("session {from_session} is already handed off to {agent} (receipt {id})");
+    }
     store.record_session_event(repo, from_session, "handoff", &format!("handed off to {to} (receipt {receipt_id})"), Some(receipt_id), "handoff")?;
     Ok(HandedOff { receipt, guide: text })
 }
@@ -319,6 +328,12 @@ mod tests {
         assert_eq!((&c.outcome, c.still_refused.is_none()), (&CancelOutcome::Expired, true));
         assert!(c.message().starts_with(&format!("Receipt {} had already expired", lapsed.receipt_id)), "{}", c.message());
         assert!(store.handoffs("r", Some("s5")).unwrap()[0].expired, "an expired receipt isn't cancelled over");
+        // The expired receipt no longer blocks a new handoff; cancelling the
+        // old one then says the session is still denied by the new one.
+        let again = hand_off(&store, "r", "s5", "claude-code", "codex", None, None).unwrap().receipt;
+        let c = cancel(&store, "r", lapsed.receipt_id).unwrap();
+        assert_eq!(c.outcome, CancelOutcome::Expired);
+        assert!(c.still_refused.as_deref().is_some_and(|r| r.contains(&again.receipt_id.to_string())), "{c:?}");
 
         let c = cancel(&store, "r", 999_999).unwrap();
         assert_eq!((c.outcome, c.from_session), (CancelOutcome::Unknown, None));
