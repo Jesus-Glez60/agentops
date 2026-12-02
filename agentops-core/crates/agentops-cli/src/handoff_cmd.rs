@@ -28,6 +28,12 @@ pub(crate) struct LastSession {
     pub(crate) agent: String,
 }
 
+impl From<&agentops_mcp::handoff::Receipt> for PendingReceipt {
+    fn from(r: &agentops_mcp::handoff::Receipt) -> Self {
+        PendingReceipt { receipt_id: r.receipt_id, content_hash: r.content_hash.clone(), to_agent: r.to_agent.clone(), created_at: crate::recall_eval::unix_secs(), from_session: r.from_session.clone() }
+    }
+}
+
 /// A receipt waiting for the incoming agent's session start.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct PendingReceipt {
@@ -83,6 +89,27 @@ pub(crate) fn read_pending(path: &Path) -> Option<PendingReceipt> {
     serde_json::from_str(&std::fs::read_to_string(pending_path(path)).ok()?).ok()
 }
 
+/// A receipt from another session still waiting here: the file holds one,
+/// so a second handoff would overwrite it and leave that one uncancellable.
+fn pending_from_another(path: &Path, from_session: &str) -> Option<PendingReceipt> {
+    read_pending(path).filter(|p| p.from_session != from_session && crate::recall_eval::unix_secs().saturating_sub(p.created_at) < u64::from(agentops_graph::HANDOFF_TTL_HOURS) * 3600)
+}
+
+fn pending_conflict(p: &PendingReceipt) -> String {
+    format!("receipt {} from session {} is still pending in this checkout, and only one fits: cancel it (`{}`) or let a {} session take it first", p.receipt_id, p.from_session, agentops_mcp::hooks::CANCEL_COMMAND, p.to_agent)
+}
+
+/// Leaves `pending` for the incoming agent's session start. Refused while
+/// another session's receipt still waits here.
+pub(crate) fn write_pending(path: &Path, pending: &PendingReceipt) -> Result<()> {
+    if let Some(other) = pending_from_another(path, &pending.from_session) {
+        anyhow::bail!("{}", pending_conflict(&other));
+    }
+    std::fs::create_dir_all(path.join(".context"))?;
+    std::fs::write(pending_path(path), serde_json::to_string_pretty(pending)?)?;
+    Ok(())
+}
+
 
 pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, from: Option<&str>, reason: Option<&str>, cancel: bool) -> Result<()> {
     let marker = read_remote_marker(path);
@@ -113,6 +140,11 @@ pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, from: Op
         (None, Some(l)) => (l.session_id.clone(), from.map_or_else(|| l.agent.clone(), String::from)),
         (None, None) => anyhow::bail!("no session recorded in {}; pass --session <id>", last_session_path(path).display()),
     };
+    // Checked before the server records anything, so a refusal leaves no
+    // handoff behind that this checkout couldn't cancel.
+    if let Some(other) = pending_from_another(path, &session) {
+        anyhow::bail!("Can't hand off session {session}: {}.", pending_conflict(&other));
+    }
     eprintln!("Handing off {from} session {session} to {to}.");
     let reply: Value = match &marker {
         Some(m) => remote_send_within(m, "sessions/handoff", Some(&json!({ "session_id": session, "to_agent": to, "from_agent": from, "reason": reason })), TIMEOUT)?,
@@ -124,9 +156,8 @@ pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, from: Op
     };
     let done: agentops_mcp::handoff::HandedOff = serde_json::from_value(reply).context("reading the handoff reply")?;
     mark_handed_off(path, &done.receipt.from_session, true)?;
-    let pending = PendingReceipt { receipt_id: done.receipt.receipt_id, content_hash: done.receipt.content_hash.clone(), to_agent: done.receipt.to_agent.clone(), created_at: crate::recall_eval::unix_secs(), from_session: done.receipt.from_session.clone() };
-    std::fs::create_dir_all(path.join(".context"))?;
-    std::fs::write(pending_path(path), serde_json::to_string_pretty(&pending)?)?;
+    let pending = PendingReceipt::from(&done.receipt);
+    write_pending(path, &pending)?;
     println!("{}", done.guide);
     if !done.receipt.llm_fields {
         eprintln!("Warning: no LLM filled rejected approaches, constraints and blockers; the guide says so.");
@@ -158,6 +189,14 @@ mod tests {
         assert_eq!(store.open_handoff_from(&repo, "s1").unwrap().map(|h| (h.receipt_id, h.from_agent)), Some((pending.receipt_id, "claude-code".to_string())));
         drop(store);
         assert!(is_handed_off(dir.path(), "s1"), "its tool calls will be forwarded");
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        store.record_session_event(&repo, "s2", "UserPromptSubmit", "write the docs", None, "user_intent").unwrap();
+        drop(store);
+        let refused = run(dir.path(), Some("codex"), Some("s2"), Some("claude-code"), None, false).unwrap_err().to_string();
+        assert!(refused.contains(&format!("receipt {} from session s1 is still pending", pending.receipt_id)), "{refused}");
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        assert!(store.open_handoff_from(&repo, "s2").unwrap().is_none(), "refused before the store records anything");
+        drop(store);
         run(dir.path(), None, None, None, None, true).unwrap();
         assert!(read_pending(dir.path()).is_none());
         assert!(!is_handed_off(dir.path(), "s1"));

@@ -111,11 +111,19 @@ fn dispatch(event: &str, payload: &Value, agent: &str) -> Result<Option<Value>> 
     if let Some(rel) = touched_rel_path(&payload, Path::new(cwd), repo_path) {
         payload[hooks::REL_PATH_FIELD] = Value::String(rel);
     }
-    // An agent that handed itself off through the MCP tool is listed too.
+    // An agent that handed itself off through the MCP tool gets what the
+    // CLI path leaves: the pending receipt its receiver presents and its
+    // cancel reads, and its place on the handed-off list. Parsed here, as
+    // a remote CLI has no store to look the receipt up in.
     if event == "posttooluse" && payload.get("tool_name").and_then(Value::as_str) == Some("mcp__agentops__hand_off_session") {
         let response = hooks::render_tool_response(payload.get("tool_response").unwrap_or(&Value::Null));
-        if let Some(session) = payload.get("session_id").and_then(Value::as_str).filter(|_| response.contains("\"receipt_id\"")) {
-            let _ = crate::handoff_cmd::mark_handed_off(repo_path, session, true);
+        if let Ok(done) = serde_json::from_str::<agentops_mcp::handoff::HandedOff>(response.trim()) {
+            let pending = crate::handoff_cmd::PendingReceipt::from(&done.receipt);
+            let kept = crate::handoff_cmd::write_pending(repo_path, &pending).and_then(|()| crate::handoff_cmd::mark_handed_off(repo_path, &pending.from_session, true));
+            if let Err(e) = kept {
+                let message = format!("AgentOps: session {} handed off (receipt {}), but this checkout couldn't keep its receipt: {e:#}. Its tool calls here aren't denied, and no receiver here will take it: cancel receipt {} with `POST /repos/<id>/sessions/handoff/{}/cancel`, or let it lapse after {} hours.", pending.from_session, pending.receipt_id, pending.receipt_id, pending.receipt_id, agentops_graph::HANDOFF_TTL_HOURS);
+                return Ok(Some(hooks::hook_output("PostToolUse", None, Some(&message))));
+            }
         }
     }
     // A session handed off from here (H4) forwards every tool call, so
@@ -475,9 +483,12 @@ mod tests {
     }
 
     /// An agent that hands itself off through the MCP tool, not the CLI,
-    /// is listed from its PostToolUse, so its next ordinary edit is denied.
+    /// gets from its PostToolUse what the CLI leaves: a place on the list,
+    /// so its next ordinary edit is denied, and the pending receipt, so a
+    /// receiver here takes it. A second session's MCP handoff can't
+    /// overwrite that receipt.
     #[test]
-    fn a_session_handed_off_by_the_mcp_tool_is_listed_and_its_next_edit_denied() {
+    fn a_session_handed_off_by_the_mcp_tool_is_listed_denied_and_its_receipt_taken_here() {
         let dir = tempfile::tempdir().unwrap();
         process("userpromptsubmit", false, &payload(dir.path(), json!({ "prompt": "migrate the ledger to Postgres" }))).unwrap();
         let store = agentops_mcp::open_store(dir.path()).unwrap();
@@ -489,6 +500,22 @@ mod tests {
         assert!(crate::handoff_cmd::is_handed_off(dir.path(), "sess-1"));
         let edit = payload(dir.path(), json!({ "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs", "old_string": "a", "new_string": "b" } }));
         assert_eq!(process("pretooluse", false, &edit).unwrap().unwrap()["hookSpecificOutput"]["permissionDecision"], json!("deny"));
+        let pending = crate::handoff_cmd::read_pending(dir.path()).unwrap();
+        assert_eq!((pending.receipt_id, pending.from_session.as_str(), pending.to_agent.as_str()), (done.receipt.receipt_id, "sess-1", "codex"));
+
+        process("userpromptsubmit", false, &payload(dir.path(), json!({ "session_id": "sess-2", "prompt": "write the docs" }))).unwrap();
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        let second = agentops_mcp::handoff::hand_off(store.as_ref(), &agentops_mcp::repo_name(dir.path()), "sess-2", "claude-code", "codex", None, None).unwrap();
+        drop(store);
+        let response = json!([{ "type": "text", "text": serde_json::to_string_pretty(&second).unwrap() }]);
+        let warned = process("posttooluse", false, &payload(dir.path(), json!({ "session_id": "sess-2", "tool_name": "mcp__agentops__hand_off_session", "tool_input": {}, "tool_response": response }))).unwrap().unwrap();
+        assert!(warned["systemMessage"].as_str().is_some_and(|m| m.contains(&format!("receipt {}", second.receipt.receipt_id)) && m.contains("only one fits")), "{warned}");
+        assert_eq!(crate::handoff_cmd::read_pending(dir.path()).unwrap().receipt_id, pending.receipt_id, "the first receipt isn't overwritten");
+        assert!(!crate::handoff_cmd::is_handed_off(dir.path(), "sess-2"), "nothing kept for the second");
+
+        let out = process_as("sessionstart", false, "codex", &payload(dir.path(), json!({ "session_id": "sess-3", "source": "startup" }))).unwrap().unwrap();
+        assert!(out["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("handed this task to you"), "{out}");
+        assert!(crate::handoff_cmd::read_pending(dir.path()).is_none(), "taken: removed");
     }
 
     #[test]
