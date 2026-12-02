@@ -2,7 +2,7 @@
 
 **2026-12-01.** This report covers milestone H4 of the Hermes plan (the doc "AgentOps × Hermes: patterns to adopt and improve", Milestones tab) and the H3 wrap's must-fix list that came before it. Facts only, each tied to a commit or a command's output; anything not verified is marked **unverified**.
 
-**Result:** H4 shipped in six steps and two fixes, live at `4ac579c`. The wrap review's must-fix list followed the same day, live at `400011a` (§6).
+**Result:** H4 shipped in six steps and two fixes, live at `4ac579c`. The wrap review's must-fix list followed the same day, live at `400011a` (§6), and its round 2 on 2026-12-02, live at `ce6ca51` (§7).
 - A Claude Code session handed off on production. Codex's first reply named the task, the handing agent and the receipt.
 - The handed-off session was told why at its prompt, and its Write was denied by AgentOps.
 - Every "Done when" row and every shared gate holds.
@@ -119,5 +119,15 @@ The wrap of §6 (council and chair, `ab0cade..84955a6`) was clear with changes: 
 
 Deferred to H5a: a single-receipt lookup, a pending file keyed by receipt, SQLite `busy_timeout`, the `--from` contradiction check, the older Postgres skip sites, and a fail-closed deny.
 
-**Gates at `afd0b1e`:** the full suite, Rust 1433/0, web 202, marketing 7 (`.context/h4-round2/test-full-pre-push.log`).
+**Deploy:** the first build of `afd0b1e` hung for 28 minutes in `ort-sys`'s build script (an ONNX Runtime download with no timeout) after its gate passed, so nothing deployed. It was cancelled from the `docker-buildx` client and redeployed with the report commit; live at `ce6ca51` (gotcha 543899).
+
+**Live, at `ce6ca51`** (outputs in `.context/h4-round2/`, gitignored):
+- **Run A, MCP self-handoff.** A fresh `claude -p` session called `hand_off_session` (receipt 548870). The pending receipt and the list entry were both left in the checkout. On resume, a Write was denied with the new Hook text, and no file was written. The exact `agentops handoff --cancel` ran and printed "Cancelled receipt 548870; session … can work again." The next Write succeeded, and the pending receipt and list entry were gone (`runA-*.txt`).
+- **Run B, a receiver takes an MCP receipt.** A second self-handoff left receipt 548871. A `codex exec` without `--dangerously-bypass-hook-trust` didn't run the checkout's hooks (they aren't trusted in `/hooks`), so it saw no receipt. **Unverified:** the take itself. The run with the flag (round 1's invocation) was blocked by this session's permission classifier (`runB-*.txt`).
+- **Race.** Two concurrent POSTs to the handoff route for one fresh session: one returned 200 with receipt 548872, the other 500 with "already handed off to codex (receipt 548872)". `get_session` lists one handoff. The receipt was then cancelled (`race.txt`). **Unverified:** that the losing request's guide node was deleted.
+
+**Gates:**
+- The full suite at `afd0b1e`: Rust 1433/0, web 202, marketing 7 (`test-full-pre-push.log`).
+- Prompt eval at `ce6ca51`: 14/20, MRR 0.427, p95 187 ms over 200 runs (`recall-eval-repeat10.txt`).
+- Work eval at `ce6ca51`: **4/20 ×3, one below the 5/20 gate** (`work-recall-eval-{1..3}.txt`). The only case that moved is e08, an error cue, from rank 1 to rank 2. No work-recall code changed this round. **Unverified:** that a note added this session outranks its target.
 
