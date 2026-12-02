@@ -82,23 +82,42 @@ The wrap review (council and chair, `48353a0..c479a8a`) was clear with changes. 
 | Item | Commit | What changed |
 | --- | --- | --- |
 | Bash exemption | `ab0cade` | **Before:** a substring match on any tool's command, so `grep "agentops handoff" x && sed -i …` ran. **Now:** only tool Bash with the command trimmed equal to `agentops handoff --cancel` (`hooks::CANCEL_COMMAND`) is allowed. **Review:** a prefix plus a denylist still let zsh's `=(…)` through. **Tests:** chaining, `=(…)`, a comment, an env prefix, a full path, `--to` and a non-Bash tool are all denied |
-| Postgres tests can't skip | `77fdb27` | The handoff Postgres test and agentops-graph-pg's `test_store` panic when `AGENTOPS_TEST_DATABASE_URL` is set and the database is unreachable (gotcha 54237). `/usr/local/bin/agentops-ci` sets it to a throwaway container |
+| The two handoff test sites can't skip on Postgres | `77fdb27` | The handoff Postgres test and agentops-graph-pg's `test_store` panic when `AGENTOPS_TEST_DATABASE_URL` is set and the database is unreachable (gotcha 54237). `/usr/local/bin/agentops-ci` sets it to a throwaway container. Older Postgres tests elsewhere still skip silently; they are listed for H5a |
 | Postgres expiry; `expired`; `get_session` | `77fdb27` | **One rule:** each store has one `handoff_live()` predicate, shared by refusing, binding, cancelling and the new `expired` column, so cancel no longer cancels an expired receipt. **Display:** `get_session` says `expired`. **Test:** the Postgres round trip backdates a row |
 | Cancel; `--from` | `adff78b` | **Cancel:** `handoff::cancel` returns the receipt's state after the attempt (cancelled, expired, bound, unknown) plus `still_refused`, and the route answers 200 with it. The CLI prints a line per state. **`--from`:** `--session` for a session the hooks didn't record last now needs `--from`, instead of guessing `claude-code` |
 | MCP-tool path; consolidation after a handoff | `84e118c` | **A real bug (gotcha 528868):** the pin test found that Claude Code's bare list of MCP content blocks was stringified, so a self-handoff through `hand_off_session` was never listed. `render_tool_response` now renders the list. **The author's item:** a handed-off session's end still writes its needs-review proposal (`run_for_session`, ungated) |
 | Wording; misplaced test; reuse | `400011a` | **Wording:** "every tool call is denied", the exact exception, the first session of the named agent takes the receipt, the deny holds in this checkout only, and an untaken handoff lapses after 24 h. Changed in the refusal, the notice, the tool, the help and doc 07. **Housekeeping:** the `tools.rs` test is moved back into place, and `unix_secs` and `hooks::now_nanos` are reused |
-| No-receipt message | (this commit) | `--cancel` with no local receipt now says a receiving session may already have taken it, and points to `get_session` |
+| No-receipt message | `84955a6` | `--cancel` with no local receipt now says a receiving session may already have taken it (round 2 dropped its pointer to `get_session`, which a refused agent can't call) |
 
 **Live, at `400011a`** (outputs in `.context/h4-followups/`, gitignored):
 - **Bypass denied.** In the bound session `2b7807d9-…`, Bash `grep "agentops handoff" README.md && touch .context/h4-bypass-probe` was denied with the new text, and no file was created (`live-bypass-probe.txt`).
 - **Cancel.** A fresh session, `c3d41f8d-…`, handed off (receipt 533833) and printed the new notice. `--cancel` printed "Cancelled receipt 533833; session … can write again." (`live-cancel-probe.txt`).
 - **Taken receipt.**
   - The same session handed off again (533834), and `codex exec` answered "Rename the OSPREY-QUEUE module; AgentOps receipt 533834."
-  - `--cancel` then found no local receipt, because the hook removes it once it is taken. So the CLI's "bound" line is reachable only from another checkout; the route test covers that state.
+  - `--cancel` then found no local receipt, because the hook removes it once it is taken. So the CLI's "bound" line shows only when a receipt is taken while its pending file stays (no hook ran in this checkout); round 2 added a CLI test for that, and the route test covers the state.
   - The message was clarified in the last row of the table (`live-bound-probe.txt`).
 
 **Gates:**
 - The full suite at `400011a`: Rust 1431/0, web 202, marketing 7 (`test-remote-400011a.log`).
 - Prompt eval: 14/20, ranks identical in 5 processes, p95 175 ms over 200 calls (`recall-eval-repeat10.txt`, `recall-eval-process-{1..4}.txt`). MRR moved from 0.431 to 0.427 and the rank fingerprint changed with no hit lost. **Unverified:** that the cause is the eight notes this session added on hooks and handoffs.
 - Work eval: 5/20 ×3 (`work-recall-eval-{1..3}.txt`).
+
+## 7. Round 2
+
+The wrap of §6 (council and chair, `ab0cade..84955a6`) was clear with changes: 7 must-fix items, and H5a waits on them. The author rewrote the race item before planning: a plain partial unique index would refuse a session's next handoff after its receipt expired unused.
+
+| Item | Commit | What changed |
+| --- | --- | --- |
+| One open handoff per session | `8284fdc` | **Guard:** `record_handoff` checks and inserts in one step and returns false when the session has an open handoff. SQLite uses one `INSERT … WHERE NOT EXISTS`; Postgres a READ COMMITTED transaction holding `pg_advisory_xact_lock` on (repo, session). `hand_off` drops a losing handoff's guide node. **Tests:** both stores, including a new handoff after expiry; a Postgres race of two threads at a barrier, 20 rounds, exactly one winner each. **Mutation check:** with the lock removed, both won in 10 of 20 rounds (`.context/h4-round2/mutation-no-lock.log`). **Found in review:** migrate-graph lost a copied handoff's created_at, so an expired one came back live, and re-binding an old bound one failed silently. It now copies the whole row |
+| Wording by layer | `7e2f068` | `refusal` takes a `Layer`. **Hook**, in the handing checkout: every tool call of the session is denied, MCP tools included, except the Bash cancel. **MCP**, anywhere else: write tools called with the session's id are denied. A test pins that write tools taking no `session_id` run there. The cancel reply no longer says "can write again" when another receipt still holds the session |
+| Fail-open documented | `7e2f068` | The CLI notice, help, doc 07 and §5: the deny needs the server, and a network error, a 3 s timeout or an error reply lets calls through. A coordination lock, not a security boundary; H5's router stops the outgoing process |
+| Probe: Codex's shell payload | — | `tool_name: "Bash"`, `tool_input.command` a string (Codex CLI 0.167.1), so the exact-match exemption already fits. No code (note 538902) |
+| Probe: subagent session ids | — | A subagent's tool calls carry the parent's `session_id`, plus `agent_id` and `agent_type`, so they are denied too. No code (note 538902) |
+| MCP self-handoff end to end | `c13f0d0` | **A real bug, found in planning (gotcha 538901):** the `hand_off_session` path listed the session but left no pending receipt, so it couldn't cancel and no receiver here could take it. Its PostToolUse now leaves the same receipt the CLI does. The checkout holds one: a handoff from another session is refused while one waits, before the server records anything. `CLI_PROTOCOL` is 5. Live: below |
+| Report | this section | "(this commit)" named, the Postgres row retitled, the "bound line" claim corrected, §5 updated |
+| Fixes in passing | `afd0b1e` | The no-receipt message, an unreadable handed-off list forwarding every call, "200 for any receipt" instead of "always 200", and tests: the CLI cancel of a taken receipt, the exemption through the client filter, a Bash call with no command, a `CancelReply` round trip |
+
+Deferred to H5a: a single-receipt lookup, a pending file keyed by receipt, SQLite `busy_timeout`, the `--from` contradiction check, the older Postgres skip sites, and a fail-closed deny.
+
+**Gates at `afd0b1e`:** the full suite, Rust 1433/0, web 202, marketing 7 (`.context/h4-round2/test-full-pre-push.log`).
 
