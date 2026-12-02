@@ -113,7 +113,7 @@ fn pending_from_another(path: &Path, from_session: &str) -> Option<PendingReceip
 }
 
 fn pending_conflict(p: &PendingReceipt) -> String {
-    format!("receipt {} from session {} is still pending in this checkout, and only one fits: session {}'s handoff is undone by `{}`, or taken by a {} session", p.receipt_id, p.from_session, p.from_session, agentops_mcp::hooks::CANCEL_COMMAND, p.to_agent)
+    format!("receipt {} from session {} is still pending in this checkout, which holds one at a time: session {}'s handoff is undone by `{}` (only if the user asks), or taken by a {} session", p.receipt_id, p.from_session, p.from_session, agentops_mcp::hooks::CANCEL_COMMAND, p.to_agent)
 }
 
 /// Leaves `pending` for the incoming agent's session start. Refused while
@@ -142,23 +142,33 @@ pub(crate) fn cancel_receipt(path: &Path, timeout: Duration, receipt_id: i64) ->
 /// calls; the error says what the cancel found.
 pub(crate) fn keep_handoff(path: &Path, receipt: &agentops_mcp::handoff::Receipt, timeout: Duration) -> std::result::Result<PendingReceipt, String> {
     let pending = PendingReceipt::from(receipt);
-    let kept = write_pending(path, &pending).and_then(|()| {
-        mark_handed_off(path, &pending.from_session, true).inspect_err(|_| {
-            let _ = std::fs::remove_file(pending_path(path));
-        })
-    });
+    let wrote = write_pending(path, &pending);
+    let kept = match &wrote {
+        Ok(()) => mark_handed_off(path, &pending.from_session, true),
+        Err(e) => Err(anyhow::anyhow!("{e:#}")),
+    };
     let Err(e) = kept else { return Ok(pending) };
+    // The receipt this call wrote goes only once the cancel is done, so a
+    // failed cancel leaves `agentops handoff --cancel` something to retry.
+    let drop_receipt = || {
+        if wrote.is_ok() {
+            let _ = std::fs::remove_file(pending_path(path));
+        }
+    };
     let (id, s, hours) = (pending.receipt_id, &pending.from_session, agentops_graph::HANDOFF_TTL_HOURS);
     let lead = format!("AgentOps couldn't keep receipt {id} in this checkout ({e:#})");
     use agentops_mcp::handoff::CancelOutcome;
     Err(match cancel_receipt(path, timeout, id) {
-        Ok(reply) => match (&reply.outcome, &reply.still_refused) {
-            (CancelOutcome::Cancelled, None) => format!("{lead}, so the handoff was cancelled. Session {s} can work again; hand off again once that's fixed."),
-            (CancelOutcome::Bound { .. }, still) => format!("{lead}, and a receiving session already took it, so the handoff stands. {}", still.as_deref().unwrap_or_default()),
-            (CancelOutcome::Expired, None) => format!("{lead}; the receipt had already expired, so session {s} can work again."),
-            (CancelOutcome::Unknown, None) => format!("{lead}; the receipt was already gone, so session {s} can work again."),
-            (_, Some(_)) => format!("{lead}. {}", reply.message()),
-        },
+        Ok(reply) => {
+            drop_receipt();
+            match (&reply.outcome, &reply.still_refused) {
+                (CancelOutcome::Cancelled, None) => format!("{lead}, so the handoff was cancelled. Session {s} can work again; hand off again once the cause above is fixed."),
+                (CancelOutcome::Expired, None) => format!("{lead}; the receipt had already expired, so session {s} can work again."),
+                (CancelOutcome::Unknown, None) => format!("{lead}; the receipt was already gone, so session {s} can work again."),
+                _ => format!("{lead}. {}", reply.message()),
+            }
+        }
+        Err(e2) if wrote.is_ok() => format!("{lead}, and cancelling it failed too ({e2:#}). The receipt is still here, so `{}` retries the cancel; until then, or until it lapses in {hours} hours, AgentOps write tools called with session {s}'s id are refused, and other tools here run.", agentops_mcp::hooks::CANCEL_COMMAND),
         Err(e2) => format!("{lead}, and cancelling it failed too ({e2:#}). Until it lapses in {hours} hours, AgentOps write tools called with session {s}'s id are refused; other tools here run. `get_session` shows the receipt."),
     })
 }
@@ -166,7 +176,7 @@ pub(crate) fn keep_handoff(path: &Path, receipt: &agentops_mcp::handoff::Receipt
 pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, from: Option<&str>, reason: Option<&str>, cancel: bool) -> Result<()> {
     let marker = read_remote_marker(path);
     if cancel {
-        let pending = read_pending(path).with_context(|| format!("No pending receipt in {}: no handoff was made from this checkout, or the receiving session already took it. If a receiving session took it, this session stays denied here, and only the receiving session can return the task.", pending_path(path).display()))?;
+        let pending = read_pending(path).with_context(|| format!("No pending receipt in {}: no handoff was made from this checkout, or the receiving session already took it. If a receiving session took it, the handing session stays denied here, and only the receiving session can return the task. If a handoff here couldn't be kept, its message named the receipt, and `get_session` shows it.", pending_path(path).display()))?;
         let reply = cancel_receipt(path, TIMEOUT, pending.receipt_id)?;
         println!("{}", reply.message());
         // The session stays listed only while the server still refuses it.
@@ -228,12 +238,8 @@ mod tests {
     #[test]
     fn a_local_handoff_uses_the_last_session_and_leaves_a_pending_receipt_that_cancel_removes() {
         let dir = tempfile::tempdir().unwrap();
-        let store = agentops_mcp::open_store(dir.path()).unwrap();
-        let repo = agentops_mcp::repo_name(dir.path());
-        store.record_session_event(&repo, "s1", "UserPromptSubmit", "migrate the ledger", None, "user_intent").unwrap();
-        drop(store);
         assert!(run(dir.path(), Some("codex"), None, None, None, false).is_err(), "no session recorded yet");
-        record_last_session(dir.path(), "s1", "claude-code").unwrap();
+        let repo = recorded(dir.path(), "s1");
         run(dir.path(), Some("codex"), None, None, Some("quota"), false).unwrap();
         let pending = read_pending(dir.path()).unwrap();
         assert_eq!(pending.to_agent, "codex");

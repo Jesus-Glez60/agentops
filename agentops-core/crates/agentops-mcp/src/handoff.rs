@@ -354,6 +354,9 @@ mod tests {
         }
         a.wipe_repo(&repo).unwrap();
         eprintln!("concurrent handoffs: {overlaps} of 20 rounds had the loser get past the early check");
+        // Without an overlap the cleanup never ran, and the guide count above
+        // proves nothing (20 of 20 overlapped when measured).
+        assert!(overlaps > 0, "no round had both handoffs past the early check, so the loser's cleanup went unexercised");
     }
 
     /// Postgres enforces the nodes' natural key, which SQLite doesn't: a
@@ -398,7 +401,11 @@ mod tests {
         receive(&store, "r", "s4", "codex", taken.receipt_id, &taken.content_hash).unwrap();
         let c = cancel(&store, "r", taken.receipt_id).unwrap();
         assert_eq!(c.outcome, CancelOutcome::Bound { to_session: "s4".into() });
-        assert!(c.still_refused.is_some() && c.message().contains("stays denied") && c.message().contains("runs `agentops handoff --to"), "{}", c.message());
+        assert!(c.message().ends_with("stays denied. It doesn't lapse. To return the task, session s4 runs `agentops handoff --to claude-code`."), "the Bound line reuses the refusal's tail: {}", c.message());
+        let bound = refusal(&store, "r", "s3", Layer::Hook).unwrap().unwrap();
+        assert!(bound.contains("denied in the checkout that handed it off, AgentOps MCP tools included; its events are no longer recorded.") && !bound.contains("except"), "a bound refusal offers no cancel: {bound}");
+        let bare = CancelReply { still_refused: None, ..c.clone() };
+        assert!(bare.message().ends_with("stays denied."), "no tail, no trailing space: {:?}", bare.message());
 
         let lapsed = hand_off(&store, "r", "s5", "claude-code", "codex", None, None).unwrap().receipt;
         rusqlite::Connection::open(&db).unwrap().execute("UPDATE session_handoffs SET created_at = datetime('now', '-25 hours') WHERE receipt_id = ?1", [lapsed.receipt_id]).unwrap();

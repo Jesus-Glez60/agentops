@@ -67,7 +67,7 @@ All on production, in this repo, with the CLI reinstalled from `eaf89d5`.
 ## 5. Gaps
 
 - **The hold is a coordination lock, not a security boundary.** The hook asks the server, and on a network error, a timeout (3 s) or an error reply it lets the call through. The held agent can also run the cancel itself before a bind. H5 (the router milestone) enforces one writer by stopping the outgoing process.
-- **Write tools the MCP gate can't tie to a session** escape it: five with no `session_id` in their schema, six where it's optional and not passed, and the hosted-only and docbrain tools (doc 07, "Handoff", pinned by a test). In the handing checkout the hook denies them anyway.
+- **Write tools the MCP gate can't tie to a session** escape it: five with no `session_id` in their schema, six where it's optional and not passed, and the hosted-only and docbrain tools (doc 07, "Handoff"; a test pins the first two lists). In the handing checkout the hook denies them anyway.
 - **A lost server reply.** If the server records a handoff but its reply never arrives (a CLI transport error, or a `hand_off_session` that fails or times out), no local code has the receipt id, so nothing undoes it. The session isn't listed, so local tools run; only its AgentOps writes are refused until the receipt lapses after 24 h. H5's router closes this.
 - **The hosted `/mcp` tool reads the LLM key from the server's environment,** not the tenant's, so it may skip the three fields. The REST route uses the tenant's key.
 - **Handed-off sessions on other checkouts.** The handed-off list is per checkout. If the outgoing agent runs in a worktree, a second clone or on another machine, its ordinary tool calls there aren't forwarded, and only its prompts, memory writes and MCP writes are refused. H5a's "one checkout per task" rule is the plan for this.
@@ -144,12 +144,12 @@ The wrap of §7 (council and chair, `8284fdc..d7e5a8e`) was clear with changes. 
 
 | Item | Commit | What changed |
 | --- | --- | --- |
-| Keep or undo | `a4626a7` | `keep_handoff` writes the pending receipt, then lists the session. On either failure it removes what it wrote, cancels the receipt, and words the error from what the cancel found: cancelled, taken (the handoff stands), already gone, or the cancel failed too. The CLI and the `hand_off_session` PostToolUse both use it. A reply the hook can't read keeps nothing and warns. **Tests:** an unwritable receipt, an unreadable list, an unreadable reply, and a second session's MCP handoff, each checked against the store |
+| Keep or undo | `a4626a7` | `keep_handoff` writes the pending receipt, then lists the session. On either failure it removes what it wrote, cancels the receipt, and words the error from what the cancel found: cancelled, taken (the handoff stands), already gone, or the cancel failed too. The CLI and the `hand_off_session` PostToolUse both use it. A reply the hook can't read keeps nothing and warns. **Tests:** an unwritable receipt, an unreadable list and a second session's MCP handoff, each checked against the store; an unreadable reply, checked against the local files |
 | Refusal wording | `a4626a7` | The hook clause says the deny holds in the checkout that handed off, and a bound handoff no longer offers the cancel. The cancel instruction adds "only if the user asks you to take the task back". The MCP clause drops `hand_off_session` from what still runs. The Bound line reuses the refusal's own "to return the task" sentence |
 | Fixes in passing | `a4626a7` | `PendingReceipt::is_live`. An unreadable handed-off list counts every session as listed and isn't rewritten. A cancel prints first and drops the receipt last. `hand_off` keeps the guide when `record_handoff` errors (code-read only: an erroring store needs a test seam). The fail-open line takes its seconds from `REMOTE_HOOK_TIMEOUT` |
 | Concurrency | `a4626a7` | A Postgres race of `hand_off` itself, 20 rounds: one winner each round, one guide per receipt, and the loser got past the early check in **20 of 20** rounds, so the cleanup ran every time (`.context/h4-round3/overlap-measure.log`) |
 | Write tools the gate can't see | `a4626a7` | A test pins the two `tool_specs` lists that doc 07 quotes (it found `explain_symbol`, which the hand count missed) |
-| Report | this section | §5 states the lost-reply gap; §7's probe and run B rows say where their evidence comes from |
+| Report | this section | §7's probe and run B rows say where their evidence comes from. The lost-reply gap stays open: if the server records a handoff but its reply is lost, nothing here has the receipt id to undo it. Local tools run, and the session's AgentOps writes are refused until the receipt lapses (§5) |
 
 **Deploy:** the gate at `f2fff82` failed one unrelated test, `verify_triggers_indexing_and_the_job_reaches_succeeded_over_http` (known flaky, gotcha 62447; round 3 changed nothing in `agentops-heavy-api`). An empty commit, `ff22daa`, passed and is live.
 
@@ -162,3 +162,9 @@ The wrap of §7 (council and chair, `8284fdc..d7e5a8e`) was clear with changes. 
 - The full suite at `f2fff82`: Rust 1438/0, web 202, marketing 7 (`test-full.log`).
 - Prompt eval at `ff22daa`: 14/20, MRR 0.427, p95 184 ms over 200 runs.
 - Work eval: 4/20, the re-baselined gate (note 548878).
+
+**Round 4** (the wrap of round 3, clear with changes):
+- A failed undo now keeps the receipt this call wrote, so `agentops handoff --cancel` can retry (gotcha 568942).
+- The race test asserts that at least one round overlapped, because the runner can't show a passing test's output (gotcha 568901).
+- The keep message for a taken receipt reuses the cancel reply's Bound line, instead of the hook text that called the session denied here.
+- The Bound line and the bound refusal are pinned.

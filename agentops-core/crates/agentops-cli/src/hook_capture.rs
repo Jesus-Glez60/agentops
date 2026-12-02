@@ -533,7 +533,7 @@ mod tests {
         drop(store);
         let response = json!([{ "type": "text", "text": serde_json::to_string_pretty(&second).unwrap() }]);
         let warned = process("posttooluse", false, &payload(dir.path(), json!({ "session_id": "sess-2", "tool_name": "mcp__agentops__hand_off_session", "tool_input": {}, "tool_response": response }))).unwrap().unwrap();
-        assert!(warned["systemMessage"].as_str().is_some_and(|m| m.contains(&format!("receipt {}", second.receipt.receipt_id)) && m.contains("only one fits")), "{warned}");
+        assert!(warned["systemMessage"].as_str().is_some_and(|m| m.contains(&format!("receipt {}", second.receipt.receipt_id)) && m.contains("holds one at a time")), "{warned}");
         assert_eq!(crate::handoff_cmd::read_pending(dir.path()).unwrap().receipt_id, pending.receipt_id, "the first receipt isn't overwritten");
         assert!(!crate::handoff_cmd::is_handed_off(dir.path(), "sess-2"), "nothing kept for the second");
         let store = agentops_mcp::open_store(dir.path()).unwrap();
