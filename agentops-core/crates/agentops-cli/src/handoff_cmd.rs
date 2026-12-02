@@ -83,7 +83,7 @@ pub(crate) fn read_pending(path: &Path) -> Option<PendingReceipt> {
 pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, from: Option<&str>, reason: Option<&str>, cancel: bool) -> Result<()> {
     let marker = read_remote_marker(path);
     if cancel {
-        let pending = read_pending(path).with_context(|| format!("no pending handoff in {}", pending_path(path).display()))?;
+        let pending = read_pending(path).with_context(|| format!("No pending receipt in {}: no handoff was made from this checkout, or the receiving session already took it (get_session on the handed-off session shows which).", pending_path(path).display()))?;
         let reply: agentops_mcp::handoff::CancelReply = match &marker {
             Some(m) => serde_json::from_value(remote_send_within(m, &format!("sessions/handoff/{}/cancel", pending.receipt_id), Some(&json!({})), TIMEOUT)?).context("reading the cancel reply")?,
             None => agentops_mcp::handoff::cancel(agentops_mcp::open_store(path)?.as_ref(), &agentops_mcp::repo_name(path), pending.receipt_id)?,

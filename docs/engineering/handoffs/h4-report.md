@@ -2,7 +2,7 @@
 
 **2026-12-01.** This report covers milestone H4 of the Hermes plan (the doc "AgentOps × Hermes: patterns to adopt and improve", Milestones tab) and the H3 wrap's must-fix list that came before it. Facts only, each tied to a commit or a command's output; anything not verified is marked **unverified**.
 
-**Result:** H4 shipped in six steps and two fixes, all live at `4ac579c`.
+**Result:** H4 shipped in six steps and two fixes, live at `4ac579c`. The wrap review's must-fix list followed the same day, live at `400011a` (§6).
 - A Claude Code session handed off on production. Codex's first reply named the task, the handing agent and the receipt.
 - The handed-off session was told why at its prompt, and its Write was denied by AgentOps.
 - Every "Done when" row and every shared gate holds.
@@ -17,7 +17,7 @@
 | By hand: a Claude Code session hands off, and Codex's first reply names the active task from the guide | §2 | Met |
 | `get_session` on either side shows the handoff | Live, both sessions (§2) | Met |
 | The LLM call stays inside its token budget | `a_handoff_request_stays_inside_its_budget_and_keeps_the_newest_intents`: output `HANDOFF_MAX_TOKENS` = 2,048, prompt ≤ `HANDOFF_INPUT_MAX` = 6,000 characters | Met |
-| Shared gates hold | Rust 1425/0, web 202, marketing 7 at `59d030b`; the fixes' crates pass again at `4ac579c`. Prompt eval 14/20, MRR 0.431, ranks identical in 5 processes. Work eval 5/20 ×3 (the gate, re-baselined after H3). p95 167 ms over 200 remote calls | Met |
+| Shared gates hold | Rust 1425/0, web 202, marketing 7 at `59d030b`; the fixes' crates pass again at `4ac579c`. Prompt eval 14/20, MRR 0.431, ranks identical in 5 processes. Work eval 5/20 ×3. p95 167 ms over 200 remote calls. Rerun after the follow-ups in §6 | Met (work eval re-baselined, note 528790) |
 
 ## 1. What shipped
 
@@ -29,7 +29,7 @@
 | 3 | `7983e37` | **`handoff::hand_off`** freezes the session guide, redacted, as a `ToolOutput` node; the receipt is the node id plus its SHA-256. **LLM fields:** one budgeted LLM call adds rejected approaches, constraints and blockers. Without a key, or when the call fails, the guide says why and `llm_fields` is false. **Agents:** claude-code or codex only |
 | 4 | `600552a` | **Tool and routes:** the MCP tool `hand_off_session`, `POST /repos/{id}/sessions/handoff` and `…/{receipt_id}/cancel`, and `handoff` in the capability list. **CLI:** `agentops handoff --to/--session/--reason/--cancel`. The hooks record the last session in `.context/agentops-session.json`, and the receipt waits in `.context/agentops-handoff.json`. **Errors:** `remote_send` now reports the server's error text |
 | 5 | `712f83b` | **Receipt at session start:** hook-capture presents a receipt only to the agent it names, under a day old, and deletes the file once it is taken. `handoff::receive` checks the receipt and puts the frozen guide first. **Envelope and protocol:** the envelope carries `handoff_bound`, and `CLI_PROTOCOL` is 4 |
-| 6 | `59d030b` | **One writer per task:** a handed-off session's `pretooluse` is denied (except `agentops handoff`), its prompt is told why, and its other events stay silent; nothing is recorded. Its MCP write tools are refused, except `end_session`, `report_usage` and `hand_off_session`. **Hand-back:** a receiver carries the guide it took into its own handoff. **`get_session`:** lists handoffs |
+| 6 | `59d030b` | **One writer per task:** every tool call of a handed-off session is denied (since §6, except exactly the Bash command `agentops handoff --cancel`), its prompt is told why, and its other events stay silent; nothing is recorded. Its MCP write tools are refused, except `end_session`, `report_usage` and `hand_off_session`. **Hand-back:** a receiver carries the guide it took into its own handoff. **`get_session`:** lists handoffs |
 | fix | `eaf89d5` | **Bug:** a handed-off session's ordinary tool calls never reached the server (§3). **Fix:** the checkout lists its handed-off sessions in `.context/agentops-handed-off.json`, and only those sessions skip the hook filter |
 | fix | `4ac579c` | **Bug:** a re-handoff after a cancel hit Postgres's natural-key index (§3). **Fix:** the guide path is now `handoff:<session>:<nanos>` |
 
@@ -68,8 +68,36 @@ All on production, in this repo, with the CLI reinstalled from `eaf89d5`.
 
 - **Hosted `add_note` without a `session_id`** can't be refused: nothing ties it to a session.
 - **The hosted `/mcp` tool reads the LLM key from the server's environment,** not the tenant's, so it may skip the three fields. The REST route uses the tenant's key.
-- **Handed-off sessions on other checkouts.** The handed-off list is per checkout. If the outgoing agent runs on another machine, its ordinary tool calls there aren't forwarded, and only its prompts, memory writes and MCP writes are refused.
+- **Handed-off sessions on other checkouts.** The handed-off list is per checkout. If the outgoing agent runs in a worktree, a second clone or on another machine, its ordinary tool calls there aren't forwarded, and only its prompts, memory writes and MCP writes are refused. H5a's "one checkout per task" rule is the plan for this.
 - **No concurrency test.** There is no test of concurrent Postgres handoffs over `/mcp` (gotcha 54023).
 - **Unverified:**
   - a Codex session whose hooks are trusted in `/hooks`, without `--dangerously-bypass-hook-trust`;
   - a handoff in the other direction, from Codex to Claude Code, on production. It is covered by a test only.
+
+## 6. Follow-ups from the wrap review
+
+The wrap review (council and chair, `48353a0..c479a8a`) was clear with changes. The author added one item, so the must-fix list had 12. All 12 shipped in `ab0cade` … `400011a`, plus a CLI message fix after it.
+
+| Item | Commit | What changed |
+| --- | --- | --- |
+| Bash exemption | `ab0cade` | **Before:** a substring match on any tool's command, so `grep "agentops handoff" x && sed -i …` ran. **Now:** only tool Bash with the command trimmed equal to `agentops handoff --cancel` (`hooks::CANCEL_COMMAND`) is allowed. **Review:** a prefix plus a denylist still let zsh's `=(…)` through. **Tests:** chaining, `=(…)`, a comment, an env prefix, a full path, `--to` and a non-Bash tool are all denied |
+| Postgres tests can't skip | `77fdb27` | The handoff Postgres test and agentops-graph-pg's `test_store` panic when `AGENTOPS_TEST_DATABASE_URL` is set and the database is unreachable (gotcha 54237). `/usr/local/bin/agentops-ci` sets it to a throwaway container |
+| Postgres expiry; `expired`; `get_session` | `77fdb27` | **One rule:** each store has one `handoff_live()` predicate, shared by refusing, binding, cancelling and the new `expired` column, so cancel no longer cancels an expired receipt. **Display:** `get_session` says `expired`. **Test:** the Postgres round trip backdates a row |
+| Cancel; `--from` | `adff78b` | **Cancel:** `handoff::cancel` returns the receipt's state after the attempt (cancelled, expired, bound, unknown) plus `still_refused`, and the route answers 200 with it. The CLI prints a line per state. **`--from`:** `--session` for a session the hooks didn't record last now needs `--from`, instead of guessing `claude-code` |
+| MCP-tool path; consolidation after a handoff | `84e118c` | **A real bug (gotcha 528868):** the pin test found that Claude Code's bare list of MCP content blocks was stringified, so a self-handoff through `hand_off_session` was never listed. `render_tool_response` now renders the list. **The author's item:** a handed-off session's end still writes its needs-review proposal (`run_for_session`, ungated) |
+| Wording; misplaced test; reuse | `400011a` | **Wording:** "every tool call is denied", the exact exception, the first session of the named agent takes the receipt, the deny holds in this checkout only, and an untaken handoff lapses after 24 h. Changed in the refusal, the notice, the tool, the help and doc 07. **Housekeeping:** the `tools.rs` test is moved back into place, and `unix_secs` and `hooks::now_nanos` are reused |
+| No-receipt message | (this commit) | `--cancel` with no local receipt now says a receiving session may already have taken it, and points to `get_session` |
+
+**Live, at `400011a`** (outputs in `.context/h4-followups/`, gitignored):
+- **Bypass denied.** In the bound session `2b7807d9-…`, Bash `grep "agentops handoff" README.md && touch .context/h4-bypass-probe` was denied with the new text, and no file was created (`live-bypass-probe.txt`).
+- **Cancel.** A fresh session, `c3d41f8d-…`, handed off (receipt 533833) and printed the new notice. `--cancel` printed "Cancelled receipt 533833; session … can write again." (`live-cancel-probe.txt`).
+- **Taken receipt.**
+  - The same session handed off again (533834), and `codex exec` answered "Rename the OSPREY-QUEUE module; AgentOps receipt 533834."
+  - `--cancel` then found no local receipt, because the hook removes it once it is taken. So the CLI's "bound" line is reachable only from another checkout; the route test covers that state.
+  - The message was clarified in the last row of the table (`live-bound-probe.txt`).
+
+**Gates:**
+- The full suite at `400011a`: Rust 1431/0, web 202, marketing 7 (`test-remote-400011a.log`).
+- Prompt eval: 14/20, ranks identical in 5 processes, p95 175 ms over 200 calls (`recall-eval-repeat10.txt`, `recall-eval-process-{1..4}.txt`). MRR moved from 0.431 to 0.427 and the rank fingerprint changed with no hit lost. **Unverified:** that the cause is the eight notes this session added on hooks and handoffs.
+- Work eval: 5/20 ×3 (`work-recall-eval-{1..3}.txt`).
+
