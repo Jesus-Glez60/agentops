@@ -112,12 +112,35 @@ pub fn receive(store: &dyn GraphStore, repo: &str, to_session: &str, agent: &str
     Ok(text)
 }
 
-/// Why `session` may not write, when it handed its task off: the message
-/// its refused notes and tool events get. `None` when it may write.
-pub fn refusal(store: &dyn GraphStore, repo: &str, session: &str) -> Result<Option<String>> {
-    Ok(store.open_handoff_from(repo, session)?.map(|h| match h.to_session {
-        Some(to) => format!("AgentOps: this session handed its task to {} (session {to}, receipt {}). Every tool call here is denied and nothing more is recorded. Hand it back from that session with a new handoff.", h.to_agent, h.receipt_id),
-        None => format!("AgentOps: this session handed its task to {} (receipt {}). Every tool call here is denied and nothing more is recorded, so the task has one writer. Run `{}` to take it back before a {} session starts in this checkout; the hold also lifts after {} hours if none does.", h.to_agent, h.receipt_id, crate::hooks::CANCEL_COMMAND, h.to_agent, agentops_graph::HANDOFF_TTL_HOURS),
+/// Where a handed-off session's call is denied, which decides what the
+/// refusal can truthfully say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    /// The hook, in the checkout that handed off: every tool call of the
+    /// session is denied, MCP tools included, except `CANCEL_COMMAND`.
+    Hook,
+    /// The MCP server, anywhere else: only write tools called with the
+    /// session's id are denied.
+    Mcp,
+}
+
+/// Why `session` is denied, when it handed its task off: the message its
+/// denied calls get at `layer`. `None` when it may work.
+pub fn refusal(store: &dyn GraphStore, repo: &str, session: &str, layer: Layer) -> Result<Option<String>> {
+    Ok(store.open_handoff_from(repo, session)?.map(|h| {
+        let head = match &h.to_session {
+            Some(to) => format!("AgentOps: this session handed its task to {} (receipt {}), and session {to} took it.", h.to_agent, h.receipt_id),
+            None => format!("AgentOps: this session handed its task to {} (receipt {}).", h.to_agent, h.receipt_id),
+        };
+        let scope = match layer {
+            Layer::Hook => format!("Every tool call of this session is denied in this checkout, AgentOps MCP tools included, except the Bash command `{}`; its events are no longer recorded.", crate::hooks::CANCEL_COMMAND),
+            Layer::Mcp => "AgentOps write tools called with this session's id are denied; read tools, end_session, report_usage and hand_off_session still run.".to_string(),
+        };
+        let tail = match &h.to_session {
+            Some(to) => format!("It doesn't lapse. To return the task, session {to} runs `agentops handoff --to {}`.", h.from_agent),
+            None => format!("To take it back, run `{}` in the checkout that handed it off, before a {} session starts there. Untaken, it lapses after {} hours.", crate::hooks::CANCEL_COMMAND, h.to_agent, agentops_graph::HANDOFF_TTL_HOURS),
+        };
+        format!("{head} {scope} {tail}")
     }))
 }
 
@@ -143,7 +166,7 @@ pub fn is_bound_to(store: &dyn GraphStore, repo: &str, receipt_id: i64, session:
     Ok(store.handoffs(repo, Some(session))?.iter().any(|h| h.receipt_id == receipt_id && h.to_session.as_deref() == Some(session)))
 }
 
-/// Cancels an unbound handoff, so the outgoing session can write again.
+/// Cancels an unbound handoff, so the outgoing session can work again.
 /// Refused once the incoming session has bound it.
 pub fn cancel(store: &dyn GraphStore, repo: &str, receipt_id: i64) -> Result<CancelReply> {
     let cancelled_now = store.cancel_handoff(repo, receipt_id)?;
@@ -159,7 +182,8 @@ pub fn cancel(store: &dyn GraphStore, repo: &str, receipt_id: i64) -> Result<Can
         Some(_) => CancelOutcome::Unknown,
     };
     let still_refused = match &row {
-        Some(h) => refusal(store, repo, &h.from_session)?,
+        // The CLI in the handing checkout is the only caller that prints it.
+        Some(h) => refusal(store, repo, &h.from_session, Layer::Hook)?,
         None => None,
     };
     Ok(CancelReply { receipt_id, outcome, from_session: row.map(|h| h.from_session), still_refused })
@@ -190,16 +214,14 @@ impl CancelReply {
     /// The line `agentops handoff --cancel` prints.
     pub fn message(&self) -> String {
         let (id, s) = (self.receipt_id, self.from_session.as_deref().unwrap_or("?"));
-        let line = match &self.outcome {
-            CancelOutcome::Cancelled => format!("Cancelled receipt {id}; session {s} can write again."),
-            CancelOutcome::Expired => format!("Receipt {id} had already expired; session {s} can write again."),
-            CancelOutcome::Bound { to_session } => format!("Receipt {id} was already taken by session {to_session}; session {s} stays refused. Hand back from {to_session}."),
-            CancelOutcome::Unknown => format!("No open handoff for receipt {id}; removed the local receipt."),
-        };
-        // Another open receipt from the same session keeps it refused.
         match (&self.outcome, &self.still_refused) {
-            (CancelOutcome::Cancelled | CancelOutcome::Expired, Some(still)) => format!("{line} But it is still refused: {still}"),
-            _ => line,
+            // Another open receipt from the same session keeps it denied.
+            (CancelOutcome::Cancelled, Some(still)) => format!("Cancelled receipt {id}, but session {s} is still denied: {still}"),
+            (CancelOutcome::Expired, Some(still)) => format!("Receipt {id} had already expired, but session {s} is still denied: {still}"),
+            (CancelOutcome::Cancelled, None) => format!("Cancelled receipt {id}; session {s} can work again."),
+            (CancelOutcome::Expired, None) => format!("Receipt {id} had already expired; session {s} can work again."),
+            (CancelOutcome::Bound { to_session }, _) => format!("Receipt {id} was already taken by session {to_session}; session {s} stays denied. To return the task, session {to_session} runs `agentops handoff --to <agent>`."),
+            (CancelOutcome::Unknown, _) => format!("No open handoff for receipt {id}; removed the local receipt."),
         }
     }
 }
@@ -314,13 +336,13 @@ mod tests {
         let open = hand_off(&store, "r", "s1", "claude-code", "codex", None, None).unwrap().receipt;
         let c = cancel(&store, "r", open.receipt_id).unwrap();
         assert_eq!((&c.outcome, c.still_refused.is_none()), (&CancelOutcome::Cancelled, true));
-        assert!(c.message().contains("can write again"), "{}", c.message());
+        assert!(c.message().contains("can work again"), "{}", c.message());
 
         let taken = hand_off(&store, "r", "s3", "claude-code", "codex", None, None).unwrap().receipt;
         receive(&store, "r", "s4", "codex", taken.receipt_id, &taken.content_hash).unwrap();
         let c = cancel(&store, "r", taken.receipt_id).unwrap();
         assert_eq!(c.outcome, CancelOutcome::Bound { to_session: "s4".into() });
-        assert!(c.still_refused.is_some() && c.message().contains("stays refused"), "{}", c.message());
+        assert!(c.still_refused.is_some() && c.message().contains("stays denied") && c.message().contains("runs `agentops handoff --to"), "{}", c.message());
 
         let lapsed = hand_off(&store, "r", "s5", "claude-code", "codex", None, None).unwrap().receipt;
         rusqlite::Connection::open(&db).unwrap().execute("UPDATE session_handoffs SET created_at = datetime('now', '-25 hours') WHERE receipt_id = ?1", [lapsed.receipt_id]).unwrap();
@@ -334,6 +356,7 @@ mod tests {
         let c = cancel(&store, "r", lapsed.receipt_id).unwrap();
         assert_eq!(c.outcome, CancelOutcome::Expired);
         assert!(c.still_refused.as_deref().is_some_and(|r| r.contains(&again.receipt_id.to_string())), "{c:?}");
+        assert!(c.message().contains("still denied") && !c.message().contains("can work again"), "{}", c.message());
 
         let c = cancel(&store, "r", 999_999).unwrap();
         assert_eq!((c.outcome, c.from_session), (CancelOutcome::Unknown, None));
@@ -350,7 +373,7 @@ mod tests {
         assert!(session_lines(&store, "r", "s1").unwrap()[0].contains("(pending)"));
         rusqlite::Connection::open(&db).unwrap().execute("UPDATE session_handoffs SET created_at = datetime('now', '-25 hours') WHERE receipt_id = ?1", [r.receipt_id]).unwrap();
         assert!(session_lines(&store, "r", "s1").unwrap()[0].contains("(expired)"), "{:?}", session_lines(&store, "r", "s1"));
-        assert!(refusal(&store, "r", "s1").unwrap().is_none(), "expired: the session writes again");
+        assert!(refusal(&store, "r", "s1", Layer::Hook).unwrap().is_none(), "expired: the session writes again");
     }
 
     #[test]

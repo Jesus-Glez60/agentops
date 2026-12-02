@@ -66,10 +66,11 @@ All on production, in this repo, with the CLI reinstalled from `eaf89d5`.
 
 ## 5. Gaps
 
-- **Hosted `add_note` without a `session_id`** can't be refused: nothing ties it to a session.
+- **The hold is a coordination lock, not a security boundary.** The hook asks the server, and on a network error, a timeout (3 s) or an error reply it lets the call through. The held agent can also run the cancel itself before a bind. H5's router enforces one writer by stopping the outgoing process.
+- **MCP write tools without a `session_id`** (`add_note` called without one, `set_memory_class`, `set_memory_scope`, `update_task_status`, `init_agents_md`, `generate_docs`) can't be tied to a session, so the MCP layer doesn't deny them. In the handing checkout the hook denies them anyway.
 - **The hosted `/mcp` tool reads the LLM key from the server's environment,** not the tenant's, so it may skip the three fields. The REST route uses the tenant's key.
 - **Handed-off sessions on other checkouts.** The handed-off list is per checkout. If the outgoing agent runs in a worktree, a second clone or on another machine, its ordinary tool calls there aren't forwarded, and only its prompts, memory writes and MCP writes are refused. H5a's "one checkout per task" rule is the plan for this.
-- **No concurrency test.** There is no test of concurrent Postgres handoffs over `/mcp` (gotcha 54023).
+- **Concurrency is covered at the store, not over `/mcp`.** Round 2 added the one-open-handoff guard and a Postgres race test (see §7). Concurrent handoffs through hosted `/mcp` itself are untested (gotcha 54023).
 - **Unverified:**
   - a Codex session whose hooks are trusted in `/hooks`, without `--dangerously-bypass-hook-trust`;
   - a handoff in the other direction, from Codex to Claude Code, on production. It is covered by a test only.

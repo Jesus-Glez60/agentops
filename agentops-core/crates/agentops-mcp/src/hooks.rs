@@ -93,7 +93,7 @@ pub fn handle_with_personal(store: &dyn GraphStore, repo: &str, personal: Option
     let event = canonical_event(event).unwrap_or(event);
     // A session that handed its task off (H4) records nothing more.
     if event != "sessionstart" {
-        if let Some(reason) = crate::handoff::refusal(store, repo, session_id(payload))? {
+        if let Some(reason) = crate::handoff::refusal(store, repo, session_id(payload), crate::handoff::Layer::Hook)? {
             return Ok(handed_off_output(event, payload, &reason));
         }
     }
@@ -1666,7 +1666,7 @@ mod tests {
         }
         assert!(handle(&store, "r", "posttooluse", &json!({ "session_id": "s1", "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs" }, "tool_response": {} })).unwrap().is_none());
         let told = handle(&store, "r", "userpromptsubmit", &json!({ "session_id": "s1", "prompt": "keep going" })).unwrap().unwrap();
-        assert!(told["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("handed its task to codex (receipt") && told.to_string().contains("Every tool call here is denied"), "{told}");
+        assert!(told["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("handed its task to codex (receipt") && told.to_string().contains("Every tool call of this session is denied in this checkout"), "{told}");
         assert_eq!(store.session_events("r", "s1").unwrap().len(), before, "nothing recorded after the handoff");
         assert!(handle(&store, "r", "pretooluse", &json!({ "session_id": "s2", "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs" } })).unwrap().is_none(), "another session writes freely");
 

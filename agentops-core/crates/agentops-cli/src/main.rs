@@ -172,10 +172,11 @@ enum Command {
     /// Hands this checkout's session to another agent (H4): freezes its
     /// guide under a receipt the first session of that agent started in
     /// this checkout picks up, and denies every tool call of the session
-    /// from then on, in this checkout (only `agentops handoff --cancel`
-    /// runs). The session defaults to
-    /// the one the hooks last saw here. `--cancel` undoes a handoff the
-    /// other agent hasn't picked up yet.
+    /// from then on, in this checkout (only the Bash command `agentops
+    /// handoff --cancel` runs). The deny needs the AgentOps server: on a
+    /// network error, a timeout or an error reply, tool calls go through.
+    /// The session defaults to the one the hooks last saw here.
+    /// `--cancel` undoes a handoff the other agent hasn't picked up yet.
     Handoff {
         #[arg(long, default_value = ".")]
         path: PathBuf,

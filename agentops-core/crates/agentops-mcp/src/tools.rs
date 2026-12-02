@@ -207,7 +207,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "hand_off_session",
-            description: "Hands this session's work to another agent (H4): freezes the session guide, adds the rejected approaches, constraints and blockers when an LLM key is set, and returns a receipt (receipt_id, content_hash) the incoming agent presents at its session start. From then on every tool call in this session is denied (except the Bash command `agentops handoff --cancel`, in the checkout that holds the receipt) and nothing more is recorded, so the task has one writer; its session end still runs. Refused if the session is already handed off or has no recorded activity. to_agent and from_agent are claude-code or codex; from_agent defaults to this client.",
+            description: "Hands this session's work to another agent (H4): freezes the session guide, adds the rejected approaches, constraints and blockers when an LLM key is set, and returns a receipt (receipt_id, content_hash) the incoming agent presents at its session start. From then on the session is denied, so the task has one writer: in the checkout that handed off, the hook denies every tool call of the session, AgentOps MCP tools included, except the Bash command `agentops handoff --cancel`; elsewhere, AgentOps write tools called with this session's id are denied. Its session end still runs. Refused if the session is already handed off or has no recorded activity. to_agent and from_agent are claude-code or codex; from_agent defaults to this client.",
             access: AccessMode::Full,
             annotations: ToolAnnotations { read_only_hint: false, destructive_hint: false, idempotent_hint: false, open_world_hint: false },
             input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "session_id": { "type": "string" }, "to_agent": { "type": "string", "enum": ["claude-code", "codex"] }, "from_agent": { "type": "string", "enum": ["claude-code", "codex"] }, "reason": { "type": "string" } }, "required": ["path", "session_id", "to_agent"] }),
@@ -383,11 +383,13 @@ pub fn call_tool(mode: AccessMode, name: &str, args: &Value) -> Result<CallToolR
     if mode == AccessMode::Advisor && spec.access == AccessMode::Full {
         return Ok(CallToolResult::error(format!("tool '{name}' requires Full access mode")));
     }
-    // A session that handed its task off (H4) can't write; ending it,
-    // reporting its usage and handing off again stay open.
+    // A session that handed its task off (H4): its write tools are denied
+    // when the call carries its session_id. A call without one can't be
+    // tied to it, so this layer only backs up the hook (doc 07). Ending
+    // it, reporting its usage and handing off again stay open.
     if !spec.annotations.read_only_hint && !["end_session", "report_usage", "hand_off_session"].contains(&name) {
         if let (Some(session), Ok((store, repo))) = (get_str(args, "session_id"), repo_context(args)) {
-            if let Some(reason) = crate::handoff::refusal(store.as_ref(), &repo, session).map_err(|e| format!("{e:#}"))? {
+            if let Some(reason) = crate::handoff::refusal(store.as_ref(), &repo, session, crate::handoff::Layer::Mcp).map_err(|e| format!("{e:#}"))? {
                 return Ok(CallToolResult::error(reason));
             }
         }
@@ -1835,12 +1837,20 @@ mod tests {
         assert!(!handed.is_error, "{}", text(handed));
 
         let refused = call_tool(AccessMode::Full, "add_note", &json!({ "path": path, "title": "Late note", "body": "x", "note_type": "gotcha", "session_id": "s1" })).unwrap();
-        assert!(refused.is_error && text(refused).contains("Every tool call here is denied"));
+        let (refused_is_error, refused) = (refused.is_error, text(refused));
+        assert!(refused_is_error && refused.contains("AgentOps write tools called with this session's id are denied"), "{refused}");
         let ended = call_tool(AccessMode::Full, "end_session", &json!({ "path": path, "session_id": "s1" })).unwrap();
-        assert!(!text(ended).contains("Every tool call here is denied"), "session end still runs");
+        assert!(!text(ended).contains("are denied"), "session end still runs");
+        // A write tool that takes no session_id can't be tied to the
+        // session: the documented gap the hook covers in this checkout.
+        let (store, repo) = repo_context(&json!({ "path": path })).unwrap();
+        let note = store.nodes_by_kind(&repo, NodeKind::Decision).unwrap().remove(0).id;
+        let unscoped = call_tool(AccessMode::Full, "set_memory_scope", &json!({ "path": path, "id": note, "applies_to": ["box"] })).unwrap();
+        assert!(!unscoped.is_error, "{}", text(unscoped));
+        let description = list_tools(AccessMode::Full).into_iter().find(|t| t.name == "hand_off_session").unwrap().description;
+        assert!(description.contains(crate::hooks::CANCEL_COMMAND), "the static description names the one exempt command");
         assert!(call_tool(AccessMode::Full, "get_session", &json!({ "path": path, "session_id": "s1" })).map(text).unwrap().contains("handed off to codex (pending)"));
 
-        let (store, repo) = repo_context(&json!({ "path": path })).unwrap();
         let receipt = store.handoffs(&repo, Some("s1")).unwrap().remove(0);
         crate::handoff::receive(store.as_ref(), &repo, "s2", "codex", receipt.receipt_id, &receipt.content_hash).unwrap();
         assert!(call_tool(AccessMode::Full, "get_session", &json!({ "path": path, "session_id": "s2" })).map(text).unwrap().contains("received from claude-code session s1"));

@@ -14,6 +14,10 @@ use serde_json::{json, Value};
 use crate::recall_eval::remote_send_within;
 use crate::remote_marker::read_remote_marker;
 
+/// What the deny depends on: the hook asks the server, and a hook that
+/// can't get an answer lets the call through (`hook_capture`).
+pub(crate) const FAIL_OPEN: &str = "The deny needs the AgentOps server: on a network error, a timeout (3 s) or an error reply, tool calls go through. It's a coordination lock, not a security boundary.";
+
 /// One handoff makes at most one LLM call.
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -128,8 +132,9 @@ pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, from: Op
         eprintln!("Warning: no LLM filled rejected approaches, constraints and blockers; the guide says so.");
     }
     eprintln!("Receipt {} ({}). The first {to} session started in this checkout takes it.", pending.receipt_id, &pending.content_hash[..12]);
-    eprintln!("From now on every tool call in session {} is denied, in this checkout only (not a worktree or second clone).", pending.from_session);
-    eprintln!("`{}` undoes it until then; after {} hours untaken, it lapses.", agentops_mcp::hooks::CANCEL_COMMAND, agentops_graph::HANDOFF_TTL_HOURS);
+    eprintln!("From now on every tool call of session {} is denied in this checkout (not a worktree or second clone), except `{}`.", pending.from_session, agentops_mcp::hooks::CANCEL_COMMAND);
+    eprintln!("That command undoes it until then; untaken, it lapses after {} hours.", agentops_graph::HANDOFF_TTL_HOURS);
+    eprintln!("{FAIL_OPEN}");
     Ok(())
 }
 

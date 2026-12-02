@@ -474,7 +474,7 @@ pub(crate) mod tests {
         r.wrote("s", &[b]);
         r.store.record_session_event(&r.repo, "s", "UserPromptSubmit", "fix the pool", None, "user_intent").unwrap();
         crate::handoff::hand_off(r.store.as_ref(), &r.repo, "s", "claude-code", "codex", None, None).unwrap();
-        assert!(crate::handoff::refusal(r.store.as_ref(), &r.repo, "s").unwrap().is_some(), "the session is handed off");
+        assert!(crate::handoff::refusal(r.store.as_ref(), &r.repo, "s", crate::handoff::Layer::Hook).unwrap().is_some(), "the session is handed off");
 
         let url = mock_llm(vec![(MERGED, 900, 100)]);
         let reply = run_for_session(r.dir.path(), None, r.store.as_ref(), &r.repo, "s", Some(&config(&url))).unwrap();
