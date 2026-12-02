@@ -1655,6 +1655,7 @@ mod tests {
             ("Bash", "grep \"agentops handoff\" x && sed -i 's/a/b/' src/a.rs"),
             ("Bash", "agentops handoff --cancel =(touch x)"),
             ("Bash", "agentops handoff --cancel; rm x"),
+            ("Bash", ""),
             ("Bash", "# agentops handoff --cancel"),
             ("Bash", "FOO=1 agentops handoff --cancel"),
             ("Bash", "/usr/local/bin/agentops handoff --cancel"),
@@ -1664,6 +1665,8 @@ mod tests {
             let out = handle(&store, "r", "pretooluse", &json!({ "session_id": "s1", "tool_name": tool, "tool_input": { "command": command } })).unwrap();
             assert_eq!(out.map(|o| o["hookSpecificOutput"]["permissionDecision"].clone()), Some(json!("deny")), "{tool} {command:?} must be denied");
         }
+        let no_command = handle(&store, "r", "pretooluse", &json!({ "session_id": "s1", "tool_name": "Bash", "tool_input": {} })).unwrap();
+        assert_eq!(no_command.map(|o| o["hookSpecificOutput"]["permissionDecision"].clone()), Some(json!("deny")), "a Bash call with no command is denied");
         assert!(handle(&store, "r", "posttooluse", &json!({ "session_id": "s1", "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs" }, "tool_response": {} })).unwrap().is_none());
         let told = handle(&store, "r", "userpromptsubmit", &json!({ "session_id": "s1", "prompt": "keep going" })).unwrap().unwrap();
         assert!(told["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("handed its task to codex (receipt") && told.to_string().contains("Every tool call of this session is denied in this checkout"), "{told}");

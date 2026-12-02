@@ -478,6 +478,12 @@ mod tests {
         let denied = process("pretooluse", false, &edit("sess-1")).unwrap().unwrap();
         assert_eq!(denied["hookSpecificOutput"]["permissionDecision"], json!("deny"), "{denied}");
         assert!(process("pretooluse", false, &edit("sess-9")).unwrap().is_none(), "another session isn't touched");
+        // Through the client filter too (gotcha 518878): only the exact
+        // cancel command passes.
+        let bash = |command: &str| payload(dir.path(), json!({ "tool_name": "Bash", "tool_input": { "command": command } }));
+        assert!(process("pretooluse", false, &bash(agentops_mcp::hooks::CANCEL_COMMAND)).unwrap().is_none(), "the cancel runs");
+        let chained = process("pretooluse", false, &bash("grep 'agentops handoff' README.md && touch x")).unwrap().unwrap();
+        assert_eq!(chained["hookSpecificOutput"]["permissionDecision"], json!("deny"), "{chained}");
         crate::handoff_cmd::run(dir.path(), None, None, None, None, true).unwrap();
         assert!(process("pretooluse", false, &edit("sess-1")).unwrap().is_none(), "cancelled: the edit passes again");
     }

@@ -62,8 +62,10 @@ fn handed_off_path(path: &Path) -> PathBuf {
     path.join(".context").join("agentops-handed-off.json")
 }
 
+/// A list that exists but doesn't parse counts every session as listed:
+/// forwarding a call costs a round trip, missing a deny costs the lock.
 pub(crate) fn is_handed_off(path: &Path, session: &str) -> bool {
-    std::fs::read_to_string(handed_off_path(path)).ok().and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok()).is_some_and(|l| l.iter().any(|s| s == session))
+    std::fs::read_to_string(handed_off_path(path)).ok().is_some_and(|s| serde_json::from_str::<Vec<String>>(&s).map_or(true, |l| l.iter().any(|s| s == session)))
 }
 
 pub(crate) fn mark_handed_off(path: &Path, session: &str, handed_off: bool) -> Result<()> {
@@ -114,7 +116,7 @@ pub(crate) fn write_pending(path: &Path, pending: &PendingReceipt) -> Result<()>
 pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, from: Option<&str>, reason: Option<&str>, cancel: bool) -> Result<()> {
     let marker = read_remote_marker(path);
     if cancel {
-        let pending = read_pending(path).with_context(|| format!("No pending receipt in {}: no handoff was made from this checkout, or the receiving session already took it (get_session on the handed-off session shows which).", pending_path(path).display()))?;
+        let pending = read_pending(path).with_context(|| format!("No pending receipt in {}: no handoff was made from this checkout, or the receiving session already took it; a refused session can't look, so check from the receiving session or another one.", pending_path(path).display()))?;
         let reply: agentops_mcp::handoff::CancelReply = match &marker {
             Some(m) => serde_json::from_value(remote_send_within(m, &format!("sessions/handoff/{}/cancel", pending.receipt_id), Some(&json!({})), TIMEOUT)?).context("reading the cancel reply")?,
             None => agentops_mcp::handoff::cancel(agentops_mcp::open_store(path)?.as_ref(), &agentops_mcp::repo_name(path), pending.receipt_id)?,
@@ -210,5 +212,17 @@ mod tests {
         let store = agentops_mcp::open_store(dir.path()).unwrap();
         assert_eq!(store.open_handoff_from(&repo, "s9").unwrap().map(|h| h.from_agent), Some("codex".to_string()));
         assert!(agentops_mcp::open_store(dir.path()).unwrap().open_handoff_from(&repo, "s1").unwrap().is_none());
+
+        // A receipt taken while its pending file stayed (no hook ran here):
+        // cancel reports the taker, drops the file and keeps s9 listed.
+        let pending = read_pending(dir.path()).unwrap();
+        agentops_mcp::handoff::receive(store.as_ref(), &repo, "s10", "claude-code", pending.receipt_id, &pending.content_hash).unwrap();
+        drop(store);
+        run(dir.path(), None, None, None, None, true).unwrap();
+        assert!(read_pending(dir.path()).is_none(), "the local receipt is done either way");
+        assert!(is_handed_off(dir.path(), "s9"), "still denied, so still listed");
+
+        std::fs::write(handed_off_path(dir.path()), "not json").unwrap();
+        assert!(is_handed_off(dir.path(), "anyone"), "an unreadable list forwards every call");
     }
 }

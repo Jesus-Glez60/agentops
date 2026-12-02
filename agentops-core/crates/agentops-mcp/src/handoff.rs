@@ -361,6 +361,11 @@ mod tests {
         let c = cancel(&store, "r", 999_999).unwrap();
         assert_eq!((c.outcome, c.from_session), (CancelOutcome::Unknown, None));
         assert_eq!(serde_json::to_value(cancel(&store, "r", taken.receipt_id).unwrap()).unwrap()["state"], serde_json::json!("bound"), "the route's body carries state");
+        // The CLI parses the route's body back: every state round-trips.
+        for outcome in [CancelOutcome::Cancelled, CancelOutcome::Expired, CancelOutcome::Bound { to_session: "s4".into() }, CancelOutcome::Unknown] {
+            let reply = CancelReply { receipt_id: 7, outcome, from_session: Some("s1".into()), still_refused: Some("denied".into()) };
+            assert_eq!(serde_json::from_value::<CancelReply>(serde_json::to_value(&reply).unwrap()).unwrap(), reply);
+        }
     }
 
     #[test]

@@ -1188,9 +1188,10 @@ pub(crate) async fn handoff_json(State(state): State<AppState>, user: Option<axu
 }
 
 /// `POST /repos/{id}/sessions/handoff/{receipt_id}/cancel` -- cancels an
-/// unbound handoff (H4), so the outgoing session can write again. Always
-/// 200 with the receipt's state (`cancelled`, `expired`, `bound`,
-/// `unknown`) and `still_refused`, so the CLI can clear its local receipt.
+/// unbound handoff (H4), so the outgoing session can work again. 200 for
+/// any receipt id, with the receipt's state (`cancelled`, `expired`,
+/// `bound`, `unknown`) and `still_refused`, so the CLI can clear its local
+/// receipt; auth, tenant and store errors keep their own status.
 pub(crate) async fn cancel_handoff_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, receipt_id)): AxumPath<(String, i64)>, Query(q): Query<TenantQuery>) -> (StatusCode, Json<Value>) {
     let tenant = match tenant_and_capability(&state, &user, q.tenant.as_deref()).await {
         Ok(t) => t,
