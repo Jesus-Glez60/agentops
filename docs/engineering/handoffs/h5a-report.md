@@ -98,9 +98,22 @@ The answer comes from this Mac's own history and the agents' docs. No limit was 
 - **Process identity:** dropped (574010). The router owns its agents' processes.
 - **Re-deferred to H5b:** recording `from_agent` per session; pruning; the layer per checkout; a `--cancel` server fallback; atomic local files.
 
-**Gates:** full Rust suite 1468/0 at this commit. The prompt and work evals query the deployed server, so they run after the push, with the live smoke.
+**Gates:**
+- Full Rust suite: 1468/0 at `8dc68e5`, which deployed at 02:45 UTC.
+- Prompt eval at `8dc68e5`: 14/20, MRR 0.417 (from 0.427, no hit lost), p50 163 ms, p95 318 ms over 200 runs (`.context/h5a/recall-eval-repeat10.txt`). The p95 is up from about 185 ms in one run right after a deploy. **Unverified:** whether that is warm-up or regression. The MRR drift fits the new notes competing for ranks, as in H4. **Unverified.**
+- Work eval: 4/20 ×3, the re-baselined gate (`work-recall-eval-{1..3}.txt`).
 
-**Unverified until the live smoke:**
-- the real stream at a `rejected` status;
-- `codex exec resume` with `--sandbox` before `resume`, end to end;
-- a real bind of a Codex `thread.started` id.
+**Live smoke** (`.context/h5a/smoke-{1,2}.err`), each fix needed to get it through committed as `9e541e8`:
+1. **The first runs never handed off.** One finished in a single turn, and the router checks DONE before the rehearsal threshold. The next one had a reading with no utilization: an `allowed` event carries only per-window figures (five_hour 0.64, seven_day 0.71). A reading now falls back to the fullest window, and there's a fixture for it.
+2. **Codex then refused:** "The 'gpt-5.5' model is not supported when using Codex with a ChatGPT account". That is `~/.codex/config.toml`'s default. `--codex-model` now passes `-m`.
+3. **The full run:** `agentops route --task "<two steps>" --agent claude-code --handoff-at 0.0 --codex-model gpt-5.6-terra`.
+   - Turn 1: Claude Code, at 71%.
+   - Handoff with receipt 584174, trigger `manual`.
+   - Turn 2: Codex, which bound the receipt at `thread.started` (session `01a239ce…`).
+   - Turn 3: `codex exec --sandbox … -m … resume <id>`, which wrote the file and replied DONE. Exit 0.
+   - `GET …/sessions/b02b4657…/handoff` on the live server returns `to_session` = that Codex session and `trigger: manual`.
+4. **Codex alone:** `--agent codex`, one turn, the file written, exit 0.
+
+Receipts 584172 (bound to the Codex session that refused its model) and 584174 remain, as test data.
+
+**Still unverified:** a real `status: rejected` stream. That's row 9, in H5b.
