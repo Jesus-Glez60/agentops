@@ -28,6 +28,7 @@ pub(crate) struct Options {
     pub(crate) handoff_at: Option<f64>,
     pub(crate) permission_mode: String,
     pub(crate) sandbox: String,
+    pub(crate) codex_model: Option<String>,
     pub(crate) turn_timeout: String,
 }
 
@@ -42,7 +43,7 @@ pub(crate) fn run(o: Options) -> Result<i32> {
     let on_reset = resolve_on_reset(o.on_reset.as_deref(), repo_setting.as_deref(), global_setting.as_deref())?;
     let interrupted = on_ctrl_c();
     let settings = Settings { max_turns: o.max_turns, switch_threshold: parse_duration(&o.switch_threshold)?.as_secs() as i64, on_reset, handoff_at: o.handoff_at };
-    let mut drivers = Drivers { root: root.clone(), claude: "claude".into(), codex: "codex".into(), permission_mode: o.permission_mode, sandbox: o.sandbox, turn_timeout: parse_duration(&o.turn_timeout)?, interrupted: interrupted.clone() };
+    let mut drivers = Drivers { root: root.clone(), claude: "claude".into(), codex: "codex".into(), permission_mode: o.permission_mode, sandbox: o.sandbox, codex_model: o.codex_model, turn_timeout: parse_duration(&o.turn_timeout)?, interrupted: interrupted.clone() };
     let mut handoffs = RealHandoffs { path: root };
     let mut clock = SystemClock { interrupted };
     let mut terminal = Terminal;

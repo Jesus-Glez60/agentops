@@ -26,6 +26,8 @@ pub(crate) struct Drivers {
     pub(crate) codex: PathBuf,
     pub(crate) permission_mode: String,
     pub(crate) sandbox: String,
+    /// Codex's `-m`; else its config's model.
+    pub(crate) codex_model: Option<String>,
     pub(crate) turn_timeout: Duration,
     /// Set by Ctrl-C: the running turn is stopped.
     pub(crate) interrupted: Arc<AtomicBool>,
@@ -42,9 +44,12 @@ pub(crate) fn claude_args(session: &Session, prompt: &str, permission_mode: &str
     args
 }
 
-/// `--sandbox` goes before `resume`: Codex reads it there.
-pub(crate) fn codex_args(session: &Session, prompt: &str, sandbox: &str) -> Vec<String> {
+/// `--sandbox` and `-m` go before `resume`: Codex reads them there.
+pub(crate) fn codex_args(session: &Session, prompt: &str, sandbox: &str, model: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = vec!["exec".into(), "--sandbox".into(), sandbox.into()];
+    if let Some(m) = model {
+        args.extend(["-m".into(), m.into()]);
+    }
     if let Session::Resume(id) = session {
         args.extend(["resume".into(), id.clone()]);
     }
@@ -103,7 +108,8 @@ impl ClaudeStream {
 
 /// `rate_limit_info` to a reading: `blocked_until` is the latest reset of
 /// the windows that refused (or the event's own, when it refused with no
-/// per-window detail).
+/// per-window detail). The top-level `utilization` comes only with a
+/// warning or refusal; otherwise it's the fullest window's.
 pub(crate) fn claude_reading(info: &Value) -> Reading {
     let status = info["status"].as_str().unwrap_or_default().to_string();
     let windows = info["unifiedWindows"].as_object();
@@ -111,7 +117,8 @@ pub(crate) fn claude_reading(info: &Value) -> Reading {
     if blocked_until.is_none() && status == "rejected" {
         blocked_until = info["resetsAt"].as_i64();
     }
-    Reading { utilization: info["utilization"].as_f64(), status, blocked_until }
+    let fullest = windows.into_iter().flatten().filter_map(|(_, w)| w["utilization"].as_f64()).reduce(f64::max);
+    Reading { utilization: info["utilization"].as_f64().or(fullest), status, blocked_until }
 }
 
 /// Folds `codex exec --json` lines into a turn's outcome.
@@ -143,7 +150,7 @@ impl AgentDriver for Drivers {
     fn run_turn(&mut self, agent: Agent, session: &Session, prompt: &str, on_session: &mut dyn FnMut(&str) -> Result<()>) -> Result<TurnOutcome> {
         let (program, args) = match agent {
             Agent::ClaudeCode => (&self.claude, claude_args(session, prompt, &self.permission_mode)),
-            Agent::Codex => (&self.codex, codex_args(session, prompt, &self.sandbox)),
+            Agent::Codex => (&self.codex, codex_args(session, prompt, &self.sandbox, self.codex_model.as_deref())),
         };
         if self.interrupted.load(Ordering::SeqCst) {
             return Err(Interrupted.into());
@@ -246,6 +253,14 @@ mod tests {
     }
 
     #[test]
+    fn an_allowed_reading_takes_the_fullest_windows_utilization() {
+        let mut s = ClaudeStream::default();
+        fixture("claude-allowed.jsonl").iter().for_each(|v| s.line(v));
+        let r = s.finish().reading.unwrap();
+        assert_eq!((r.status.as_str(), r.utilization, r.blocked_until), ("allowed", Some(0.71), None));
+    }
+
+    #[test]
     fn a_claude_limit_reads_as_rejected_until_the_latest_refusing_window_resets() {
         let mut s = ClaudeStream::default();
         fixture("claude-limit.jsonl").iter().for_each(|v| s.line(v));
@@ -271,7 +286,8 @@ mod tests {
     fn the_args_resume_by_id_and_put_codexs_sandbox_before_resume() {
         assert_eq!(claude_args(&Session::New(Some("u".into())), "p", "acceptEdits")[6..], ["--session-id", "u", "--", "p"]);
         assert_eq!(claude_args(&Session::Resume("u".into()), "p", "acceptEdits")[6..], ["--resume", "u", "--", "p"]);
-        assert_eq!(codex_args(&Session::Resume("t".into()), "p", "workspace-write"), ["exec", "--sandbox", "workspace-write", "resume", "t", "--json", "--", "p"]);
+        assert_eq!(codex_args(&Session::Resume("t".into()), "p", "workspace-write", None), ["exec", "--sandbox", "workspace-write", "resume", "t", "--json", "--", "p"]);
+        assert_eq!(codex_args(&Session::New(None), "p", "workspace-write", Some("m1"))[3..5], ["-m", "m1"]);
     }
 
     /// A turn past its timeout is stopped with its whole process group: the
@@ -283,7 +299,7 @@ mod tests {
         let pidfile = dir.path().join("tool.pid");
         std::fs::write(&script, format!("#!/bin/sh\nsleep 300 &\necho $! > {}\nwait\n", pidfile.display())).unwrap();
         std::process::Command::new("chmod").args(["+x", script.to_str().unwrap()]).status().unwrap();
-        let mut d = Drivers { root: dir.path().to_path_buf(), claude: script.clone(), codex: script, permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), turn_timeout: Duration::from_secs(2), interrupted: Arc::default() };
+        let mut d = Drivers { root: dir.path().to_path_buf(), claude: script.clone(), codex: script, permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), codex_model: None, turn_timeout: Duration::from_secs(2), interrupted: Arc::default() };
         let err = d.run_turn(Agent::Codex, &Session::New(None), "go", &mut |_: &str| Ok(())).unwrap_err().to_string();
         assert!(err.contains("timed out"), "{err}");
         let tool = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
@@ -304,7 +320,7 @@ mod tests {
     #[test]
     fn an_interrupt_stops_the_turn() {
         let interrupted: Arc<AtomicBool> = Arc::default();
-        let mut d = Drivers { root: ".".into(), claude: "sleep".into(), codex: "sleep".into(), permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), turn_timeout: Duration::from_secs(60), interrupted: interrupted.clone() };
+        let mut d = Drivers { root: ".".into(), claude: "sleep".into(), codex: "sleep".into(), permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), codex_model: None, turn_timeout: Duration::from_secs(60), interrupted: interrupted.clone() };
         interrupted.store(true, Ordering::SeqCst);
         let err = d.run_turn(Agent::Codex, &Session::New(None), "go", &mut |_: &str| Ok(())).unwrap_err();
         assert!(err.downcast_ref::<Interrupted>().is_some(), "{err}");
@@ -319,7 +335,7 @@ mod tests {
         std::process::Command::new("chmod").args(["+x", script.to_str().unwrap()]).status().unwrap();
         let root = tempfile::tempdir().unwrap();
         let want = root.path().canonicalize().unwrap().to_string_lossy().to_string();
-        let mut d = Drivers { root: root.path().to_path_buf(), claude: script.clone(), codex: script, permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), turn_timeout: Duration::from_secs(20), interrupted: Arc::default() };
+        let mut d = Drivers { root: root.path().to_path_buf(), claude: script.clone(), codex: script, permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), codex_model: None, turn_timeout: Duration::from_secs(20), interrupted: Arc::default() };
         for agent in [Agent::ClaudeCode, Agent::Codex] {
             let mut seen = Vec::new();
             let o = d.run_turn(agent, &Session::New(None), "go", &mut |id: &str| {

@@ -334,6 +334,11 @@ impl Router<'_> {
                 return Exit::Stopped;
             }
             session = Session::Resume(outcome.session_id.clone());
+            let usage = match &outcome.reading {
+                Some(r) => format!("{} {}", r.status, r.utilization.map(|u| format!("{:.0}%", u * 100.0)).unwrap_or_else(|| "(no utilization)".into())),
+                None => "no usage reading".into(),
+            };
+            self.notifier.notify(&format!("turn {turns}: {} session {} ({usage})", active.as_str(), outcome.session_id));
             if let Some(r) = outcome.reading.as_ref().filter(|r| r.status == "allowed_warning") {
                 self.notifier.notify(&format!("{} usage warning ({:.0}%)", active.as_str(), r.utilization.unwrap_or_default() * 100.0));
             }

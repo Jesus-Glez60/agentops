@@ -220,6 +220,9 @@ enum Command {
         permission_mode: String,
         #[arg(long, default_value = "workspace-write")]
         sandbox: String,
+        /// Codex's model (`codex exec -m`); else its config's.
+        #[arg(long)]
+        codex_model: Option<String>,
         #[arg(long, default_value = "30m")]
         turn_timeout: String,
         /// Rehearsal: hand off once usage reaches this fraction.
@@ -967,8 +970,8 @@ fn main() -> Result<()> {
         Command::WorkRecallEval { path, remote, embed, cases, baseline, repeat, sizing, replay, min_score, sources, sample, client_host } => work_recall_eval::run(&path, work_recall_eval::Options { remote, embed, cases: cases.as_deref(), baseline, repeat, sizing, replay: &replay, min_score, sources: sources.as_deref(), sample, client_host: client_host.as_deref() }),
         Command::Consolidate { path, session, all, dry_run, generate } => consolidate_cmd::run(&path, session.as_deref(), all, dry_run, &generate),
         Command::Handoff { path, to, session, from, reason, cancel } => handoff_cmd::run(&path, to.as_deref(), session.as_deref(), from.as_deref(), reason.as_deref(), cancel),
-        Command::Route { path, task, agent, max_turns, switch_threshold, on_reset, permission_mode, sandbox, turn_timeout, handoff_at } => {
-            let code = router::cmd::run(router::cmd::Options { path, task, agent, max_turns, switch_threshold, on_reset, handoff_at, permission_mode, sandbox, turn_timeout })?;
+        Command::Route { path, task, agent, max_turns, switch_threshold, on_reset, permission_mode, sandbox, codex_model, turn_timeout, handoff_at } => {
+            let code = router::cmd::run(router::cmd::Options { path, task, agent, max_turns, switch_threshold, on_reset, handoff_at, permission_mode, sandbox, codex_model, turn_timeout })?;
             std::process::exit(code)
         }
         Command::RecallStats { path, remote, since, by_writer } => recall_eval::stats(&path, remote, since.as_deref(), by_writer),
