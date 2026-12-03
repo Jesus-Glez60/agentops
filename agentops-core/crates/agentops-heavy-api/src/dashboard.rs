@@ -1162,6 +1162,10 @@ pub(crate) struct HandoffBody {
     from_agent: Option<String>,
     #[serde(default)]
     reason: Option<String>,
+    /// Why (H5a): `manual` unless the router says `quota` or `billing`. An
+    /// unknown value is rejected by the JSON extractor.
+    #[serde(default)]
+    trigger: agentops_graph::HandoffTrigger,
 }
 
 /// `POST /repos/{id}/sessions/handoff` -- hands a session to another agent
@@ -1180,7 +1184,7 @@ pub(crate) async fn handoff_json(State(state): State<AppState>, user: Option<axu
     let result = tokio::task::spawn_blocking(move || {
         with_connection(&state, &tenant, &id, |_, _, store, repo| {
             let from = body.from_agent.as_deref().unwrap_or(agentops_mcp::hooks::CLAUDE_CODE_AGENT);
-            Ok(serde_json::to_value(agentops_mcp::handoff::hand_off(store, repo, &body.session_id, from, &body.to_agent, body.reason.as_deref(), config.as_ref())?)?)
+            Ok(serde_json::to_value(agentops_mcp::handoff::hand_off_as(store, repo, &body.session_id, from, &body.to_agent, body.reason.as_deref(), config.as_ref(), body.trigger)?)?)
         })
     })
     .await;
@@ -1873,7 +1877,10 @@ mod tests {
         assert_eq!((status, &body["state"], &body["still_refused"]), (axum::http::StatusCode::OK, &json!("cancelled"), &Value::Null), "a second cancel is still 200 with the state: {body:?}");
         let (status, body) = post("sessions/handoff/999999/cancel", json!({})).await;
         assert_eq!((status, &body["state"]), (axum::http::StatusCode::OK, &json!("unknown")), "{body:?}");
-        let (status, again) = post("sessions/handoff", json!({ "session_id": "s1", "to_agent": "codex" })).await;
+        // The JSON extractor refuses an unknown trigger with a plain-text body.
+        let bad = Request::builder().method("POST").uri(format!("/repos/{connection_id}/sessions/handoff")).header("authorization", format!("Bearer {token}")).header("content-type", "application/json").body(Body::from(json!({ "session_id": "s1", "to_agent": "codex", "trigger": "weather" }).to_string())).unwrap();
+        assert!(app.clone().oneshot(bad).await.unwrap().status().is_client_error(), "an unknown trigger is refused");
+        let (status, again) = post("sessions/handoff", json!({ "session_id": "s1", "to_agent": "codex", "trigger": "quota" })).await;
         assert_eq!(status, axum::http::StatusCode::OK, "after a cancel the session can hand off again");
         let (status, body) = post("sessions/handoff", json!({ "session_id": "s1", "to_agent": "gemini" })).await;
         assert!(status.is_server_error() && body["error"].as_str().unwrap().contains("unknown agent"), "{body:?}");

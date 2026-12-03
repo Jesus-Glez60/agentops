@@ -822,6 +822,38 @@ pub struct Handoff {
     /// refuses the outgoing session and can't be bound. Computed by the
     /// store; ignored by `record_handoff`.
     pub expired: bool,
+    /// Why the session was handed off, so the router (H5a) can branch on it.
+    pub trigger: HandoffTrigger,
+}
+
+/// Why a handoff happened (H5a). `Manual` is a person or agent asking; the
+/// router records `Quota` or `Billing` when an agent hit that limit. Stored
+/// as TEXT; a row from before the column reads as `Manual`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffTrigger {
+    #[default]
+    Manual,
+    Quota,
+    Billing,
+}
+
+impl HandoffTrigger {
+    pub fn as_db_str(&self) -> &'static str {
+        match self {
+            HandoffTrigger::Manual => "manual",
+            HandoffTrigger::Quota => "quota",
+            HandoffTrigger::Billing => "billing",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Self {
+        match s {
+            "quota" => HandoffTrigger::Quota,
+            "billing" => HandoffTrigger::Billing,
+            _ => HandoffTrigger::Manual,
+        }
+    }
 }
 
 /// How long an unbound handoff waits for its incoming session.

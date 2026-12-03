@@ -3033,8 +3033,8 @@ mod tests {
         src.record_not_worth(&repo, &format!("d{a}-{c}"), "stale").unwrap();
         src.record_not_worth(&repo, &format!("m{a}-999999"), "d2").unwrap();
         let guide = src.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.clone(), path: Some("handoff:s1".into()), name: Some("handoff".into()), container: None, start_line: None, end_line: None, content: Some("guide".into()) }).unwrap();
-        let handoff = |receipt_id: i64| agentops_graph::Handoff { receipt_id, from_session: "s1".into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: Some("quota".into()), llm_fields: true, created_at: String::new(), cancelled: false, expired: false };
-        src.record_handoff(&repo, &handoff(guide)).unwrap();
+        let handoff = |receipt_id: i64| agentops_graph::Handoff { receipt_id, from_session: "s1".into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: Some("quota".into()), llm_fields: true, created_at: String::new(), cancelled: false, expired: false, trigger: Default::default() };
+        src.record_handoff(&repo, &agentops_graph::Handoff { trigger: agentops_graph::HandoffTrigger::Quota, ..handoff(guide) }).unwrap();
         src.bind_handoff(&repo, guide, "s2").unwrap();
         src.record_handoff(&repo, &agentops_graph::Handoff { from_session: "s3".into(), ..handoff(999_999) }).unwrap();
         let lapsed = src.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.clone(), path: Some("handoff:s4".into()), name: Some("handoff".into()), container: None, start_line: None, end_line: None, content: Some("old guide".into()) }).unwrap();
@@ -3054,6 +3054,7 @@ mod tests {
             vec![(node_at("handoff:s4"), None, true, true), (node_at("handoff:s1"), Some("s2"), true, false)],
             "remapped, still bound, an old one still expired; the unmapped one skipped"
         );
+        assert_eq!(handoffs.iter().map(|h| h.trigger).collect::<Vec<_>>(), vec![agentops_graph::HandoffTrigger::Manual, agentops_graph::HandoffTrigger::Quota], "the trigger is copied");
         assert_eq!((na.memory_class, na.class_until.as_deref()), (MemoryClass::Temporal, Some("2026-12-31")));
         assert_eq!(nb.applies_to, Some(vec!["build-box".to_string()]));
         assert_eq!((&na.provenance, &nb.provenance), (&written_by, &agentops_graph::Provenance::default()));

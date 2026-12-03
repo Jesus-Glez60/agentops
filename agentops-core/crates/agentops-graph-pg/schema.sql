@@ -433,7 +433,18 @@ CREATE TABLE IF NOT EXISTS session_handoffs (
     llm_fields   BOOLEAN NOT NULL DEFAULT false,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     cancelled_at TIMESTAMPTZ,
+    "trigger"    TEXT,
     PRIMARY KEY (repo, receipt_id)
 );
+-- H5a: an older table gains "trigger" once. The check runs the ALTER only
+-- when the column is missing, so a replay takes no exclusive lock (gotcha
+-- 382829). NULL reads as manual.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'session_handoffs' AND column_name = 'trigger') THEN
+        ALTER TABLE session_handoffs ADD COLUMN "trigger" TEXT;
+    END IF;
+END
+$$;
 CREATE INDEX IF NOT EXISTS idx_session_handoffs_from ON session_handoffs(repo, from_session);
 CREATE INDEX IF NOT EXISTS idx_session_handoffs_to ON session_handoffs(repo, to_session);

@@ -369,11 +369,11 @@ fn handoff_open() -> String {
 }
 
 fn handoff_select() -> String {
-    format!("SELECT receipt_id, from_session, from_agent, to_agent, to_session, content_hash, reason, llm_fields, created_at::text, cancelled_at IS NOT NULL, (to_session IS NULL AND cancelled_at IS NULL AND NOT {}) FROM session_handoffs", handoff_live())
+    format!(r#"SELECT receipt_id, from_session, from_agent, to_agent, to_session, content_hash, reason, llm_fields, created_at::text, cancelled_at IS NOT NULL, (to_session IS NULL AND cancelled_at IS NULL AND NOT {}), COALESCE("trigger", 'manual') FROM session_handoffs"#, handoff_live())
 }
 
 fn row_to_handoff(r: &tokio_postgres::Row) -> agentops_graph::Handoff {
-    agentops_graph::Handoff { receipt_id: r.get(0), from_session: r.get(1), from_agent: r.get(2), to_agent: r.get(3), to_session: r.get(4), content_hash: r.get(5), reason: r.get(6), llm_fields: r.get(7), created_at: r.get(8), cancelled: r.get(9), expired: r.get(10) }
+    agentops_graph::Handoff { receipt_id: r.get(0), from_session: r.get(1), from_agent: r.get(2), to_agent: r.get(3), to_session: r.get(4), content_hash: r.get(5), reason: r.get(6), llm_fields: r.get(7), created_at: r.get(8), cancelled: r.get(9), expired: r.get(10), trigger: agentops_graph::HandoffTrigger::from_db_str(r.get::<_, &str>(11)) }
 }
 
 impl GraphStore for PostgresGraphStore {
@@ -1089,12 +1089,12 @@ impl GraphStore for PostgresGraphStore {
             txn.batch_execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED").await?;
             txn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1 || chr(31) || $2, 0))", &[&repo, &h.from_session]).await?;
             let sql = format!(
-                "INSERT INTO session_handoffs (repo, receipt_id, from_session, from_agent, to_agent, content_hash, reason, llm_fields, created_at, to_session, cancelled_at) \
-                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, COALESCE(NULLIF($9, '')::timestamptz, now()), $10, CASE WHEN $11 THEN now() END \
+                "INSERT INTO session_handoffs (repo, receipt_id, from_session, from_agent, to_agent, content_hash, reason, llm_fields, created_at, to_session, cancelled_at, \"trigger\") \
+                 SELECT $1, $2, $3, $4, $5, $6, $7, $8, COALESCE(NULLIF($9, '')::timestamptz, now()), $10, CASE WHEN $11 THEN now() END, $12 \
                  WHERE NOT EXISTS (SELECT 1 FROM session_handoffs WHERE repo = $1 AND from_session = $3 AND {})",
                 handoff_open()
             );
-            let inserted = txn.execute(&sql, &[&repo, &h.receipt_id, &h.from_session, &h.from_agent, &h.to_agent, &h.content_hash, &h.reason, &h.llm_fields, &h.created_at, &h.to_session, &h.cancelled]).await? == 1;
+            let inserted = txn.execute(&sql, &[&repo, &h.receipt_id, &h.from_session, &h.from_agent, &h.to_agent, &h.content_hash, &h.reason, &h.llm_fields, &h.created_at, &h.to_session, &h.cancelled, &h.trigger.as_db_str()]).await? == 1;
             txn.commit().await?;
             Ok(inserted)
         })
@@ -2239,7 +2239,7 @@ mod tests {
     fn handoffs_round_trip_on_postgres() {
         let store = require_store!();
         let repo = format!("pg-repo-handoffs-{}", std::process::id());
-        let h = |id: i64, from: &str| agentops_graph::Handoff { receipt_id: id, from_session: from.into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: None, llm_fields: true, created_at: String::new(), cancelled: false, expired: false };
+        let h = |id: i64, from: &str| agentops_graph::Handoff { receipt_id: id, from_session: from.into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: None, llm_fields: true, created_at: String::new(), cancelled: false, expired: false, trigger: Default::default() };
         store.record_handoff(&repo, &h(7, "s1")).unwrap();
         store.record_handoff(&repo, &h(8, "s3")).unwrap();
         let open = store.open_handoff_from(&repo, "s1").unwrap().map(|h| (h.receipt_id, h.llm_fields));
@@ -2264,12 +2264,17 @@ mod tests {
     fn a_session_has_one_open_handoff_on_postgres_even_under_concurrent_handoffs() {
         let (store, other) = (require_store!(), require_store!());
         let repo = format!("pg-repo-handoff-guard-{}", std::process::id());
-        let h = |id: i64, from: &str| agentops_graph::Handoff { receipt_id: id, from_session: from.into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: None, llm_fields: false, created_at: String::new(), cancelled: false, expired: false };
+        let h = |id: i64, from: &str| agentops_graph::Handoff { receipt_id: id, from_session: from.into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: None, llm_fields: false, created_at: String::new(), cancelled: false, expired: false, trigger: Default::default() };
         let sequential = (store.record_handoff(&repo, &h(1, "s1")).unwrap(), store.record_handoff(&repo, &h(2, "s1")).unwrap());
         store.rt.block_on(async { store.pool.get().await.unwrap().execute("UPDATE session_handoffs SET created_at = now() - interval '25 hours' WHERE repo = $1 AND receipt_id = 1", &[&repo]).await.unwrap() });
         let after_expiry = store.record_handoff(&repo, &h(3, "s1")).unwrap();
         let old = agentops_graph::Handoff { created_at: "2020-01-01 00:00:00+00".into(), ..h(4, "s4") };
         let copied = (store.record_handoff(&repo, &old).unwrap(), store.handoffs(&repo, Some("s4")).unwrap().iter().map(|h| h.expired).collect::<Vec<_>>());
+        store.record_handoff(&repo, &agentops_graph::Handoff { trigger: agentops_graph::HandoffTrigger::Quota, ..h(5, "s5") }).unwrap();
+        store.record_handoff(&repo, &h(6, "s6")).unwrap();
+        store.rt.block_on(async { store.pool.get().await.unwrap().execute(r#"UPDATE session_handoffs SET "trigger" = NULL WHERE repo = $1 AND receipt_id = 6"#, &[&repo]).await.unwrap() });
+        let first = |s: &str| store.handoffs(&repo, Some(s)).unwrap()[0].trigger;
+        let triggers = (first("s5"), first("s6"));
         // Both stores connect before the barrier; the threads then race the
         // check-and-insert for one session, 20 times.
         let mut winners = Vec::new();
@@ -2294,6 +2299,7 @@ mod tests {
         assert_eq!(sequential, (true, false), "a live one blocks a second");
         assert!(after_expiry, "an expired receipt doesn't block a new handoff");
         assert_eq!(copied, (true, vec![true]), "a given created_at is kept, so a copied old handoff stays expired");
+        assert_eq!(triggers, (agentops_graph::HandoffTrigger::Quota, agentops_graph::HandoffTrigger::Manual), "the trigger round trips, and NULL reads as manual");
         assert_eq!((winners.iter().filter(|&&w| w == 1).count(), rows), (20, 20), "exactly one of two concurrent handoffs wins, every round: {winners:?}");
     }
 

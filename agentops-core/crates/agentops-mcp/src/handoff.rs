@@ -41,8 +41,15 @@ pub struct HandedOff {
 /// Hands `from_session` to `to_agent`: freezes its guide, adds what an LLM
 /// finds in it when `llm` is set, and records the handoff. Refused for an
 /// unknown agent, a session already handed off, or one with no recorded
-/// activity.
+/// activity. A manual handoff; the router uses [`hand_off_as`].
 pub fn hand_off(store: &dyn GraphStore, repo: &str, from_session: &str, from_agent: &str, to_agent: &str, reason: Option<&str>, llm: Option<&LlmConfig>) -> Result<HandedOff> {
+    hand_off_as(store, repo, from_session, from_agent, to_agent, reason, llm, agentops_graph::HandoffTrigger::Manual)
+}
+
+/// `hand_off`, recording why (H5a): the router hands off on a quota or
+/// billing limit.
+#[allow(clippy::too_many_arguments)]
+pub fn hand_off_as(store: &dyn GraphStore, repo: &str, from_session: &str, from_agent: &str, to_agent: &str, reason: Option<&str>, llm: Option<&LlmConfig>, trigger: agentops_graph::HandoffTrigger) -> Result<HandedOff> {
     let unknown = |a: &str| anyhow!("unknown agent {a:?}: expected {CLAUDE_CODE_AGENT} or {CODEX_AGENT}");
     let (from, to) = (known_agent(from_agent).ok_or_else(|| unknown(from_agent))?, known_agent(to_agent).ok_or_else(|| unknown(to_agent))?);
     if let Some(open) = store.open_handoff_from(repo, from_session)? {
@@ -71,7 +78,7 @@ pub fn hand_off(store: &dyn GraphStore, repo: &str, from_session: &str, from_age
     let receipt = Receipt { receipt_id, content_hash: agentops_security::api_key::sha256_hex(text.as_bytes()), from_session: from_session.to_string(), to_agent: to.to_string(), llm_fields: matches!(fields, Some(Some(_))) };
     // The store's guard is the real check: a concurrent handoff of this
     // session may have won since the one above. A loser drops its guide.
-    let recorded = store.record_handoff(repo, &Handoff { receipt_id, from_session: from_session.to_string(), from_agent: from.to_string(), to_agent: to.to_string(), to_session: None, content_hash: receipt.content_hash.clone(), reason: reason.map(String::from), llm_fields: receipt.llm_fields, created_at: String::new(), cancelled: false, expired: false });
+    let recorded = store.record_handoff(repo, &Handoff { receipt_id, from_session: from_session.to_string(), from_agent: from.to_string(), to_agent: to.to_string(), to_session: None, content_hash: receipt.content_hash.clone(), reason: reason.map(String::from), llm_fields: receipt.llm_fields, created_at: String::new(), cancelled: false, expired: false, trigger });
     // An error leaves the guide: the row may have been committed anyway.
     if !recorded? {
         let _ = store.delete_nodes(repo, &[receipt_id]);

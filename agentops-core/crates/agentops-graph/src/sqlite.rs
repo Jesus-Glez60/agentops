@@ -475,6 +475,8 @@ const MIGRATIONS_SLICE: &[M<'_>] = &[
         CREATE INDEX idx_session_handoffs_from ON session_handoffs(repo, from_session);
         CREATE INDEX idx_session_handoffs_to ON session_handoffs(repo, to_session);",
     ),
+    // H5a: why a session was handed off. NULL (an older row) reads as manual.
+    M::up(r#"ALTER TABLE session_handoffs ADD COLUMN "trigger" TEXT;"#),
 ];
 
 /// An unbound handoff still waiting for its incoming session: the one rule
@@ -490,11 +492,11 @@ fn handoff_open() -> String {
 }
 
 fn handoff_select() -> String {
-    format!("SELECT receipt_id, from_session, from_agent, to_agent, to_session, content_hash, reason, llm_fields, created_at, cancelled_at IS NOT NULL, (to_session IS NULL AND cancelled_at IS NULL AND NOT {}) FROM session_handoffs", handoff_live())
+    format!(r#"SELECT receipt_id, from_session, from_agent, to_agent, to_session, content_hash, reason, llm_fields, created_at, cancelled_at IS NOT NULL, (to_session IS NULL AND cancelled_at IS NULL AND NOT {}), COALESCE("trigger", 'manual') FROM session_handoffs"#, handoff_live())
 }
 
 fn row_to_handoff(r: &rusqlite::Row) -> rusqlite::Result<crate::Handoff> {
-    Ok(crate::Handoff { receipt_id: r.get(0)?, from_session: r.get(1)?, from_agent: r.get(2)?, to_agent: r.get(3)?, to_session: r.get(4)?, content_hash: r.get(5)?, reason: r.get(6)?, llm_fields: r.get(7)?, created_at: r.get(8)?, cancelled: r.get(9)?, expired: r.get(10)? })
+    Ok(crate::Handoff { receipt_id: r.get(0)?, from_session: r.get(1)?, from_agent: r.get(2)?, to_agent: r.get(3)?, to_session: r.get(4)?, content_hash: r.get(5)?, reason: r.get(6)?, llm_fields: r.get(7)?, created_at: r.get(8)?, cancelled: r.get(9)?, expired: r.get(10)?, trigger: crate::HandoffTrigger::from_db_str(&r.get::<_, String>(11)?) })
 }
 
 fn migrations() -> Migrations<'static> {
@@ -1224,12 +1226,12 @@ impl GraphStore for SqliteGraphStore {
         // One statement is one write transaction, so it can't double-insert;
         // under contention it errors instead (no busy_timeout).
         let sql = format!(
-            "INSERT INTO session_handoffs (repo, receipt_id, from_session, from_agent, to_agent, content_hash, reason, llm_fields, created_at, to_session, cancelled_at) \
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, COALESCE(datetime(NULLIF(?9, '')), CURRENT_TIMESTAMP), ?10, CASE WHEN ?11 THEN CURRENT_TIMESTAMP END \
+            "INSERT INTO session_handoffs (repo, receipt_id, from_session, from_agent, to_agent, content_hash, reason, llm_fields, created_at, to_session, cancelled_at, \"trigger\") \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, COALESCE(datetime(NULLIF(?9, '')), CURRENT_TIMESTAMP), ?10, CASE WHEN ?11 THEN CURRENT_TIMESTAMP END, ?12 \
              WHERE NOT EXISTS (SELECT 1 FROM session_handoffs WHERE repo = ?1 AND from_session = ?3 AND {})",
             handoff_open()
         );
-        Ok(self.conn.execute(&sql, rusqlite::params![repo, h.receipt_id, h.from_session, h.from_agent, h.to_agent, h.content_hash, h.reason, h.llm_fields, h.created_at, h.to_session, h.cancelled])? == 1)
+        Ok(self.conn.execute(&sql, rusqlite::params![repo, h.receipt_id, h.from_session, h.from_agent, h.to_agent, h.content_hash, h.reason, h.llm_fields, h.created_at, h.to_session, h.cancelled, h.trigger.as_db_str()])? == 1)
     }
 
     fn handoffs(&self, repo: &str, session: Option<&str>) -> Result<Vec<crate::Handoff>> {
@@ -2044,7 +2046,7 @@ mod tests {
     }
 
     fn handoff(receipt_id: i64, from: &str) -> crate::Handoff {
-        crate::Handoff { receipt_id, from_session: from.into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: Some("quota".into()), llm_fields: false, created_at: String::new(), cancelled: false, expired: false }
+        crate::Handoff { receipt_id, from_session: from.into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: Some("quota".into()), llm_fields: false, created_at: String::new(), cancelled: false, expired: false, trigger: Default::default() }
     }
 
     #[test]
@@ -2098,6 +2100,28 @@ mod tests {
     }
 
     #[test]
+    fn a_handoff_keeps_its_trigger_and_an_older_row_reads_as_manual() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        assert!(store.record_handoff("repo-a", &crate::Handoff { trigger: crate::HandoffTrigger::Quota, ..handoff(1, "s1") }).unwrap());
+        assert!(store.record_handoff("repo-a", &handoff(2, "s2")).unwrap());
+        store.conn.execute(r#"UPDATE session_handoffs SET "trigger" = NULL WHERE receipt_id = 2"#, []).unwrap();
+        let trigger = |s: &str| store.handoffs("repo-a", Some(s)).unwrap()[0].trigger;
+        assert_eq!((trigger("s1"), trigger("s2")), (crate::HandoffTrigger::Quota, crate::HandoffTrigger::Manual));
+    }
+
+    /// A graph.db from before H5a (migration 30) with a handoff in it gains
+    /// the column, and the old row reads as manual.
+    #[test]
+    fn a_populated_database_from_before_the_trigger_column_migrates() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 30).unwrap();
+        conn.execute("INSERT INTO session_handoffs (repo, receipt_id, from_session, from_agent, to_agent, content_hash) VALUES ('repo-a', 1, 's1', 'claude-code', 'codex', 'h')", []).unwrap();
+        migrations().to_latest(&mut conn).unwrap();
+        let trigger: String = conn.query_row(r#"SELECT COALESCE("trigger", 'manual') FROM session_handoffs"#, [], |r| r.get(0)).unwrap();
+        assert_eq!(trigger, "manual");
+    }
+
+    #[test]
     fn a_hook_reply_key_is_claimed_once_answered_once_and_released_on_failure() {
         use crate::HookClaim;
         let store = SqliteGraphStore::open_in_memory().unwrap();
@@ -2117,9 +2141,9 @@ mod tests {
     #[test]
     fn a_status_class_from_before_the_rename_becomes_progress() {
         let mut conn = Connection::open_in_memory().unwrap();
-        // Every migration up to the rename; milestone 4's three, milestone
-        // 5's one, H1's one, H3's one and H4's one came after it.
-        migrations().to_version(&mut conn, MIGRATIONS_SLICE.len() - 8).unwrap();
+        // Every migration up to the rename (step 22; counting from the end
+        // went stale as steps were appended, gotcha 528791).
+        migrations().to_version(&mut conn, 22).unwrap();
         conn.execute("INSERT INTO nodes (kind, repo, name, memory_class) VALUES ('note', 'repo-a', 'old', 'status')", []).unwrap();
         migrations().to_latest(&mut conn).unwrap();
         let class: String = conn.query_row("SELECT memory_class FROM nodes", [], |r| r.get(0)).unwrap();
