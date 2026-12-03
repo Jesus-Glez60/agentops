@@ -1929,7 +1929,7 @@ mod tests {
         assert_eq!((status, &body["state"]), (axum::http::StatusCode::OK, &json!("unknown")), "{body:?}");
         // The JSON extractor refuses an unknown trigger with a plain-text body.
         let bad = Request::builder().method("POST").uri(format!("/repos/{connection_id}/sessions/handoff")).header("authorization", format!("Bearer {token}")).header("content-type", "application/json").body(Body::from(json!({ "session_id": "s1", "to_agent": "codex", "trigger": "weather" }).to_string())).unwrap();
-        assert!(app.clone().oneshot(bad).await.unwrap().status().is_client_error(), "an unknown trigger is refused");
+        assert_eq!(app.clone().oneshot(bad).await.unwrap().status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY, "an unknown trigger is refused");
         let (status, again) = post("sessions/handoff", json!({ "session_id": "s1", "to_agent": "codex", "trigger": "quota" })).await;
         assert_eq!(status, axum::http::StatusCode::OK, "after a cancel the session can hand off again");
         let (status, body) = post("sessions/handoff", json!({ "session_id": "s1", "to_agent": "gemini" })).await;

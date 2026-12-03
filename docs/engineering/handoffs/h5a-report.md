@@ -54,3 +54,53 @@ The answer comes from this Mac's own history and the agents' docs. No limit was 
 - 574008: Claude Code's limit signals.
 - 574009: Codex's limit signals.
 - 574010: the decision, which replaces the process-identity entry in 558935.
+
+## 1. The router
+
+`agentops route` (`agentops-cli/src/router/`) is a headless loop: one `claude -p` or `codex exec` process per turn, in the repo root. The contract is in [07-mcp-and-rest-contracts.md](../07-mcp-and-rest-contracts.md). Commits:
+
+- `a86c127`: `session_handoffs."trigger"` (`manual`, `quota`, `billing`), SQLite migration 31, Postgres `DO` block, `hand_off_as`, and the REST body field.
+- `46e43bf`: the receive route and the session's open-handoff route, with CLI wrappers.
+- `e07111b`: the router, its drivers and the command.
+
+**Design:**
+- **Logic and process control are separate.** `Router::run` holds the decisions, behind four traits: `AgentDriver`, `Handoffs`, `Clock` and `Notifier`. The harness tests drive it with a fake agent that logs its starts and exits, fake handoffs, and a fake clock the agent advances per turn. `drivers.rs` holds the real processes, and `cmd.rs` holds the guards.
+- **Quota is `status: rejected`, nothing weaker.** The real stream in `tests/fixtures/router/claude-ok.jsonl` is an `allowed_warning` at 94% with `overageStatus: rejected`, and it classifies as no limit. `claude-limit.jsonl` is synthesized in the shape of step 0's transcript records. Its benching time is the latest reset among the refusing windows.
+- **The router binds the receipt itself.** Codex's project hooks don't run under `codex exec` until trusted (gotcha 552170), so the receive route makes the bind independent of hooks. When a hook also presents the receipt for the same session, that's accepted, because the taker can present it again.
+- **A lost handoff reply is recovered.** `hand_off` failing is followed by `GET …/sessions/{session}/handoff`. An unbound handoff to the intended agent is taken as the receipt.
+- **Process control.** Each turn runs in its own process group, so a stop reaches the agent's tools (gotcha 579058). Ctrl-C is caught: before a bind it cancels the receipt, and after a bind it names the session.
+
+**Done-when rows → proof** (all in `router/`):
+
+| # | Row | Test |
+|---|---|---|
+| 2 | A scripted limit hands off with `trigger = quota`, and the receiver takes the receipt | `a_limit_hands_off_with_trigger_quota_and_the_receiver_takes_the_receipt`, `a_handoff_to_claude_code_binds_a_fresh_session_before_its_first_turn` |
+| 3 | No receipt stops and notifies | `a_handoff_that_returns_no_receipt_stops_and_notifies` |
+| 4 | A reset inside the threshold causes no switch | `a_reset_inside_the_threshold_is_waited_out_without_a_switch` |
+| 5 | All spent waits for the earliest reset, then continues | `with_every_quota_spent_it_waits_for_the_earliest_reset_then_continues` |
+| 6 | Each reset setting, at each scope; switching back is a new handoff | `each_reset_setting_behaves_as_described_and_switching_back_is_a_new_handoff`, `the_reset_setting_comes_from_the_flag_then_the_repo_then_the_user` |
+| 7 | A second agent in another checkout is refused | `a_worktree_is_refused_and_the_main_checkout_is_not`, `a_second_router_in_a_checkout_is_refused_…`, `both_drivers_run_their_agent_in_the_repo_root` |
+| 8 | The outgoing process has exited before the receiver starts, with the hook unreachable | `a_limit_hands_off_…` (log order: exit, handoff, start; `FakeHandoffs` has no hook) |
+| 10 | Every handoff is in `session_handoffs` with its trigger | `a_handoff_keeps_its_trigger_and_an_older_row_reads_as_manual` (SQLite), the Postgres round trip, and the dashboard route test |
+
+**Also tested:**
+- Outages, bare 429s and other failures never hand off.
+- With every agent spent and no reset time, the run exits 4.
+- A refused bind stops without cancelling the receipt.
+- A Codex receiver that never starts gets its receipt cancelled.
+- A Claude Code receiver that fails to start is retried once, on the same session.
+- Ctrl-C before and after a bind.
+- A timed-out turn kills its whole process group.
+- `--handoff-at`, and the max-turns exit.
+
+**Decision 513908's "Deferred to H5a" list:**
+- **The lost-reply gap:** closed for the router (the GET route). The CLI's own `agentops handoff` still can't recover a lost reply; it can use the same route in H5b.
+- **Process identity:** dropped (574010). The router owns its agents' processes.
+- **Re-deferred to H5b:** recording `from_agent` per session; pruning; the layer per checkout; a `--cancel` server fallback; atomic local files.
+
+**Gates:** full Rust suite 1468/0 at this commit. The prompt and work evals query the deployed server, so they run after the push, with the live smoke.
+
+**Unverified until the live smoke:**
+- the real stream at a `rejected` status;
+- `codex exec resume` with `--sandbox` before `resume`, end to end;
+- a real bind of a Codex `thread.started` id.
