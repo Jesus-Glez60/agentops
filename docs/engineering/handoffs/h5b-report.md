@@ -49,4 +49,15 @@ Facts only, each tied to a file, a commit or a command's output. Anything not ch
 
 ## 3. Gates
 - Full Rust suite: 1483/0 at the docs commit (before the push).
-- The prompt eval, the work eval, and the live checks come after the push, because the evals query the deployed server.
+- **Deploy:** `683eda7` deployed at 17:23 UTC.
+- **Prompt eval at `683eda7`:** 14/20, MRR 0.420, p50 145 ms, p95 182 ms over 200 runs (`.context/h5b/recall-eval-repeat10.txt`). H5a's p95 of 318 ms, left unverified, didn't recur. [Likely] It was post-deploy warm-up, but there is one run on each side.
+- **Work eval:** 4/20 ×3, the re-baselined gate.
+
+## 4. Live checks
+- **One Codex route turn** (`.context/h5b/codex-check.err`): `turn 1: codex session 01a23cef… (allowed 28%)`, then DONE, exit 0. The rollout reader works live (yesterday's rollout read 25%).
+- **The hooks notice fired, correctly.** `get_session` on `01a23cef…` returns "No activity recorded", so Codex's AgentOps hooks didn't run. This checkout's project is trusted in `~/.codex/config.toml`, but hook trust is a separate approval, given in Codex's interactive `/hooks`.
+  - **Still to do:** trust the hooks there, then rerun the turn and check that `session_model` appears.
+  - **Until then:** router-run Codex sessions record nothing.
+- **Row 9 has not run.** At 17:24 UTC Claude Code's 5-hour window was at 30% (reset 20:50 UTC) and its weekly window at 75%. The run's trigger is 85% on either window.
+  - **Task, agreed with the author:** the shared Postgres test helper for the ten `AGENTOPS_TEST_DATABASE_URL` skip sites (gotcha 54237).
+  - **Bounds:** branch `h5b1-live`, `--max-turns 8`, abort if Codex passes 35%.
