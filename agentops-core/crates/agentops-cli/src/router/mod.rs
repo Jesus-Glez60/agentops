@@ -152,6 +152,9 @@ pub(crate) trait Handoffs {
     /// lost reply alike).
     fn hand_off(&mut self, from_session: &str, from: Agent, to: Agent, trigger: HandoffTrigger, reason: &str) -> Result<agentops_mcp::handoff::HandedOff>;
     fn open_handoff_of(&mut self, session: &str) -> Result<Option<OpenHandoff>>;
+    /// Whether `hand_off`'s error may hide a recorded handoff (a lost
+    /// reply), rather than a refusal.
+    fn lost_reply(&self, e: &anyhow::Error) -> bool;
     /// Keeps the receipt in this checkout (H4's `keep_handoff`, which
     /// cancels the handoff itself when it can't keep it).
     fn keep(&mut self, receipt: &agentops_mcp::handoff::Receipt) -> std::result::Result<(), String>;
@@ -430,16 +433,19 @@ impl Router<'_> {
         let from = *active;
         let (receipt, guide) = match self.handoffs.hand_off(&from_session, from, to, trigger, reason) {
             Ok(done) => (done.receipt, Some(done.guide)),
-            Err(e) => match self.handoffs.open_handoff_of(&from_session) {
-                // The reply was lost but the handoff was recorded.
-                Ok(Some(open)) if open.to_session.is_none() && open.to_agent == to.as_str() => {
-                    (agentops_mcp::handoff::Receipt { receipt_id: open.receipt_id, content_hash: open.content_hash, from_session: from_session.clone(), to_agent: open.to_agent, llm_fields: false }, None)
+            Err(e) => {
+                // Only a lost reply may have been recorded; a refusal
+                // ("already handed off") never is, and its older receipt
+                // isn't this handoff's.
+                let open = if self.handoffs.lost_reply(&e) { self.handoffs.open_handoff_of(&from_session).ok().flatten() } else { None };
+                match crate::handoff_cmd::recover_lost_reply(open, &from_session, to.as_str()) {
+                    Some(receipt) => (receipt, None),
+                    None => {
+                        self.notifier.notify(&format!("handoff from {} to {} returned no receipt: {e:#}", from.as_str(), to.as_str()));
+                        return Err(Exit::Stopped);
+                    }
                 }
-                _ => {
-                    self.notifier.notify(&format!("handoff from {} to {} returned no receipt: {e:#}", from.as_str(), to.as_str()));
-                    return Err(Exit::Stopped);
-                }
-            },
+            }
         };
         if let Err(e) = self.handoffs.keep(&receipt) {
             self.notifier.notify(&e);
@@ -553,6 +559,7 @@ pub(crate) mod tests {
         log: Log,
         pub(crate) handed: Vec<(String, Agent, Agent, HandoffTrigger)>,
         lose_reply: bool,
+        refuse: bool,
         no_receipt: bool,
         refuse_bind: bool,
         cancelled: Vec<i64>,
@@ -570,7 +577,13 @@ pub(crate) mod tests {
             if self.lose_reply {
                 anyhow::bail!("reply lost");
             }
+            if self.refuse {
+                anyhow::bail!("session {from_session} is already handed off to {} (receipt {})", to.as_str(), self.next);
+            }
             Ok(agentops_mcp::handoff::HandedOff { receipt: agentops_mcp::handoff::Receipt { receipt_id: self.next, content_hash: "h".into(), from_session: from_session.into(), to_agent: to.as_str().into(), llm_fields: false }, guide: "the guide".into() })
+        }
+        fn lost_reply(&self, e: &anyhow::Error) -> bool {
+            e.to_string().contains("reply lost")
         }
         fn open_handoff_of(&mut self, session: &str) -> Result<Option<OpenHandoff>> {
             Ok(self.handed.iter().rposition(|h| h.0 == session).map(|i| OpenHandoff { receipt_id: i as i64 + 1, content_hash: "h".into(), to_agent: self.handed[i].2.as_str().into(), to_session: None }))
@@ -630,7 +643,7 @@ pub(crate) mod tests {
         let t = Rc::new(Cell::new(1_000_000));
         World {
             agent: FakeAgent { script: HashMap::from([(Agent::ClaudeCode, claude.into()), (Agent::Codex, codex.into())]), log: log.clone(), calls: Vec::new(), next_id: 0, clock: t.clone(), step: 0 },
-            handoffs: FakeHandoffs { log, handed: Vec::new(), lose_reply: false, no_receipt: false, refuse_bind: false, cancelled: Vec::new(), next: 0 },
+            handoffs: FakeHandoffs { log, handed: Vec::new(), lose_reply: false, refuse: false, no_receipt: false, refuse_bind: false, cancelled: Vec::new(), next: 0 },
             clock: FakeClock { t },
             notes: Notes::default(),
             settings: Settings { max_turns: 20, switch_threshold: 15 * 60, on_reset: OnReset::Notify, handoff_at: None, max_wait: 12 * 3600 },
@@ -686,6 +699,17 @@ pub(crate) mod tests {
         w.handoffs.lose_reply = true;
         assert_eq!(w.run(Agent::ClaudeCode), Exit::Done);
         assert!(w.log().iter().any(|l| l.starts_with("bind 1 ")), "{:?}", w.log());
+    }
+
+    #[test]
+    fn a_refused_handoff_is_never_adopted_even_with_an_open_one_there() {
+        // The fake records the handoff, then refuses: an older open handoff
+        // to the same agent is what recovery would have adopted.
+        let mut w = world(vec![turn(), limit(Some(2_000_000))], vec![done("")]);
+        w.handoffs.refuse = true;
+        assert_eq!(w.run(Agent::ClaudeCode), Exit::Stopped);
+        assert!(w.notes.lines.iter().any(|l| l.contains("already handed off")), "{:?}", w.notes.lines);
+        assert!(!w.log().iter().any(|l| l.starts_with("bind ")), "no bind: {:?}", w.log());
     }
 
     #[test]

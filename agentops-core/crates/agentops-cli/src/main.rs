@@ -192,7 +192,9 @@ enum Command {
         from: Option<String>,
         #[arg(long)]
         reason: Option<String>,
-        #[arg(long, conflicts_with_all = ["to", "session", "from", "reason"])]
+        /// With --session, cancels that session's handoff through the
+        /// server when this checkout holds no receipt for it.
+        #[arg(long, conflicts_with_all = ["to", "from", "reason"])]
         cancel: bool,
     },
     /// Runs a task headless on Claude Code or Codex, one turn per process,

@@ -149,6 +149,9 @@ impl Handoffs for RealHandoffs {
     fn open_handoff_of(&mut self, session: &str) -> Result<Option<OpenHandoff>> {
         handoff_cmd::open_handoff_of(&self.path, HANDOFF_TIMEOUT, session)
     }
+    fn lost_reply(&self, e: &anyhow::Error) -> bool {
+        handoff_cmd::lost_reply(e, crate::remote_marker::read_remote_marker(&self.path).is_some())
+    }
     fn keep(&mut self, receipt: &agentops_mcp::handoff::Receipt) -> std::result::Result<(), String> {
         handoff_cmd::keep_handoff(&self.path, receipt, HANDOFF_TIMEOUT).map(|_| ())
     }

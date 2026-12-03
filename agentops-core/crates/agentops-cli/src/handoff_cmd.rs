@@ -123,8 +123,36 @@ pub(crate) fn write_pending(path: &Path, pending: &PendingReceipt) -> Result<()>
         anyhow::bail!("{}", pending_conflict(&other));
     }
     std::fs::create_dir_all(path.join(".context"))?;
-    std::fs::write(pending_path(path), serde_json::to_string_pretty(pending)?)?;
+    write_atomic(&pending_path(path), serde_json::to_string_pretty(pending)?.as_bytes())
+}
+
+/// Writes `bytes` to `dest` whole or not at all: a torn receipt would read
+/// as none, and `--cancel` couldn't find it. Mode 0644, as `fs::write`
+/// leaves it under the usual umask.
+fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let mut tmp = tempfile::NamedTempFile::new_in(dest.parent().context("no parent directory")?)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o644))?;
+    tmp.persist(dest)?;
     Ok(())
+}
+
+/// Whether a failed handoff call may still have been recorded: the reply
+/// was lost on the way back. A refusal ("already handed off", an HTTP
+/// status) wasn't recorded and is never adopted; a local store either
+/// recorded it or refused it.
+pub(crate) fn lost_reply(e: &anyhow::Error, remote: bool) -> bool {
+    // remote_send_within reports any HTTP status as "… returned NNN".
+    remote && !format!("{e:#}").contains(" returned ")
+}
+
+/// After a lost reply, the unbound handoff `session` gave to `to`, if the
+/// server recorded it.
+pub(crate) fn recover_lost_reply(open: Option<OpenHandoff>, session: &str, to: &str) -> Option<agentops_mcp::handoff::Receipt> {
+    open.filter(|o| o.to_session.is_none() && o.to_agent == to).map(|o| agentops_mcp::handoff::Receipt { receipt_id: o.receipt_id, content_hash: o.content_hash, from_session: session.to_string(), to_agent: o.to_agent, llm_fields: false })
 }
 /// Cancels `receipt_id` on the server this checkout is connected to, or in
 /// its local store.
@@ -199,6 +227,26 @@ pub(crate) fn open_handoff_of(path: &Path, timeout: Duration, session: &str) -> 
     }
 }
 
+/// `--cancel --session <id>` with no receipt for it here: the session's
+/// open handoff, found on the server (or the local store), is cancelled
+/// while unbound. The session is named, never guessed: the last-session
+/// file moves with every prompt.
+fn cancel_on_server(path: &Path, session: &str) -> Result<()> {
+    let open = open_handoff_of(path, TIMEOUT, session)?.with_context(|| format!("session {session} has no open handoff"))?;
+    if let Some(to_session) = &open.to_session {
+        anyhow::bail!("receipt {} is bound to {} session {to_session}; only that session can return the task", open.receipt_id, open.to_agent);
+    }
+    eprintln!("Cancelling receipt {} (session {session} to {}).", open.receipt_id, open.to_agent);
+    let reply = cancel_receipt(path, TIMEOUT, open.receipt_id)?;
+    println!("{}", reply.message());
+    if reply.still_refused.is_none() {
+        if let Err(e) = mark_handed_off(path, session, false) {
+            eprintln!("Warning: couldn't take session {session} off the handed-off list: {e:#}");
+        }
+    }
+    Ok(())
+}
+
 /// Keeps a new handoff in this checkout: the pending receipt its receiver
 /// presents and its cancel reads, then the session's place on the list.
 /// If either can't be kept, the handoff is cancelled, since a half-kept
@@ -233,13 +281,18 @@ pub(crate) fn keep_handoff(path: &Path, receipt: &agentops_mcp::handoff::Receipt
             }
         }
         Err(e2) if wrote.is_ok() => format!("{lead}, and cancelling it failed too ({e2:#}). The receipt is still here, so `{}` retries the cancel; until then, or until it lapses in {hours} hours, AgentOps write tools called with session {s}'s id are refused, and other tools here run.", agentops_mcp::hooks::CANCEL_COMMAND),
-        Err(e2) => format!("{lead}, and cancelling it failed too ({e2:#}). Until it lapses in {hours} hours, AgentOps write tools called with session {s}'s id are refused; other tools here run. `get_session` shows the receipt."),
+        Err(e2) => format!("{lead}, and cancelling it failed too ({e2:#}). Until it lapses in {hours} hours, AgentOps write tools called with session {s}'s id are refused; other tools here run. `agentops handoff --cancel --session {s}` cancels it through the server."),
     })
 }
 
 pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, from: Option<&str>, reason: Option<&str>, cancel: bool) -> Result<()> {
     if cancel {
-        let pending = read_pending(path).with_context(|| format!("No pending receipt in {}: no handoff was made from this checkout, or the receiving session already took it. If a receiving session took it, the handing session stays denied here, and only the receiving session can return the task. If a handoff here couldn't be kept, its message named the receipt, and `get_session` shows it.", pending_path(path).display()))?;
+        let Some(pending) = read_pending(path).filter(|p| session.is_none_or(|s| s == p.from_session)) else {
+            return match session {
+                Some(s) => cancel_on_server(path, s),
+                None => anyhow::bail!("No pending receipt in {}: no handoff was made from this checkout, or the receiving session already took it. If a receiving session took it, the handing session stays denied here, and only the receiving session can return the task. If a handoff here couldn't be kept, `agentops handoff --cancel --session <id>` cancels it through the server.", pending_path(path).display()),
+            };
+        };
         let reply = cancel_receipt(path, TIMEOUT, pending.receipt_id)?;
         println!("{}", reply.message());
         // The session stays listed only while the server still refuses it.
@@ -271,12 +324,24 @@ pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, from: Op
         anyhow::bail!("Can't hand off session {session}: {}.", pending_conflict(&other));
     }
     eprintln!("Handing off {from} session {session} to {to}.");
-    let done = hand_off_here(path, &session, &from, to, reason, agentops_graph::HandoffTrigger::Manual).with_context(|| format!("if the server recorded the handoff anyway, `get_session` on session {session} shows its receipt, which lapses after {} hours", agentops_graph::HANDOFF_TTL_HOURS))?;
-    let pending = keep_handoff(path, &done.receipt, TIMEOUT).map_err(anyhow::Error::msg)?;
-    println!("{}", done.guide);
-    if !done.receipt.llm_fields {
-        eprintln!("Warning: no LLM filled rejected approaches, constraints and blockers; the guide says so.");
-    }
+    let pending = match hand_off_here(path, &session, &from, to, reason, agentops_graph::HandoffTrigger::Manual) {
+        Ok(done) => {
+            let pending = keep_handoff(path, &done.receipt, TIMEOUT).map_err(anyhow::Error::msg)?;
+            println!("{}", done.guide);
+            if !done.receipt.llm_fields {
+                eprintln!("Warning: no LLM filled rejected approaches, constraints and blockers; the guide says so.");
+            }
+            pending
+        }
+        Err(e) => {
+            let recovered = if lost_reply(&e, read_remote_marker(path).is_some()) { recover_lost_reply(open_handoff_of(path, TIMEOUT, &session).ok().flatten(), &session, to) } else { None };
+            let Some(receipt) = recovered else {
+                return Err(e.context(format!("if the server recorded the handoff anyway, `agentops handoff --cancel --session {session}` cancels it; untaken, it lapses after {} hours", agentops_graph::HANDOFF_TTL_HOURS)));
+            };
+            eprintln!("The handoff reply was lost ({e:#}), but the server recorded it; its guide reaches the receiving session when it takes the receipt.");
+            keep_handoff(path, &receipt, TIMEOUT).map_err(anyhow::Error::msg)?
+        }
+    };
     eprintln!("Receipt {} ({}). The first {to} session started in this checkout takes it.", pending.receipt_id, &pending.content_hash[..12]);
     eprintln!("From now on every tool call of session {} is denied in this checkout (not a worktree or second clone), except `{}`.", pending.from_session, agentops_mcp::hooks::CANCEL_COMMAND);
     eprintln!("That command undoes it until then; untaken, it lapses after {} hours.", agentops_graph::HANDOFF_TTL_HOURS);
@@ -390,6 +455,118 @@ mod tests {
         assert!(matches!(receive_receipt(dir.path(), t, id, "s2", "codex", &done.receipt.content_hash).unwrap(), Received::Guide(_)), "the taker can present it again");
         assert!(matches!(receive_receipt(dir.path(), t, id, "s3", "codex", &done.receipt.content_hash).unwrap(), Received::Refused(e) if e.contains("already taken")));
         assert_eq!(open_handoff_of(dir.path(), t, "s1").unwrap().unwrap().to_session.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn only_a_remote_reply_lost_in_transport_is_recovered_and_only_as_the_unbound_handoff_it_asked_for() {
+        let transport = anyhow::anyhow!("connection reset").context("calling POST http://x/repos/c/sessions/handoff");
+        let refused = anyhow::anyhow!("POST http://x/repos/c/sessions/handoff returned 500: session s1 is already handed off to codex (receipt 7)");
+        assert!(lost_reply(&transport, true));
+        assert!(!lost_reply(&refused, true), "an HTTP status is a reply");
+        assert!(!lost_reply(&transport, false), "a local store recorded it or refused it");
+        let open = |to_session: Option<&str>, to: &str| Some(OpenHandoff { receipt_id: 7, content_hash: "h".into(), to_agent: to.into(), to_session: to_session.map(String::from) });
+        assert_eq!(recover_lost_reply(open(None, "codex"), "s1", "codex").map(|r| (r.receipt_id, r.from_session)), Some((7, "s1".into())));
+        assert_eq!(recover_lost_reply(open(Some("s2"), "codex"), "s1", "codex"), None, "a bound handoff isn't this one");
+        assert_eq!(recover_lost_reply(open(None, "claude-code"), "s1", "codex"), None, "nor one to another agent");
+        assert_eq!(recover_lost_reply(None, "s1", "codex"), None);
+    }
+
+    #[test]
+    fn a_second_handoff_of_an_open_session_is_refused_never_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        recorded(dir.path(), "s1");
+        run(dir.path(), Some("codex"), None, None, None, false).unwrap();
+        let first = read_pending(dir.path()).unwrap().receipt_id;
+        std::fs::remove_file(pending_path(dir.path())).unwrap();
+        let err = format!("{:#}", run(dir.path(), Some("codex"), None, None, None, false).unwrap_err());
+        assert!(err.contains("already handed off") && err.contains("--cancel --session s1"), "{err}");
+        assert!(read_pending(dir.path()).is_none(), "receipt {first} wasn't adopted");
+    }
+
+    #[test]
+    fn cancel_with_a_session_and_no_receipt_here_cancels_through_the_store_and_refuses_a_bound_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = recorded(dir.path(), "s1");
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        let done = agentops_mcp::handoff::hand_off(store.as_ref(), &repo, "s1", "claude-code", "codex", None, None).unwrap();
+        drop(store);
+        mark_handed_off(dir.path(), "s1", true).unwrap();
+        let err = run(dir.path(), None, None, None, None, true).unwrap_err().to_string();
+        assert!(err.contains("--cancel --session <id>"), "a bare --cancel never guesses: {err}");
+        run(dir.path(), None, Some("s1"), None, None, true).unwrap();
+        assert!(agentops_mcp::open_store(dir.path()).unwrap().open_handoff_from(&repo, "s1").unwrap().is_none(), "cancelled");
+        assert!(!is_handed_off(dir.path(), "s1"), "and off the list");
+        let err = run(dir.path(), None, Some("s1"), None, None, true).unwrap_err().to_string();
+        assert!(err.contains("no open handoff"), "{err}");
+
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        let again = agentops_mcp::handoff::hand_off(store.as_ref(), &repo, "s1", "claude-code", "codex", None, None).unwrap();
+        agentops_mcp::handoff::receive(store.as_ref(), &repo, "s2", "codex", again.receipt.receipt_id, &again.receipt.content_hash).unwrap();
+        drop(store);
+        let err = run(dir.path(), None, Some("s1"), None, None, true).unwrap_err().to_string();
+        assert!(err.contains("bound to codex session s2"), "{err}");
+        assert_ne!(done.receipt.receipt_id, again.receipt.receipt_id);
+    }
+
+    /// Serves one scripted reply per connection (`None` hangs up without
+    /// one, a lost reply) and returns each request's first line.
+    fn script_server(replies: Vec<Option<Value>>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = vec![0u8; 65536];
+                let mut req = String::new();
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if n == 0 || (req.contains("\r\n\r\n") && (req.starts_with("GET") || req.trim_end().ends_with('}'))) {
+                        break;
+                    }
+                }
+                seen.push(req.lines().next().unwrap_or_default().to_string());
+                if let Some(body) = reply {
+                    let body = body.to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            }
+            seen
+        });
+        (url, server)
+    }
+
+    #[test]
+    fn a_lost_remote_reply_is_kept_and_then_cancelled_through_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        record_last_session(dir.path(), "s1", "claude-code").unwrap();
+        let open = json!({ "handoff": { "receipt_id": 42, "content_hash": "abcdef0123456789", "from_agent": "claude-code", "to_agent": "codex", "to_session": null, "trigger": "manual", "created_at": "now" } });
+        let cancelled = json!({ "receipt_id": 42, "state": "cancelled", "from_session": "s1", "still_refused": null });
+        let (url, server) = script_server(vec![None, Some(open.clone()), Some(open), Some(cancelled)]);
+        std::fs::write(crate::remote_marker::remote_marker_path(dir.path()), json!({ "server_url": url, "connection_id": "conn-1", "api_key": "k" }).to_string()).unwrap();
+
+        run(dir.path(), Some("codex"), None, None, None, false).unwrap();
+        assert_eq!(read_pending(dir.path()).map(|p| p.receipt_id), Some(42), "the recorded handoff is kept");
+        assert!(is_handed_off(dir.path(), "s1"));
+        std::fs::remove_file(pending_path(dir.path())).unwrap();
+        run(dir.path(), None, Some("s1"), None, None, true).unwrap();
+        assert!(!is_handed_off(dir.path(), "s1"));
+        let seen = server.join().unwrap();
+        assert!(seen[0].starts_with("POST /repos/conn-1/sessions/handoff ") && seen[1].starts_with("GET /repos/conn-1/sessions/s1/handoff ") && seen[3].starts_with("POST /repos/conn-1/sessions/handoff/42/cancel "), "{seen:?}");
+    }
+
+    #[test]
+    fn the_pending_receipt_is_written_whole_with_no_temp_file_left() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        recorded(dir.path(), "s1");
+        run(dir.path(), Some("codex"), None, None, None, false).unwrap();
+        let names: Vec<_> = std::fs::read_dir(dir.path().join(".context")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert!(names.iter().all(|n| !n.starts_with(".tmp")), "{names:?}");
+        assert_eq!(std::fs::metadata(pending_path(dir.path())).unwrap().permissions().mode() & 0o777, 0o644);
+        assert!(read_pending(dir.path()).is_some());
     }
 
     #[test]

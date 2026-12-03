@@ -127,7 +127,7 @@ fn dispatch(event: &str, payload: &Value, agent: &str) -> Result<Option<Value>> 
             // a session listed without its receipt couldn't be cancelled.
             Err(_) if response.contains("\"receipt_id\"") => {
                 let session = payload.get("session_id").and_then(Value::as_str).unwrap_or("?");
-                let message = format!("AgentOps couldn't read the hand_off_session reply, so this checkout kept no receipt and didn't list session {session}. If the handoff happened, AgentOps write tools called with this session's id are refused until it lapses in {} hours; other tools here run. `get_session` shows its receipt.", agentops_graph::HANDOFF_TTL_HOURS);
+                let message = format!("AgentOps couldn't read the hand_off_session reply, so this checkout kept no receipt and didn't list session {session}. If the handoff happened, AgentOps write tools called with this session's id are refused until it lapses in {} hours; other tools here run. `agentops handoff --cancel --session {session}` cancels it if it happened.", agentops_graph::HANDOFF_TTL_HOURS);
                 return Ok(Some(hooks::hook_output("PostToolUse", None, Some(&message))));
             }
             Err(_) => {}
