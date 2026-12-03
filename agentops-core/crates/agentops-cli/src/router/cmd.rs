@@ -30,6 +30,7 @@ pub(crate) struct Options {
     pub(crate) sandbox: String,
     pub(crate) codex_model: Option<String>,
     pub(crate) turn_timeout: String,
+    pub(crate) max_wait: String,
 }
 
 /// Runs the task and returns the exit code.
@@ -42,8 +43,8 @@ pub(crate) fn run(o: Options) -> Result<i32> {
     let global_setting = dirs::config_dir().and_then(|d| std::fs::read_to_string(d.join("agentops/router.toml")).ok());
     let on_reset = resolve_on_reset(o.on_reset.as_deref(), repo_setting.as_deref(), global_setting.as_deref())?;
     let interrupted = on_ctrl_c();
-    let settings = Settings { max_turns: o.max_turns, switch_threshold: parse_duration(&o.switch_threshold)?.as_secs() as i64, on_reset, handoff_at: o.handoff_at };
-    let mut drivers = Drivers { root: root.clone(), claude: "claude".into(), codex: "codex".into(), permission_mode: o.permission_mode, sandbox: o.sandbox, codex_model: o.codex_model, turn_timeout: parse_duration(&o.turn_timeout)?, interrupted: interrupted.clone() };
+    let settings = Settings { max_turns: o.max_turns, switch_threshold: parse_duration(&o.switch_threshold)?.as_secs() as i64, on_reset, handoff_at: o.handoff_at, max_wait: parse_duration(&o.max_wait)?.as_secs() as i64 };
+    let mut drivers = Drivers { root: root.clone(), claude: "claude".into(), codex: "codex".into(), permission_mode: o.permission_mode, sandbox: o.sandbox, codex_model: o.codex_model, turn_timeout: parse_duration(&o.turn_timeout)?, interrupted: interrupted.clone(), codex_sessions: super::rollout::sessions_root(), raw_dir: std::env::var_os("AGENTOPS_ROUTE_RAW").map(PathBuf::from) };
     let mut handoffs = RealHandoffs { path: root };
     let mut clock = SystemClock { interrupted };
     let mut terminal = Terminal;

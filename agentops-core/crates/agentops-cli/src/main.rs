@@ -198,7 +198,8 @@ enum Command {
     /// Runs a task headless on Claude Code or Codex, one turn per process,
     /// and hands it to the other agent when one hits its usage limit.
     /// Exits 0 when the agent replies DONE, 2 at --max-turns, 3 when a
-    /// failure stops it, 4 when every agent is spent with no reset time.
+    /// failure stops it, 4 when every agent is spent with no reset time, 5
+    /// when the next reset is past --max-wait.
     Route {
         #[arg(long, default_value = ".")]
         path: PathBuf,
@@ -225,6 +226,9 @@ enum Command {
         codex_model: Option<String>,
         #[arg(long, default_value = "30m")]
         turn_timeout: String,
+        /// The longest to wait for a limit to reset; past it, exit 5.
+        #[arg(long, default_value = "12h")]
+        max_wait: String,
         /// Rehearsal: hand off once usage reaches this fraction.
         #[arg(long, hide = true)]
         handoff_at: Option<f64>,
@@ -970,8 +974,8 @@ fn main() -> Result<()> {
         Command::WorkRecallEval { path, remote, embed, cases, baseline, repeat, sizing, replay, min_score, sources, sample, client_host } => work_recall_eval::run(&path, work_recall_eval::Options { remote, embed, cases: cases.as_deref(), baseline, repeat, sizing, replay: &replay, min_score, sources: sources.as_deref(), sample, client_host: client_host.as_deref() }),
         Command::Consolidate { path, session, all, dry_run, generate } => consolidate_cmd::run(&path, session.as_deref(), all, dry_run, &generate),
         Command::Handoff { path, to, session, from, reason, cancel } => handoff_cmd::run(&path, to.as_deref(), session.as_deref(), from.as_deref(), reason.as_deref(), cancel),
-        Command::Route { path, task, agent, max_turns, switch_threshold, on_reset, permission_mode, sandbox, codex_model, turn_timeout, handoff_at } => {
-            let code = router::cmd::run(router::cmd::Options { path, task, agent, max_turns, switch_threshold, on_reset, handoff_at, permission_mode, sandbox, codex_model, turn_timeout })?;
+        Command::Route { path, task, agent, max_turns, switch_threshold, on_reset, permission_mode, sandbox, codex_model, turn_timeout, max_wait, handoff_at } => {
+            let code = router::cmd::run(router::cmd::Options { path, task, agent, max_turns, switch_threshold, on_reset, handoff_at, permission_mode, sandbox, codex_model, turn_timeout, max_wait })?;
             std::process::exit(code)
         }
         Command::RecallStats { path, remote, since, by_writer } => recall_eval::stats(&path, remote, since.as_deref(), by_writer),

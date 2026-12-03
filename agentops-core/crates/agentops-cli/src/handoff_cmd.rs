@@ -49,7 +49,7 @@ pub(crate) struct PendingReceipt {
     pub(crate) from_session: String,
 }
 
-fn last_session_path(path: &Path) -> PathBuf {
+pub(crate) fn last_session_path(path: &Path) -> PathBuf {
     path.join(".context").join("agentops-session.json")
 }
 

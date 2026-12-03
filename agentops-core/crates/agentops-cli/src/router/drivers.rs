@@ -1,8 +1,9 @@
 //! The real agents behind `AgentDriver`: one `claude -p` or `codex exec`
 //! process per turn, run in the repo root, its JSON lines parsed as they
 //! arrive. Claude Code's stream reports usage on every turn
-//! (`rate_limit_event`); Codex's doesn't, and its limit is left to H5b
-//! (no recorded fixture yet), so a Codex failure is never a quota here.
+//! (`rate_limit_event`); Codex's doesn't, so a Codex turn's usage comes
+//! from its rollout file after it exits (`rollout`), and a Codex failure
+//! on its own is never a quota.
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
@@ -31,6 +32,12 @@ pub(crate) struct Drivers {
     pub(crate) turn_timeout: Duration,
     /// Set by Ctrl-C: the running turn is stopped.
     pub(crate) interrupted: Arc<AtomicBool>,
+    /// Codex's `sessions` directory, where a turn's usage is read; `None`
+    /// reads none.
+    pub(crate) codex_sessions: Option<PathBuf>,
+    /// Each turn's stdout lines are copied here when set
+    /// (`AGENTOPS_ROUTE_RAW`).
+    pub(crate) raw_dir: Option<PathBuf>,
 }
 
 pub(crate) fn claude_args(session: &Session, prompt: &str, permission_mode: &str) -> Vec<String> {
@@ -173,10 +180,21 @@ impl AgentDriver for Drivers {
         });
         let deadline = Instant::now() + self.turn_timeout;
         let (mut claude, mut codex) = (ClaudeStream::default(), CodexStream::default());
+        let mut raw = match &self.raw_dir {
+            Some(dir) => {
+                std::fs::create_dir_all(dir)?;
+                Some(std::fs::File::create(dir.join(format!("{}-{}.jsonl", agent.as_str(), crate::recall_eval::unix_secs())))?)
+            }
+            None => None,
+        };
         let mut announced = !matches!(session, Session::New(None));
         loop {
             match rx.recv_timeout(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(200))) {
                 Ok(line) => {
+                    if let Some(f) = raw.as_mut() {
+                        use std::io::Write;
+                        let _ = writeln!(f, "{line}");
+                    }
                     let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                     match agent {
                         Agent::ClaudeCode => claude.line(&v),
@@ -203,10 +221,13 @@ impl AgentDriver for Drivers {
             }
         }
         let status = child.wait()?;
-        let outcome = match agent {
+        let mut outcome = match agent {
             Agent::ClaudeCode => claude.finish(),
             Agent::Codex => codex.finish(),
         };
+        if agent == Agent::Codex && !outcome.session_id.is_empty() {
+            self.read_codex_usage(&mut outcome, matches!(session, Session::New(None)));
+        }
         if outcome.session_id.is_empty() {
             anyhow::bail!("{} exited ({status}) without a session id", agent.as_str());
         }
@@ -214,6 +235,27 @@ impl AgentDriver for Drivers {
             on_session(&outcome.session_id)?;
         }
         Ok(outcome)
+    }
+}
+
+impl Drivers {
+    /// Fills a Codex turn's reading from its rollout. On a session's first
+    /// turn, also says when the AgentOps hooks didn't run for it: they
+    /// rewrite the last-session file on every session start and prompt.
+    fn read_codex_usage(&self, outcome: &mut TurnOutcome, first_turn: bool) {
+        if first_turn {
+            let last = std::fs::read_to_string(crate::handoff_cmd::last_session_path(&self.root)).unwrap_or_default();
+            if !last.contains(&outcome.session_id) {
+                outcome.notices.push(format!("Codex's AgentOps hooks didn't run for session {}: trust them in Codex's /hooks, or this session's work isn't recorded", outcome.session_id));
+            }
+        }
+        let Some(root) = &self.codex_sessions else { return };
+        let Some(text) = super::rollout::find(root, &outcome.session_id).and_then(|p| std::fs::read_to_string(p).ok()) else {
+            outcome.notices.push(format!("no Codex rollout for thread {} under {}; its usage is unknown", outcome.session_id, root.display()));
+            return;
+        };
+        let digest = super::rollout::digest(&text);
+        outcome.reading = super::rollout::reading(&digest, outcome.last_message.trim().is_empty(), crate::recall_eval::unix_secs() as i64);
     }
 }
 
@@ -235,6 +277,7 @@ fn stop(child: &mut std::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn fixture(name: &str) -> Vec<Value> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/router").join(name);
@@ -299,7 +342,7 @@ mod tests {
         let pidfile = dir.path().join("tool.pid");
         std::fs::write(&script, format!("#!/bin/sh\nsleep 300 &\necho $! > {}\nwait\n", pidfile.display())).unwrap();
         std::process::Command::new("chmod").args(["+x", script.to_str().unwrap()]).status().unwrap();
-        let mut d = Drivers { root: dir.path().to_path_buf(), claude: script.clone(), codex: script, permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), codex_model: None, turn_timeout: Duration::from_secs(2), interrupted: Arc::default() };
+        let mut d = Drivers { root: dir.path().to_path_buf(), claude: script.clone(), codex: script, permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), codex_model: None, turn_timeout: Duration::from_secs(2), interrupted: Arc::default(), codex_sessions: None, raw_dir: None };
         let err = d.run_turn(Agent::Codex, &Session::New(None), "go", &mut |_: &str| Ok(())).unwrap_err().to_string();
         assert!(err.contains("timed out"), "{err}");
         let tool = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
@@ -320,10 +363,39 @@ mod tests {
     #[test]
     fn an_interrupt_stops_the_turn() {
         let interrupted: Arc<AtomicBool> = Arc::default();
-        let mut d = Drivers { root: ".".into(), claude: "sleep".into(), codex: "sleep".into(), permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), codex_model: None, turn_timeout: Duration::from_secs(60), interrupted: interrupted.clone() };
+        let mut d = Drivers { root: ".".into(), claude: "sleep".into(), codex: "sleep".into(), permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), codex_model: None, turn_timeout: Duration::from_secs(60), interrupted: interrupted.clone(), codex_sessions: None, raw_dir: None };
         interrupted.store(true, Ordering::SeqCst);
         let err = d.run_turn(Agent::Codex, &Session::New(None), "go", &mut |_: &str| Ok(())).unwrap_err();
         assert!(err.downcast_ref::<Interrupted>().is_some(), "{err}");
+    }
+
+    /// A Codex turn's usage comes from its rollout, and the first turn says
+    /// when the hooks didn't record the session.
+    #[test]
+    fn a_codex_turn_reads_its_rollout_and_notices_hooks_that_didnt_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("codex.sh");
+        std::fs::write(&script, "#!/bin/sh\nprintf '{\"type\":\"thread.started\",\"thread_id\":\"t-abc\"}\\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"working\"}}\\n'\n").unwrap();
+        std::process::Command::new("chmod").args(["+x", script.to_str().unwrap()]).status().unwrap();
+        let sessions = dir.path().join("sessions/2026/12/02");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/router/codex-rollout-ok.jsonl"), sessions.join("rollout-2026-12-02T18-49-33-t-abc.jsonl")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut d = Drivers { root: root.path().to_path_buf(), claude: script.clone(), codex: script, permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), codex_model: None, turn_timeout: Duration::from_secs(20), interrupted: Arc::default(), codex_sessions: Some(dir.path().join("sessions")), raw_dir: Some(dir.path().join("raw")) };
+        let o = d.run_turn(Agent::Codex, &Session::New(None), "go", &mut |_: &str| Ok(())).unwrap();
+        assert_eq!(o.reading.as_ref().map(|r| (r.status.as_str(), r.utilization)), Some(("allowed", Some(0.25))), "{o:?}");
+        assert!(o.notices.iter().any(|n| n.contains("hooks didn't run for session t-abc")), "{:?}", o.notices);
+        let raw: Vec<_> = std::fs::read_dir(dir.path().join("raw")).unwrap().collect();
+        assert_eq!(raw.len(), 1, "one raw log per turn");
+
+        // The hooks recorded the session: no notice. A resumed turn isn't checked.
+        std::fs::create_dir_all(root.path().join(".context")).unwrap();
+        std::fs::write(crate::handoff_cmd::last_session_path(root.path()), r#"{"session_id":"t-abc","agent":"codex"}"#).unwrap();
+        let o = d.run_turn(Agent::Codex, &Session::New(None), "go", &mut |_: &str| Ok(())).unwrap();
+        assert!(o.notices.is_empty(), "{:?}", o.notices);
+        d.codex_sessions = Some(dir.path().join("elsewhere"));
+        let o = d.run_turn(Agent::Codex, &Session::Resume("t-abc".into()), "go", &mut |_: &str| Ok(())).unwrap();
+        assert!(o.reading.is_none() && o.notices.iter().any(|n| n.contains("no Codex rollout")), "{o:?}");
     }
 
     /// Both agents run in the repo root: a fake agent prints its cwd.
@@ -335,7 +407,7 @@ mod tests {
         std::process::Command::new("chmod").args(["+x", script.to_str().unwrap()]).status().unwrap();
         let root = tempfile::tempdir().unwrap();
         let want = root.path().canonicalize().unwrap().to_string_lossy().to_string();
-        let mut d = Drivers { root: root.path().to_path_buf(), claude: script.clone(), codex: script, permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), codex_model: None, turn_timeout: Duration::from_secs(20), interrupted: Arc::default() };
+        let mut d = Drivers { root: root.path().to_path_buf(), claude: script.clone(), codex: script, permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), codex_model: None, turn_timeout: Duration::from_secs(20), interrupted: Arc::default(), codex_sessions: None, raw_dir: None };
         for agent in [Agent::ClaudeCode, Agent::Codex] {
             let mut seen = Vec::new();
             let o = d.run_turn(agent, &Session::New(None), "go", &mut |id: &str| {

@@ -12,6 +12,7 @@
 
 pub(crate) mod cmd;
 pub(crate) mod drivers;
+pub(crate) mod rollout;
 
 use std::collections::HashMap;
 
@@ -100,6 +101,8 @@ pub(crate) struct TurnOutcome {
     pub(crate) done: bool,
     pub(crate) reading: Option<Reading>,
     pub(crate) failure: Option<Failure>,
+    /// Things the driver noticed, for the terminal.
+    pub(crate) notices: Vec<String>,
 }
 
 /// Whether the last assistant message says the task is finished: a line
@@ -196,6 +199,8 @@ pub(crate) struct Settings {
     pub(crate) on_reset: OnReset,
     /// Rehearsal: hand off (as `manual`) once a reading reaches this.
     pub(crate) handoff_at: Option<f64>,
+    /// The longest the router sleeps for a reset (seconds).
+    pub(crate) max_wait: i64,
 }
 
 /// How a run ended; the command's exit code.
@@ -205,6 +210,9 @@ pub(crate) enum Exit {
     MaxTurns = 2,
     Stopped = 3,
     AllSpentNoReset = 4,
+    /// Every agent is spent and the next reset is past `max_wait` (a free
+    /// Codex plan resets monthly).
+    ResetTooFar = 5,
 }
 
 pub(crate) struct Router<'a> {
@@ -334,6 +342,9 @@ impl Router<'_> {
                 return Exit::Stopped;
             }
             session = Session::Resume(outcome.session_id.clone());
+            for n in &outcome.notices {
+                self.notifier.notify(n);
+            }
             let usage = match &outcome.reading {
                 Some(r) => format!("{} {}", r.status, r.utilization.map(|u| format!("{:.0}%", u * 100.0)).unwrap_or_else(|| "(no utilization)".into())),
                 None => "no usage reading".into(),
@@ -372,7 +383,7 @@ impl Router<'_> {
             prompt = CONTINUE.to_string();
             // A reset this close is cheaper to wait out than a switch.
             if let Some(t) = blocked_until.filter(|t| t - self.clock.now() <= self.settings.switch_threshold) {
-                self.notifier.notify(&format!("waiting until {} ({} resets)", clock_text(t), active.as_str()));
+                self.notifier.notify(&format!("waiting until {} ({} resets)", clock_text(t, self.clock.now()), active.as_str()));
                 self.clock.sleep_until(t);
                 continue;
             }
@@ -384,7 +395,11 @@ impl Router<'_> {
                     self.notifier.notify("every agent is at its limit and none gave a reset time");
                     return Exit::AllSpentNoReset;
                 };
-                self.notifier.notify(&format!("every agent is at its limit; waiting until {} ({} resets)", clock_text(t), agent.as_str()));
+                if t - self.clock.now() > self.settings.max_wait {
+                    self.notifier.notify(&format!("every agent is at its limit; the next reset is {} ({}), past --max-wait", clock_text(t, self.clock.now()), agent.as_str()));
+                    return Exit::ResetTooFar;
+                }
+                self.notifier.notify(&format!("every agent is at its limit; waiting until {} ({} resets)", clock_text(t, self.clock.now()), agent.as_str()));
                 self.clock.sleep_until(t);
                 benched.remove(&agent);
                 if agent == active {
@@ -472,10 +487,13 @@ pub(crate) fn new_session_id() -> String {
     format!("{}-{}-4{}-8{}-{}", &hex[0..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..32])
 }
 
-/// `HH:MM` UTC for a waiting notice.
-fn clock_text(t: i64) -> String {
+/// `HH:MM UTC` for a waiting notice, with the days to go when it's not
+/// within a day.
+fn clock_text(t: i64, now: i64) -> String {
     let secs = t.rem_euclid(86_400);
-    format!("{:02}:{:02} UTC", secs / 3600, secs % 3600 / 60)
+    let days = (t - now) / 86_400;
+    let hm = format!("{:02}:{:02} UTC", secs / 3600, secs % 3600 / 60);
+    if days >= 1 { format!("{hm}, in {days} days") } else { hm }
 }
 
 #[cfg(test)]
@@ -615,7 +633,7 @@ pub(crate) mod tests {
             handoffs: FakeHandoffs { log, handed: Vec::new(), lose_reply: false, no_receipt: false, refuse_bind: false, cancelled: Vec::new(), next: 0 },
             clock: FakeClock { t },
             notes: Notes::default(),
-            settings: Settings { max_turns: 20, switch_threshold: 15 * 60, on_reset: OnReset::Notify, handoff_at: None },
+            settings: Settings { max_turns: 20, switch_threshold: 15 * 60, on_reset: OnReset::Notify, handoff_at: None, max_wait: 12 * 3600 },
         }
     }
 
@@ -689,6 +707,15 @@ pub(crate) mod tests {
         assert_eq!(w.handoffs.handed.len(), 1, "codex resumes its own session after its reset; no second handoff");
         // Codex's session is the second one the fake hands out.
         assert_eq!(w.agent.calls.last().unwrap(), &(Agent::Codex, Session::Resume("codex-2".into())));
+    }
+
+    #[test]
+    fn a_reset_past_max_wait_stops_without_sleeping() {
+        // Claude Code gave no reset; Codex's free window resets in 28 days.
+        let mut w = world(vec![limit(None)], vec![limit(Some(1_000_000 + 28 * 86_400))]);
+        assert_eq!(w.run(Agent::ClaudeCode), Exit::ResetTooFar);
+        assert_eq!(w.clock.now(), 1_000_000, "never slept");
+        assert!(w.notes.lines.iter().any(|l| l.contains("past --max-wait") && l.contains("in 28 days")), "{:?}", w.notes.lines);
     }
 
     #[test]
