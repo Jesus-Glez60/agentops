@@ -468,6 +468,13 @@ const FOLLOW_TOOLS: &[&str] = &["mcp__agentops__fetch_content", "mcp__agentops__
 /// `id N source S context C`, `node_id` N). `recall-stats` counts them.
 pub const MEMORY_FOLLOWED: &str = "memory_followed";
 
+/// `session_events.event_kind` for the model a session runs on, from the
+/// `model` field of its `sessionstart` payload (Codex sends it; H5b1). The
+/// usage join names the model for Claude Code sessions; Codex has no usage
+/// rows, so `recall_stats` falls back to this. Recorded again only when it
+/// changes.
+pub const SESSION_MODEL: &str = "session_model";
+
 /// The memory ids a follow tool's input names: `fetch_content`'s `id`,
 /// `related_context`'s `symbol_id`, or, for `get_symbol`, which takes a
 /// name, every shown memory titled exactly that.
@@ -1102,6 +1109,12 @@ fn session_start(store: &dyn GraphStore, repo: &str, personal: Option<&str>, pay
     let Some(session_id) = payload.get("session_id").and_then(|v| v.as_str()) else {
         return Ok(None);
     };
+    if let Some(model) = payload.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+        let last = store.session_events(repo, session_id)?.into_iter().rev().find(|e| e.event_kind == SESSION_MODEL);
+        if last.is_none_or(|e| e.description != model) {
+            store.record_session_event(repo, session_id, "SessionStart", model, None, SESSION_MODEL)?;
+        }
+    }
     // A handoff receipt (H4) is taken on any start: the frozen guide goes
     // first, or the reason it wasn't accepted.
     let handoff = payload.get(crate::handoff::RECEIPT_FIELD).map(|r| {
@@ -1237,6 +1250,24 @@ mod tests {
         assert_eq!(provenance(proposal), by_consolidation, "neither a reclassification nor a later stamp rewrites the first writer");
 
         post("mcp__agentops__add_note", json!({ "path": repo }), "Wrote x.md.\nresult: {\"node_id\":999999,\"written\":true,\"already_exists\":false}".to_string(), "s3");
+    }
+
+    #[test]
+    fn a_session_start_records_its_model_once_and_again_only_when_it_changes() {
+        let (_dir, store, repo) = store();
+        let start = |model: Option<&str>, source: &str| {
+            let mut payload = json!({ "session_id": "c1", "source": source, "agent": "codex" });
+            if let Some(m) = model {
+                payload["model"] = json!(m);
+            }
+            handle(store.as_ref(), &repo, "sessionstart", &payload).unwrap();
+        };
+        start(Some("gpt-5.6-terra"), "startup");
+        start(Some("gpt-5.6-terra"), "resume");
+        start(None, "compact");
+        start(Some("gpt-5.4-mini"), "resume");
+        let models: Vec<String> = store.session_events(&repo, "c1").unwrap().into_iter().filter(|e| e.event_kind == SESSION_MODEL).map(|e| e.description).collect();
+        assert_eq!(models, ["gpt-5.6-terra", "gpt-5.4-mini"]);
     }
 
     #[test]

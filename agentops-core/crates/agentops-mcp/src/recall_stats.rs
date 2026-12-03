@@ -115,7 +115,8 @@ pub fn recall_stats(store: &dyn GraphStore, repo: &str, since: Option<&str>) -> 
     let shown: Vec<_> = store.recall_shown_rows(repo, None, since)?.into_iter().filter(|r| real(&r.session_id)).collect();
     let followed: Vec<_> = store.session_events_for_repo(repo, Some(MEMORY_FOLLOWED))?.into_iter().filter(|e| real(&e.session_id) && since.is_none_or(|s| e.created_at.as_str() >= s)).collect();
 
-    // A session's model: the one that produced most of its output.
+    // A session's model: the one that produced most of its output, else
+    // (Codex has no usage rows) the last one its session start named.
     let mut models: HashMap<String, (i64, String)> = HashMap::new();
     for u in store.session_usage_for_repo(repo)? {
         let best = models.entry(u.session_id).or_insert((i64::MIN, String::new()));
@@ -123,6 +124,8 @@ pub fn recall_stats(store: &dyn GraphStore, repo: &str, since: Option<&str>) -> 
             *best = (u.output_tokens, u.model);
         }
     }
+    // Events come oldest first, so the last one per session stays.
+    let started: HashMap<String, String> = store.session_events_for_repo(repo, Some(crate::hooks::SESSION_MODEL))?.into_iter().filter(|e| real(&e.session_id)).map(|e| (e.session_id, e.description)).collect();
     type Writer = (String, String, String);
     let mut nodes: HashMap<i64, (String, Writer)> = HashMap::new();
     let mut info_of = |id: i64| -> Result<(String, Writer)> {
@@ -132,7 +135,7 @@ pub fn recall_stats(store: &dyn GraphStore, repo: &str, since: Option<&str>) -> 
         let node = store.get_node(repo, id)?;
         let class = node.as_ref().map(|n| n.memory_class.as_db_str().to_string()).unwrap_or_else(|| "(gone)".to_string());
         let p = node.map(|n| n.provenance).unwrap_or_default();
-        let model = p.session.as_ref().and_then(|s| models.get(s)).map(|(_, m)| m.clone());
+        let model = p.session.as_ref().and_then(|s| models.get(s).map(|(_, m)| m).or_else(|| started.get(s))).cloned();
         let writer = (p.agent.unwrap_or_else(|| UNKNOWN.into()), model.unwrap_or_else(|| UNKNOWN.into()), p.origin.map_or(UNKNOWN, |o| o.as_db_str()).to_string());
         nodes.insert(id, (class.clone(), writer.clone()));
         Ok((class, writer))
@@ -253,6 +256,22 @@ mod tests {
             ("codex".into(), UNKNOWN.into(), "agent".into(), 1, 0),
             (UNKNOWN.into(), UNKNOWN.into(), UNKNOWN.into(), 1, 0),
         ]);
+    }
+
+    #[test]
+    fn a_codex_memory_takes_its_model_from_the_session_start_when_usage_has_none() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let (a, b) = (memory(&store, "a"), memory(&store, "b"));
+        let by = |agent: &str, session: &str| agentops_graph::Provenance { agent: Some(agent.into()), session: Some(session.into()), origin: Some(agentops_graph::Origin::Agent) };
+        store.set_provenance("r", a, &by("claude-code", "w1")).unwrap();
+        store.set_provenance("r", b, &by("codex", "w2")).unwrap();
+        store.upsert_session_usage(agentops_graph::NewSessionUsage { repo: "r".into(), session_id: "w1".into(), model: "claude-opus-5-5".into(), input_tokens: 0, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0, cost_estimate_usd: 0.0, peak_context_tokens: 0, session_started_at: String::new(), session_ended_at: String::new() }).unwrap();
+        for (session, model) in [("w1", "from-hook"), ("w2", "gpt-5.5"), ("w2", "gpt-5.6-terra")] {
+            store.record_session_event("r", session, "SessionStart", model, None, crate::hooks::SESSION_MODEL).unwrap();
+        }
+        store.claim_shown("r", "s1", "main#0", &[a, b], "prompt_seed").unwrap();
+        let models: Vec<_> = recall_stats(&store, "r", None).unwrap().by_writer.into_iter().map(|r| (r.agent, r.model)).collect();
+        assert_eq!(models, vec![("claude-code".into(), "claude-opus-5-5".into()), ("codex".into(), "gpt-5.6-terra".into())], "usage wins; else the latest session-start model");
     }
 
     #[test]
