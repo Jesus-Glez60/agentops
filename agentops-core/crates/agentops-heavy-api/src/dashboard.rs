@@ -1210,6 +1210,56 @@ pub(crate) async fn cancel_handoff_json(State(state): State<AppState>, user: Opt
     reply(result)
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct ReceiveBody {
+    to_session: String,
+    agent: String,
+    content_hash: String,
+}
+
+/// `POST /repos/{id}/sessions/handoff/{receipt_id}/receive` -- binds a
+/// receipt to the incoming session and returns the frozen guide (H5a): the
+/// router binds it itself, since its receiver's hooks may not run. The
+/// same session presenting it again gets the guide again. Any refusal
+/// (taken, cancelled, expired, wrong hash or agent) is a 409 with `error`.
+pub(crate) async fn receive_handoff_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, receipt_id)): AxumPath<(String, i64)>, Query(q): Query<TenantQuery>, Json(body): Json<ReceiveBody>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_and_capability(&state, &user, q.tenant.as_deref()).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        with_connection(&state, &tenant, &id, |_, _, store, repo| {
+            Ok(match agentops_mcp::handoff::receive(store, repo, &body.to_session, &body.agent, receipt_id, &body.content_hash) {
+                Ok(guide) => json!({ "guide": guide }),
+                Err(e) => json!({ "refused": format!("{e:#}") }),
+            })
+        })
+    })
+    .await;
+    match reply(result) {
+        (StatusCode::OK, Json(body)) if body.get("refused").is_some() => (StatusCode::CONFLICT, Json(json!({ "error": body["refused"] }))),
+        other => other,
+    }
+}
+
+/// `GET /repos/{id}/sessions/{session}/handoff` -- the session's open
+/// handoff (bound, or live and unbound), or `{"handoff": null}`. The router
+/// recovers a receipt whose handoff reply was lost through it (H5a).
+pub(crate) async fn open_handoff_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, session)): AxumPath<(String, String)>, Query(q): Query<TenantQuery>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_and_capability(&state, &user, q.tenant.as_deref()).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        with_connection(&state, &tenant, &id, |_, _, store, repo| {
+            let open = store.open_handoff_from(repo, &session)?;
+            Ok(json!({ "handoff": open.map(|h| json!({ "receipt_id": h.receipt_id, "content_hash": h.content_hash, "from_agent": h.from_agent, "to_agent": h.to_agent, "to_session": h.to_session, "trigger": h.trigger, "created_at": h.created_at })) }))
+        })
+    })
+    .await;
+    reply(result)
+}
+
 /// `POST /repos/{id}/memories/consolidate/candidates` -- the batch dry
 /// run: every near-duplicate pair in the repo not already proposed or
 /// rejected unchanged, with titles. Writes nothing; needs no key.
@@ -1898,6 +1948,37 @@ mod tests {
         assert!(taken["output"]["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("migrate the ledger"), "{taken:?}");
         let (_, plain) = post("hooks/sessionstart", json!({ "session_id": "s3", "source": "startup" })).await;
         assert!(plain["handoff_bound"].is_null(), "no receipt, no field value: {plain:?}");
+
+        // H5a: the router binds a receipt itself, and finds a session's open
+        // handoff when its handoff reply was lost.
+        let get = |rest: String| {
+            let req = Request::builder().method("GET").uri(format!("/repos/{connection_id}/{rest}")).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                (resp.status(), body_json(resp).await)
+            }
+        };
+        let (status, open) = get("sessions/s1/handoff".into()).await;
+        assert_eq!((status, &open["handoff"]["to_session"], &open["handoff"]["trigger"]), (axum::http::StatusCode::OK, &json!("s2"), &json!("quota")), "{open:?}");
+        let (_, none) = get("sessions/s3/handoff".into()).await;
+        assert!(none["handoff"].is_null(), "{none:?}");
+        let receive = |session: &str, agent: &str, hash: &Value| json!({ "to_session": session, "agent": agent, "content_hash": hash });
+        let hash = &again["receipt"]["content_hash"];
+        let (status, body) = post(&format!("sessions/handoff/{}/receive", presented["receipt_id"]), receive("s2", "codex", hash)).await;
+        assert!(status == axum::http::StatusCode::OK && body["guide"].as_str().unwrap().contains("migrate the ledger"), "the taker can present it again: {status} {body:?}");
+        let (status, body) = post(&format!("sessions/handoff/{}/receive", presented["receipt_id"]), receive("s9", "codex", hash)).await;
+        assert!(status == axum::http::StatusCode::CONFLICT && body["error"].as_str().unwrap().contains("already taken"), "{status} {body:?}");
+
+        let (_, fresh) = post("sessions/handoff", json!({ "session_id": "s2", "from_agent": "codex", "to_agent": "claude-code" })).await;
+        let id = &fresh["receipt"]["receipt_id"];
+        let (status, body) = post(&format!("sessions/handoff/{id}/receive"), receive("s4", "codex", &fresh["receipt"]["content_hash"])).await;
+        assert!(status == axum::http::StatusCode::CONFLICT && body["error"].as_str().unwrap().contains("issued to claude-code"), "wrong agent: {body:?}");
+        let (status, body) = post(&format!("sessions/handoff/{id}/receive"), receive("s4", "claude-code", &json!("0000"))).await;
+        assert!(status == axum::http::StatusCode::CONFLICT && body["error"].as_str().unwrap().contains("hash"), "wrong hash: {body:?}");
+        let (status, body) = post(&format!("sessions/handoff/{id}/receive"), receive("s4", "claude-code", &fresh["receipt"]["content_hash"])).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body:?}");
+        assert_eq!(get("sessions/s2/handoff".into()).await.1["handoff"]["to_session"], json!("s4"));
     }
 
     #[tokio::test]

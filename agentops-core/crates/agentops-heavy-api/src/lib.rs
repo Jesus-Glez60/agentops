@@ -307,6 +307,8 @@ fn build_router_with_tools_flag(
         .route("/repos/{id}/memories/proposals/{proposal_id}/{decision}", post(dashboard::decide_proposal_json))
         .route("/repos/{id}/sessions/handoff", post(dashboard::handoff_json))
         .route("/repos/{id}/sessions/handoff/{receipt_id}/cancel", post(dashboard::cancel_handoff_json))
+        .route("/repos/{id}/sessions/handoff/{receipt_id}/receive", post(dashboard::receive_handoff_json))
+        .route("/repos/{id}/sessions/{session}/handoff", get(dashboard::open_handoff_json))
         .route("/libraries", get(libraries_http::list_libraries_json))
         .route("/libraries/tools/{name}", post(libraries_http::call_library_tool_json))
         .route("/libraries/{slug}", get(libraries_http::get_library_json));

@@ -135,6 +135,55 @@ pub(crate) fn cancel_receipt(path: &Path, timeout: Duration, receipt_id: i64) ->
     }
 }
 
+/// What binding a receipt gave: the frozen guide, or a refusal (taken,
+/// cancelled, expired, wrong hash or agent) that retrying won't change.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Received {
+    Guide(String),
+    Refused(String),
+}
+
+/// Binds `receipt_id` to `to_session` (H5a): the router does this itself,
+/// since its receiver's hooks may not run. `Err` is a transport failure,
+/// which is safe to retry: the same session presenting a receipt again is
+/// accepted.
+pub(crate) fn receive_receipt(path: &Path, timeout: Duration, receipt_id: i64, to_session: &str, agent: &str, content_hash: &str) -> Result<Received> {
+    match read_remote_marker(path) {
+        Some(m) => match remote_send_within(&m, &format!("sessions/handoff/{receipt_id}/receive"), Some(&json!({ "to_session": to_session, "agent": agent, "content_hash": content_hash })), timeout) {
+            Ok(reply) => Ok(Received::Guide(reply["guide"].as_str().context("reading the receive reply")?.to_string())),
+            // remote_send_within reports a non-2xx as "… returned 409: …".
+            Err(e) if format!("{e:#}").contains(" returned 409") => Ok(Received::Refused(format!("{e:#}"))),
+            Err(e) => Err(e),
+        },
+        None => Ok(match agentops_mcp::handoff::receive(agentops_mcp::open_store(path)?.as_ref(), &agentops_mcp::repo_name(path), to_session, agent, receipt_id, content_hash) {
+            Ok(guide) => Received::Guide(guide),
+            Err(e) => Received::Refused(format!("{e:#}")),
+        }),
+    }
+}
+
+/// A session's open handoff, as the router needs it to recover a receipt
+/// whose handoff reply was lost.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OpenHandoff {
+    pub(crate) receipt_id: i64,
+    pub(crate) content_hash: String,
+    pub(crate) to_agent: String,
+    pub(crate) to_session: Option<String>,
+}
+
+/// The open handoff (bound, or live and unbound) `session` gave, if any.
+pub(crate) fn open_handoff_of(path: &Path, timeout: Duration, session: &str) -> Result<Option<OpenHandoff>> {
+    match read_remote_marker(path) {
+        Some(m) => {
+            let reply = remote_send_within(&m, &format!("sessions/{session}/handoff"), None, timeout)?;
+            let h = &reply["handoff"];
+            Ok((!h.is_null()).then(|| OpenHandoff { receipt_id: h["receipt_id"].as_i64().unwrap_or_default(), content_hash: h["content_hash"].as_str().unwrap_or_default().to_string(), to_agent: h["to_agent"].as_str().unwrap_or_default().to_string(), to_session: h["to_session"].as_str().map(String::from) }))
+        }
+        None => Ok(agentops_mcp::open_store(path)?.open_handoff_from(&agentops_mcp::repo_name(path), session)?.map(|h| OpenHandoff { receipt_id: h.receipt_id, content_hash: h.content_hash, to_agent: h.to_agent, to_session: h.to_session })),
+    }
+}
+
 /// Keeps a new handoff in this checkout: the pending receipt its receiver
 /// presents and its cancel reads, then the session's place on the list.
 /// If either can't be kept, the handoff is cancelled, since a half-kept
@@ -317,6 +366,24 @@ mod tests {
         assert!(err.contains("so the handoff was cancelled") && err.contains("unreadable"), "{err}");
         assert!(read_pending(dir.path()).is_none(), "the receipt it wrote is gone");
         assert!(agentops_mcp::open_store(dir.path()).unwrap().open_handoff_from(&repo, "s1").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_router_binds_a_receipt_itself_and_finds_a_sessions_open_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = recorded(dir.path(), "s1");
+        let t = Duration::from_secs(5);
+        assert_eq!(open_handoff_of(dir.path(), t, "s1").unwrap(), None);
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        let done = agentops_mcp::handoff::hand_off_as(store.as_ref(), &repo, "s1", "claude-code", "codex", None, None, agentops_graph::HandoffTrigger::Quota).unwrap();
+        drop(store);
+        let open = open_handoff_of(dir.path(), t, "s1").unwrap().unwrap();
+        assert_eq!((open.receipt_id, open.to_agent.as_str(), open.to_session.as_deref()), (done.receipt.receipt_id, "codex", None));
+        let id = done.receipt.receipt_id;
+        assert!(matches!(receive_receipt(dir.path(), t, id, "s2", "codex", &done.receipt.content_hash).unwrap(), Received::Guide(g) if g == done.guide));
+        assert!(matches!(receive_receipt(dir.path(), t, id, "s2", "codex", &done.receipt.content_hash).unwrap(), Received::Guide(_)), "the taker can present it again");
+        assert!(matches!(receive_receipt(dir.path(), t, id, "s3", "codex", &done.receipt.content_hash).unwrap(), Received::Refused(e) if e.contains("already taken")));
+        assert_eq!(open_handoff_of(dir.path(), t, "s1").unwrap().unwrap().to_session.as_deref(), Some("s2"));
     }
 
     #[test]
