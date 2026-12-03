@@ -61,3 +61,12 @@ Facts only, each tied to a file, a commit or a command's output. Anything not ch
 - **Row 9 has not run.** At 17:24 UTC Claude Code's 5-hour window was at 30% (reset 20:50 UTC) and its weekly window at 75%. The run's trigger is 85% on either window.
   - **Task, agreed with the author:** the shared Postgres test helper for the ten `AGENTOPS_TEST_DATABASE_URL` skip sites (gotcha 54237).
   - **Bounds:** branch `h5b1-live`, `--max-turns 8`, abort if Codex passes 35%.
+
+## 5. Deferred
+On 2026-12-03 the author moved the multi-agent work to a separate project, "Multi-agent router" (decision 594611; Milestones doc under H5), and the Hermes milestones continue with Claude Code only. Moved:
+- **Row 9 live:** the task and bounds are agreed, as in §4.
+- **Codex → Claude Code live.**
+- **Codex hook trust** and the live `session_model` check.
+- **H5b2.**
+
+The reason: a free Codex plan at 31% of its 30-day window, with each turn costing about 3 points (gotcha 594523).
