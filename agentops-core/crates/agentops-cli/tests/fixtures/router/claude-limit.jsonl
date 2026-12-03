@@ -1,0 +1,4 @@
+{"type": "system", "subtype": "init", "session_id": "cbe1eac6-ba4e-40f6-af55-40d2bcc4b5bb"}
+{"type": "assistant", "session_id": "cbe1eac6-ba4e-40f6-af55-40d2bcc4b5bb", "error": "rate_limit", "message": {"content": [{"type": "text", "text": "You've hit your weekly limit \u00b7 resets Dec 6 at 3pm (America/Tijuana)"}]}}
+{"type": "rate_limit_event", "session_id": "cbe1eac6-ba4e-40f6-af55-40d2bcc4b5bb", "rate_limit_info": {"status": "rejected", "resetsAt": 1796623200, "rateLimitType": "seven_day", "utilization": 1.0, "overageStatus": "rejected", "unifiedWindows": {"five_hour": {"utilization": 1.0, "resetsAt": 1796259000, "status": "rejected"}, "seven_day": {"utilization": 1.0, "resetsAt": 1796623200, "status": "rejected"}}}}
+{"type": "result", "subtype": "success", "session_id": "cbe1eac6-ba4e-40f6-af55-40d2bcc4b5bb", "is_error": true, "api_error_status": 429, "result": "You've hit your weekly limit \u00b7 resets Dec 6 at 3pm (America/Tijuana)"}

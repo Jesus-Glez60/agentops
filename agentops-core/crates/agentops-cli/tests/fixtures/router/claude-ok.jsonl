@@ -1,0 +1,4 @@
+{"type": "system", "subtype": "init", "session_id": "cbe1eac6-ba4e-40f6-af55-40d2bcc4b5bb"}
+{"type": "assistant", "session_id": "cbe1eac6-ba4e-40f6-af55-40d2bcc4b5bb", "message": {"content": [{"type": "text", "text": "ok"}]}}
+{"type": "rate_limit_event", "session_id": "cbe1eac6-ba4e-40f6-af55-40d2bcc4b5bb", "rate_limit_info": {"status": "allowed_warning", "resetsAt": 1796259000, "rateLimitType": "five_hour", "utilization": 0.94, "overageStatus": "rejected", "overageDisabledReason": "org_level_disabled", "isUsingOverage": false, "surpassedThreshold": 0.9, "unifiedWindows": {"five_hour": {"utilization": 0.94, "resetsAt": 1796259000, "status": "allowed_warning", "surpassedThreshold": 0.9}, "seven_day": {"utilization": 0.61, "resetsAt": 1796623200, "status": "allowed"}}, "overageEnabled": false}}
+{"type": "result", "subtype": "success", "session_id": "cbe1eac6-ba4e-40f6-af55-40d2bcc4b5bb", "is_error": false, "api_error_status": null, "result": "ok"}

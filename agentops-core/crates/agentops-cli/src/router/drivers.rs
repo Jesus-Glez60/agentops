@@ -1,0 +1,333 @@
+//! The real agents behind `AgentDriver`: one `claude -p` or `codex exec`
+//! process per turn, run in the repo root, its JSON lines parsed as they
+//! arrive. Claude Code's stream reports usage on every turn
+//! (`rate_limit_event`); Codex's doesn't, and its limit is left to H5b
+//! (no recorded fixture yet), so a Codex failure is never a quota here.
+
+use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use super::{says_done, Agent, AgentDriver, Failure, Interrupted, Reading, Session, TurnOutcome};
+
+/// Runs both agents. `claude` and `codex` are the programs to spawn, so a
+/// test can point them at a script.
+pub(crate) struct Drivers {
+    pub(crate) root: PathBuf,
+    pub(crate) claude: PathBuf,
+    pub(crate) codex: PathBuf,
+    pub(crate) permission_mode: String,
+    pub(crate) sandbox: String,
+    pub(crate) turn_timeout: Duration,
+    /// Set by Ctrl-C: the running turn is stopped.
+    pub(crate) interrupted: Arc<AtomicBool>,
+}
+
+pub(crate) fn claude_args(session: &Session, prompt: &str, permission_mode: &str) -> Vec<String> {
+    let mut args: Vec<String> = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", permission_mode].iter().map(|s| s.to_string()).collect();
+    match session {
+        Session::New(Some(id)) => args.extend(["--session-id".into(), id.clone()]),
+        Session::Resume(id) => args.extend(["--resume".into(), id.clone()]),
+        Session::New(None) => {}
+    }
+    args.extend(["--".into(), prompt.into()]);
+    args
+}
+
+/// `--sandbox` goes before `resume`: Codex reads it there.
+pub(crate) fn codex_args(session: &Session, prompt: &str, sandbox: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec!["exec".into(), "--sandbox".into(), sandbox.into()];
+    if let Session::Resume(id) = session {
+        args.extend(["resume".into(), id.clone()]);
+    }
+    args.extend(["--json".into(), "--".into(), prompt.into()]);
+    args
+}
+
+/// Folds Claude Code stream-json lines into a turn's outcome.
+#[derive(Default)]
+pub(crate) struct ClaudeStream {
+    pub(crate) outcome: TurnOutcome,
+}
+
+impl ClaudeStream {
+    pub(crate) fn line(&mut self, v: &Value) {
+        if let Some(id) = v["session_id"].as_str() {
+            self.outcome.session_id = id.to_string();
+        }
+        match v["type"].as_str() {
+            Some("assistant") => {
+                let text: String = v["message"]["content"].as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
+                if !text.is_empty() {
+                    self.outcome.last_message = text;
+                }
+                if let Some(kind) = v["error"].as_str() {
+                    self.failure().kind = Some(kind.to_string());
+                }
+            }
+            Some("rate_limit_event") => self.outcome.reading = Some(claude_reading(&v["rate_limit_info"])),
+            Some("result") => {
+                if let Some(text) = v["result"].as_str() {
+                    if v["is_error"].as_bool() == Some(true) {
+                        self.failure().message = text.to_string();
+                    } else if self.outcome.last_message.is_empty() {
+                        self.outcome.last_message = text.to_string();
+                    }
+                }
+                if v["is_error"].as_bool() == Some(true) {
+                    let status = v["api_error_status"].as_u64().map(|s| s as u16);
+                    self.failure().http_status = status;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn failure(&mut self) -> &mut Failure {
+        self.outcome.failure.get_or_insert_with(Failure::default)
+    }
+
+    pub(crate) fn finish(mut self) -> TurnOutcome {
+        self.outcome.done = says_done(&self.outcome.last_message);
+        self.outcome
+    }
+}
+
+/// `rate_limit_info` to a reading: `blocked_until` is the latest reset of
+/// the windows that refused (or the event's own, when it refused with no
+/// per-window detail).
+pub(crate) fn claude_reading(info: &Value) -> Reading {
+    let status = info["status"].as_str().unwrap_or_default().to_string();
+    let windows = info["unifiedWindows"].as_object();
+    let mut blocked_until = windows.into_iter().flatten().filter(|(_, w)| w["status"].as_str() == Some("rejected")).filter_map(|(_, w)| w["resetsAt"].as_i64()).max();
+    if blocked_until.is_none() && status == "rejected" {
+        blocked_until = info["resetsAt"].as_i64();
+    }
+    Reading { utilization: info["utilization"].as_f64(), status, blocked_until }
+}
+
+/// Folds `codex exec --json` lines into a turn's outcome.
+#[derive(Default)]
+pub(crate) struct CodexStream {
+    pub(crate) outcome: TurnOutcome,
+}
+
+impl CodexStream {
+    pub(crate) fn line(&mut self, v: &Value) {
+        match v["type"].as_str() {
+            Some("thread.started") => self.outcome.session_id = v["thread_id"].as_str().unwrap_or_default().to_string(),
+            Some("item.completed") if v["item"]["type"].as_str() == Some("agent_message") => self.outcome.last_message = v["item"]["text"].as_str().unwrap_or_default().to_string(),
+            Some("turn.failed") | Some("error") => {
+                let message = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or("codex reported an error").to_string();
+                self.outcome.failure = Some(Failure { kind: None, http_status: None, message });
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> TurnOutcome {
+        self.outcome.done = says_done(&self.outcome.last_message);
+        self.outcome
+    }
+}
+
+impl AgentDriver for Drivers {
+    fn run_turn(&mut self, agent: Agent, session: &Session, prompt: &str, on_session: &mut dyn FnMut(&str) -> Result<()>) -> Result<TurnOutcome> {
+        let (program, args) = match agent {
+            Agent::ClaudeCode => (&self.claude, claude_args(session, prompt, &self.permission_mode)),
+            Agent::Codex => (&self.codex, codex_args(session, prompt, &self.sandbox)),
+        };
+        if self.interrupted.load(Ordering::SeqCst) {
+            return Err(Interrupted.into());
+        }
+        // A chosen or resumed id is known before the turn starts.
+        if let Session::New(Some(id)) | Session::Resume(id) = session {
+            on_session(id)?;
+        }
+        // Its own process group, so a stop reaches the agent's tool
+        // processes too, and the terminal's Ctrl-C reaches only the router.
+        let mut child = Command::new(program).args(&args).current_dir(&self.root).process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().with_context(|| format!("starting {}", program.display()))?;
+        let stdout = child.stdout.take().context("no stdout")?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let deadline = Instant::now() + self.turn_timeout;
+        let (mut claude, mut codex) = (ClaudeStream::default(), CodexStream::default());
+        let mut announced = !matches!(session, Session::New(None));
+        loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(200))) {
+                Ok(line) => {
+                    let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                    match agent {
+                        Agent::ClaudeCode => claude.line(&v),
+                        Agent::Codex => codex.line(&v),
+                    }
+                    if !announced && agent == Agent::Codex && !codex.outcome.session_id.is_empty() {
+                        announced = true;
+                        if let Err(e) = on_session(&codex.outcome.session_id) {
+                            stop(&mut child);
+                            return Err(e);
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) if self.interrupted.load(Ordering::SeqCst) => {
+                    stop(&mut child);
+                    return Err(Interrupted.into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
+                    stop(&mut child);
+                    anyhow::bail!("{} turn timed out after {:?}", agent.as_str(), self.turn_timeout);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        let status = child.wait()?;
+        let outcome = match agent {
+            Agent::ClaudeCode => claude.finish(),
+            Agent::Codex => codex.finish(),
+        };
+        if outcome.session_id.is_empty() {
+            anyhow::bail!("{} exited ({status}) without a session id", agent.as_str());
+        }
+        if !announced {
+            on_session(&outcome.session_id)?;
+        }
+        Ok(outcome)
+    }
+}
+
+/// SIGTERM to the turn's process group, then SIGKILL after 10 s.
+fn stop(child: &mut std::process::Child) {
+    let group = format!("-{}", child.id());
+    let _ = Command::new("kill").args(["-TERM", "--", &group]).status();
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = Command::new("kill").args(["-KILL", "--", &group]).status();
+    let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Vec<Value> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/router").join(name);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    }
+
+    #[test]
+    fn a_real_claude_stream_gives_the_session_the_warning_and_the_reply() {
+        let mut s = ClaudeStream::default();
+        fixture("claude-ok.jsonl").iter().for_each(|v| s.line(v));
+        let o = s.finish();
+        assert!(!o.session_id.is_empty() && o.failure.is_none() && !o.done, "{o:?}");
+        let r = o.reading.unwrap();
+        assert_eq!((r.status.as_str(), r.blocked_until), ("allowed_warning", None), "a warning, even with overageStatus rejected, blocks nothing");
+        assert!(r.utilization.unwrap() > 0.9);
+    }
+
+    #[test]
+    fn a_claude_limit_reads_as_rejected_until_the_latest_refusing_window_resets() {
+        let mut s = ClaudeStream::default();
+        fixture("claude-limit.jsonl").iter().for_each(|v| s.line(v));
+        let o = s.finish();
+        assert_eq!(o.reading.as_ref().map(|r| (r.status.as_str(), r.blocked_until)), Some(("rejected", Some(1796623200))), "{o:?}");
+        assert_eq!(super::super::classify(&o), Some(super::super::FailureClass::Quota { blocked_until: Some(1796623200) }));
+        assert_eq!(o.failure.unwrap().http_status, Some(429));
+    }
+
+    #[test]
+    fn a_real_codex_stream_gives_the_thread_and_the_reply_and_a_failure_is_never_quota() {
+        let mut s = CodexStream::default();
+        fixture("codex-ok.jsonl").iter().for_each(|v| s.line(v));
+        let o = s.finish();
+        assert_eq!((o.session_id.is_empty(), o.last_message.as_str(), o.done), (false, "ok", false));
+        let mut s = CodexStream::default();
+        fixture("codex-failed.jsonl").iter().for_each(|v| s.line(v));
+        let o = s.finish();
+        assert_eq!(super::super::classify(&o), Some(super::super::FailureClass::Other), "{o:?}");
+    }
+
+    #[test]
+    fn the_args_resume_by_id_and_put_codexs_sandbox_before_resume() {
+        assert_eq!(claude_args(&Session::New(Some("u".into())), "p", "acceptEdits")[6..], ["--session-id", "u", "--", "p"]);
+        assert_eq!(claude_args(&Session::Resume("u".into()), "p", "acceptEdits")[6..], ["--resume", "u", "--", "p"]);
+        assert_eq!(codex_args(&Session::Resume("t".into()), "p", "workspace-write"), ["exec", "--sandbox", "workspace-write", "resume", "t", "--json", "--", "p"]);
+    }
+
+    /// A turn past its timeout is stopped with its whole process group: the
+    /// agent's own child (a tool it ran) dies with it.
+    #[test]
+    fn a_timed_out_turn_kills_the_agents_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hang.sh");
+        let pidfile = dir.path().join("tool.pid");
+        std::fs::write(&script, format!("#!/bin/sh\nsleep 300 &\necho $! > {}\nwait\n", pidfile.display())).unwrap();
+        std::process::Command::new("chmod").args(["+x", script.to_str().unwrap()]).status().unwrap();
+        let mut d = Drivers { root: dir.path().to_path_buf(), claude: script.clone(), codex: script, permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), turn_timeout: Duration::from_secs(2), interrupted: Arc::default() };
+        let err = d.run_turn(Agent::Codex, &Session::New(None), "go", &mut |_: &str| Ok(())).unwrap_err().to_string();
+        assert!(err.contains("timed out"), "{err}");
+        let tool = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
+        // Gone, or a zombie waiting for a reaper (a container's PID 1 may
+        // not reap); allow the signal a moment to land.
+        let running = || {
+            let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", &tool]).output().unwrap();
+            let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            !stat.is_empty() && !stat.starts_with('Z')
+        };
+        let until = Instant::now() + Duration::from_secs(3);
+        while running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!running(), "the agent's tool process {tool} outlived the stop");
+    }
+
+    #[test]
+    fn an_interrupt_stops_the_turn() {
+        let interrupted: Arc<AtomicBool> = Arc::default();
+        let mut d = Drivers { root: ".".into(), claude: "sleep".into(), codex: "sleep".into(), permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), turn_timeout: Duration::from_secs(60), interrupted: interrupted.clone() };
+        interrupted.store(true, Ordering::SeqCst);
+        let err = d.run_turn(Agent::Codex, &Session::New(None), "go", &mut |_: &str| Ok(())).unwrap_err();
+        assert!(err.downcast_ref::<Interrupted>().is_some(), "{err}");
+    }
+
+    /// Both agents run in the repo root: a fake agent prints its cwd.
+    #[test]
+    fn both_drivers_run_their_agent_in_the_repo_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-agent.sh");
+        std::fs::write(&script, "#!/bin/sh\nprintf '{\"type\":\"thread.started\",\"thread_id\":\"t1\"}\\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"%s\\\\nDONE\"}}\\n' \"$(pwd -P)\"\nprintf '{\"type\":\"system\",\"session_id\":\"s1\"}\\n{\"type\":\"assistant\",\"session_id\":\"s1\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\\\\nDONE\"}]}}\\n' \"$(pwd -P)\"\n").unwrap();
+        std::process::Command::new("chmod").args(["+x", script.to_str().unwrap()]).status().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let want = root.path().canonicalize().unwrap().to_string_lossy().to_string();
+        let mut d = Drivers { root: root.path().to_path_buf(), claude: script.clone(), codex: script, permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), turn_timeout: Duration::from_secs(20), interrupted: Arc::default() };
+        for agent in [Agent::ClaudeCode, Agent::Codex] {
+            let mut seen = Vec::new();
+            let o = d.run_turn(agent, &Session::New(None), "go", &mut |id: &str| {
+                seen.push(id.to_string());
+                Ok(())
+            }).unwrap();
+            assert!(o.last_message.starts_with(&want) && o.done, "{agent:?}: {o:?}");
+            assert_eq!(seen.len(), 1, "the session is announced once");
+        }
+    }
+}

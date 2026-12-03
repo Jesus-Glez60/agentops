@@ -1,0 +1,273 @@
+//! `agentops route`: wires the router to the real agents, H4's handoff
+//! calls and the terminal, and holds the one-writer guards: one router per
+//! checkout (a lock file) and no worktrees (a receipt binds per checkout).
+//! A separate clone of the same repo can't be detected.
+
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+
+use super::drivers::Drivers;
+use super::{Agent, Clock, Handoffs, Notifier, OnReset, Router, Settings};
+use crate::handoff_cmd::{self, OpenHandoff, Received};
+
+/// How long a handoff call may take: it makes one LLM call.
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub(crate) struct Options {
+    pub(crate) path: PathBuf,
+    pub(crate) task: String,
+    pub(crate) agent: String,
+    pub(crate) max_turns: u32,
+    pub(crate) switch_threshold: String,
+    pub(crate) on_reset: Option<String>,
+    pub(crate) handoff_at: Option<f64>,
+    pub(crate) permission_mode: String,
+    pub(crate) sandbox: String,
+    pub(crate) turn_timeout: String,
+}
+
+/// Runs the task and returns the exit code.
+pub(crate) fn run(o: Options) -> Result<i32> {
+    let start = Agent::parse(&o.agent).with_context(|| format!("--agent {}: expected claude-code or codex", o.agent))?;
+    let root = repo_root(&o.path)?;
+    refuse_worktree(&root)?;
+    let _lock = RouteLock::take(&root)?;
+    let repo_setting = std::fs::read_to_string(root.join(".agentops/router.toml")).ok();
+    let global_setting = dirs::config_dir().and_then(|d| std::fs::read_to_string(d.join("agentops/router.toml")).ok());
+    let on_reset = resolve_on_reset(o.on_reset.as_deref(), repo_setting.as_deref(), global_setting.as_deref())?;
+    let interrupted = on_ctrl_c();
+    let settings = Settings { max_turns: o.max_turns, switch_threshold: parse_duration(&o.switch_threshold)?.as_secs() as i64, on_reset, handoff_at: o.handoff_at };
+    let mut drivers = Drivers { root: root.clone(), claude: "claude".into(), codex: "codex".into(), permission_mode: o.permission_mode, sandbox: o.sandbox, turn_timeout: parse_duration(&o.turn_timeout)?, interrupted: interrupted.clone() };
+    let mut handoffs = RealHandoffs { path: root };
+    let mut clock = SystemClock { interrupted };
+    let mut terminal = Terminal;
+    let exit = Router { driver: &mut drivers, handoffs: &mut handoffs, clock: &mut clock, notifier: &mut terminal, settings, task: o.task }.run(start);
+    eprintln!("agentops route: {exit:?}");
+    Ok(exit as i32)
+}
+
+fn repo_root(path: &Path) -> Result<PathBuf> {
+    let out = std::process::Command::new("git").args(["rev-parse", "--show-toplevel"]).current_dir(path).output().context("running git")?;
+    anyhow::ensure!(out.status.success(), "{} is not in a git repository", path.display());
+    Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+/// A receipt binds per checkout (H4), so the router runs both agents in
+/// one: it refuses a worktree, whose git dir differs from the common one.
+pub(crate) fn refuse_worktree(root: &Path) -> Result<()> {
+    let ask = |arg: &str| -> Result<PathBuf> {
+        let out = std::process::Command::new("git").args(["rev-parse", "--path-format=absolute", arg]).current_dir(root).output()?;
+        Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+    };
+    let (dir, common) = (ask("--git-dir")?, ask("--git-common-dir")?);
+    anyhow::ensure!(dir == common, "{} is a git worktree: run agentops route in the main checkout, where both agents share one handed-off list", root.display());
+    Ok(())
+}
+
+/// One router per checkout: `.context/agentops-route.lock` holds the
+/// running router's pid; a lock whose process is gone is taken over.
+pub(crate) struct RouteLock(PathBuf);
+
+impl RouteLock {
+    pub(crate) fn take(root: &Path) -> Result<RouteLock> {
+        let path = root.join(".context/agentops-route.lock");
+        std::fs::create_dir_all(root.join(".context"))?;
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    write!(f, "{}", std::process::id())?;
+                    return Ok(RouteLock(path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let pid = std::fs::read_to_string(&path).unwrap_or_default();
+                    let alive = !pid.trim().is_empty() && std::process::Command::new("kill").args(["-0", pid.trim()]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+                    anyhow::ensure!(!alive, "another agentops route (pid {}) is running in this checkout", pid.trim());
+                    std::fs::remove_file(&path)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("couldn't take {}", path.display())
+    }
+}
+
+impl Drop for RouteLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The reset setting: this run's flag, then the repo's
+/// `.agentops/router.toml`, then the user's `~/.config/agentops/router.toml`
+/// (`on_reset = "switch-back" | "ask" | "notify"`), else notify.
+pub(crate) fn resolve_on_reset(flag: Option<&str>, repo: Option<&str>, global: Option<&str>) -> Result<OnReset> {
+    let from_toml = |text: Option<&str>, place: &str| -> Result<Option<String>> {
+        let Some(text) = text else { return Ok(None) };
+        let table: toml::Table = text.parse().with_context(|| format!("reading {place}"))?;
+        Ok(table.get("on_reset").and_then(|v| v.as_str()).map(String::from))
+    };
+    let chosen = match flag {
+        Some(f) => Some(f.to_string()),
+        None => match from_toml(repo, ".agentops/router.toml")? {
+            Some(v) => Some(v),
+            None => from_toml(global, "~/.config/agentops/router.toml")?,
+        },
+    };
+    match chosen {
+        None => Ok(OnReset::Notify),
+        Some(v) => OnReset::parse(&v).with_context(|| format!("on_reset {v:?}: expected switch-back, ask or notify")),
+    }
+}
+
+/// `90s`, `15m`, `2h`, or bare seconds.
+pub(crate) fn parse_duration(s: &str) -> Result<Duration> {
+    let (n, unit) = s.trim().split_at(s.trim().find(|c: char| !c.is_ascii_digit()).unwrap_or(s.trim().len()));
+    let n: u64 = n.parse().with_context(|| format!("duration {s:?}"))?;
+    Ok(Duration::from_secs(match unit {
+        "" | "s" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        other => anyhow::bail!("duration {s:?}: unknown unit {other:?}"),
+    }))
+}
+
+struct RealHandoffs {
+    path: PathBuf,
+}
+
+impl Handoffs for RealHandoffs {
+    fn hand_off(&mut self, from_session: &str, from: Agent, to: Agent, trigger: agentops_graph::HandoffTrigger, reason: &str) -> Result<agentops_mcp::handoff::HandedOff> {
+        handoff_cmd::hand_off_here(&self.path, from_session, from.as_str(), to.as_str(), Some(reason), trigger)
+    }
+    fn open_handoff_of(&mut self, session: &str) -> Result<Option<OpenHandoff>> {
+        handoff_cmd::open_handoff_of(&self.path, HANDOFF_TIMEOUT, session)
+    }
+    fn keep(&mut self, receipt: &agentops_mcp::handoff::Receipt) -> std::result::Result<(), String> {
+        handoff_cmd::keep_handoff(&self.path, receipt, HANDOFF_TIMEOUT).map(|_| ())
+    }
+    fn receive(&mut self, receipt_id: i64, to_session: &str, agent: Agent, content_hash: &str) -> Result<Received> {
+        handoff_cmd::receive_receipt(&self.path, HANDOFF_TIMEOUT, receipt_id, to_session, agent.as_str(), content_hash)
+    }
+    fn drop_pending(&mut self) {
+        let _ = std::fs::remove_file(handoff_cmd::pending_path(&self.path));
+    }
+    fn cancel(&mut self, receipt_id: i64) -> Result<()> {
+        handoff_cmd::cancel_receipt(&self.path, HANDOFF_TIMEOUT, receipt_id).map(|_| ())
+    }
+}
+
+/// The first Ctrl-C sets the flag: the running turn stops, and an
+/// unbound receipt is cancelled. A second one exits at once.
+fn on_ctrl_c() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let set = flag.clone();
+    std::thread::spawn(move || {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+        rt.block_on(async {
+            while tokio::signal::ctrl_c().await.is_ok() {
+                if set.swap(true, Ordering::SeqCst) {
+                    std::process::exit(130);
+                }
+                eprintln!("agentops route: stopping (Ctrl-C again to quit now)");
+            }
+        });
+    });
+    flag
+}
+
+struct SystemClock {
+    interrupted: Arc<AtomicBool>,
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> i64 {
+        crate::recall_eval::unix_secs() as i64
+    }
+    /// Returns early on Ctrl-C; the next turn then reports it.
+    fn sleep_until(&mut self, t: i64) {
+        while self.now() < t && !self.interrupted.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
+struct Terminal;
+
+impl Notifier for Terminal {
+    fn notify(&mut self, line: &str) {
+        eprintln!("agentops route: {line}");
+    }
+    fn ask(&mut self, question: &str) -> bool {
+        if !std::io::stdin().is_terminal() {
+            self.notify(&format!("{question} (no terminal to ask; not switching)"));
+            return false;
+        }
+        eprint!("agentops route: {question} [y/N] ");
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer).is_ok() && answer.trim().eq_ignore_ascii_case("y")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reset_setting_comes_from_the_flag_then_the_repo_then_the_user() {
+        let repo = Some(r#"on_reset = "switch-back""#);
+        let global = Some(r#"on_reset = "ask""#);
+        for (flag, repo, global, want) in [
+            (Some("notify"), repo, global, OnReset::Notify),
+            (None, repo, global, OnReset::SwitchBack),
+            (None, None, global, OnReset::Ask),
+            (None, Some("other = 1"), global, OnReset::Ask),
+            (None, None, None, OnReset::Notify),
+        ] {
+            assert_eq!(resolve_on_reset(flag, repo, global).unwrap(), want, "{flag:?} {repo:?} {global:?}");
+        }
+        assert!(resolve_on_reset(Some("later"), None, None).is_err());
+        assert!(resolve_on_reset(None, Some("on_reset = "), None).is_err());
+    }
+
+    #[test]
+    fn durations_take_seconds_minutes_and_hours() {
+        assert_eq!(parse_duration("15m").unwrap(), Duration::from_secs(900));
+        assert_eq!(parse_duration("2h").unwrap(), Duration::from_secs(7200));
+        assert_eq!(parse_duration("90").unwrap(), Duration::from_secs(90));
+        assert!(parse_duration("3d").is_err());
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git").args(args).current_dir(dir).env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "t@t").env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "t@t").output().unwrap();
+        assert!(ok.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+    }
+
+    #[test]
+    fn a_worktree_is_refused_and_the_main_checkout_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        std::fs::create_dir(&main).unwrap();
+        git(&main, &["init", "-q", "-b", "main"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        git(&main, &["worktree", "add", "-q", "../wt"]);
+        assert!(refuse_worktree(&main).is_ok());
+        let err = refuse_worktree(&dir.path().join("wt")).unwrap_err().to_string();
+        assert!(err.contains("is a git worktree"), "{err}");
+    }
+
+    #[test]
+    fn a_second_router_in_a_checkout_is_refused_and_a_dead_ones_lock_is_taken_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = RouteLock::take(dir.path()).unwrap();
+        let err = RouteLock::take(dir.path()).err().unwrap().to_string();
+        assert!(err.contains("another agentops route"), "{err}");
+        drop(first);
+        std::fs::write(dir.path().join(".context/agentops-route.lock"), "999999").unwrap();
+        assert!(RouteLock::take(dir.path()).is_ok(), "a stale lock is taken over");
+    }
+}

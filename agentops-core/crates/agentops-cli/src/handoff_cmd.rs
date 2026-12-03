@@ -135,6 +135,21 @@ pub(crate) fn cancel_receipt(path: &Path, timeout: Duration, receipt_id: i64) ->
     }
 }
 
+/// Records a handoff on the server this checkout is connected to, or in
+/// its local store, and returns the receipt and frozen guide. One LLM call
+/// at most.
+pub(crate) fn hand_off_here(path: &Path, session: &str, from: &str, to: &str, reason: Option<&str>, trigger: agentops_graph::HandoffTrigger) -> Result<agentops_mcp::handoff::HandedOff> {
+    let reply: Value = match read_remote_marker(path) {
+        Some(m) => remote_send_within(&m, "sessions/handoff", Some(&json!({ "session_id": session, "to_agent": to, "from_agent": from, "reason": reason, "trigger": trigger })), TIMEOUT)?,
+        None => {
+            let store = agentops_mcp::open_store(path)?;
+            let config = agentops_llm::LlmConfig::from_env().ok();
+            serde_json::to_value(agentops_mcp::handoff::hand_off_as(store.as_ref(), &agentops_mcp::repo_name(path), session, from, to, reason, config.as_ref(), trigger)?)?
+        }
+    };
+    serde_json::from_value(reply).context("reading the handoff reply")
+}
+
 /// What binding a receipt gave: the frozen guide, or a refusal (taken,
 /// cancelled, expired, wrong hash or agent) that retrying won't change.
 #[derive(Debug, PartialEq)]
@@ -223,7 +238,6 @@ pub(crate) fn keep_handoff(path: &Path, receipt: &agentops_mcp::handoff::Receipt
 }
 
 pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, from: Option<&str>, reason: Option<&str>, cancel: bool) -> Result<()> {
-    let marker = read_remote_marker(path);
     if cancel {
         let pending = read_pending(path).with_context(|| format!("No pending receipt in {}: no handoff was made from this checkout, or the receiving session already took it. If a receiving session took it, the handing session stays denied here, and only the receiving session can return the task. If a handoff here couldn't be kept, its message named the receipt, and `get_session` shows it.", pending_path(path).display()))?;
         let reply = cancel_receipt(path, TIMEOUT, pending.receipt_id)?;
@@ -257,15 +271,7 @@ pub(crate) fn run(path: &Path, to: Option<&str>, session: Option<&str>, from: Op
         anyhow::bail!("Can't hand off session {session}: {}.", pending_conflict(&other));
     }
     eprintln!("Handing off {from} session {session} to {to}.");
-    let reply: Value = match &marker {
-        Some(m) => remote_send_within(m, "sessions/handoff", Some(&json!({ "session_id": session, "to_agent": to, "from_agent": from, "reason": reason })), TIMEOUT).with_context(|| format!("if the server recorded the handoff anyway, `get_session` on session {session} shows its receipt, which lapses after {} hours", agentops_graph::HANDOFF_TTL_HOURS))?,
-        None => {
-            let store = agentops_mcp::open_store(path)?;
-            let config = agentops_llm::LlmConfig::from_env().ok();
-            serde_json::to_value(agentops_mcp::handoff::hand_off(store.as_ref(), &agentops_mcp::repo_name(path), &session, &from, to, reason, config.as_ref())?)?
-        }
-    };
-    let done: agentops_mcp::handoff::HandedOff = serde_json::from_value(reply).context("reading the handoff reply")?;
+    let done = hand_off_here(path, &session, &from, to, reason, agentops_graph::HandoffTrigger::Manual).with_context(|| format!("if the server recorded the handoff anyway, `get_session` on session {session} shows its receipt, which lapses after {} hours", agentops_graph::HANDOFF_TTL_HOURS))?;
     let pending = keep_handoff(path, &done.receipt, TIMEOUT).map_err(anyhow::Error::msg)?;
     println!("{}", done.guide);
     if !done.receipt.llm_fields {

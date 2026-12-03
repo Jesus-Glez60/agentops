@@ -12,7 +12,9 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 dirs.workspace = true
-tokio.workspace = true
+# `signal`: `agentops route` catches Ctrl-C to stop its agent's process
+# group and cancel a receipt nobody has bound.
+tokio = { workspace = true, features = ["signal"] }
 # Also a dev-dependency below for existing tests -- needed here too now:
 # `connect --global` renders skills into a throwaway tempdir before merging
 # just that output into ~/.claude/skills/.
