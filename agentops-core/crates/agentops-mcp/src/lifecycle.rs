@@ -64,14 +64,42 @@ pub fn set(store: &dyn GraphStore, repo: &str, state: RepoLifecycle, reason: Opt
 /// sunsetting an active repo.
 pub const INACTIVE_DAYS: f64 = 90.0;
 
-/// `status`'s lifecycle lines: the state when it isn't active.
+/// `status`'s lifecycle lines: the state when it isn't active, and for an
+/// active repo idle `INACTIVE_DAYS`, a suggestion to sunset it.
 pub fn status_lines(store: &dyn GraphStore, repo: &str) -> Result<String> {
-    let Some(row) = store.repo_lifecycle(repo)? else { return Ok(String::new()) };
-    if row.state == RepoLifecycle::Active {
-        return Ok(String::new());
+    let row = store.repo_lifecycle(repo)?;
+    if let Some(row) = row.as_ref().filter(|r| r.state != RepoLifecycle::Active) {
+        let reason = row.reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default();
+        return Ok(format!("\nlifecycle: {} since {}{reason}", row.state.as_db_str(), day(&row.changed_at)));
     }
-    let reason = row.reason.map(|r| format!(": {r}")).unwrap_or_default();
-    Ok(format!("\nlifecycle: {} since {}{reason}", row.state.as_db_str(), &row.changed_at[..row.changed_at.len().min(10)]))
+    let last_scan = store.latest_scan(repo)?.map(|s| s.started_at);
+    let last_follow = store.session_events_for_repo(repo, Some(crate::hooks::MEMORY_FOLLOWED))?.pop().map(|e| e.created_at);
+    // A repo never scanned dates from its first event, else its row.
+    let since = match &last_scan {
+        Some(_) => None,
+        None => store.session_events_for_repo(repo, None)?.into_iter().next().map(|e| e.created_at).or_else(|| row.as_ref().map(|r| r.changed_at.clone())),
+    };
+    let dismissed = row.and_then(|r| r.dismissed_at);
+    Ok(inactivity_line(last_scan.as_deref().or(since.as_deref()), last_follow.as_deref(), dismissed.as_deref()).unwrap_or_default())
+}
+
+/// The suggestion for an active repo with no scan and no followed memory
+/// in `INACTIVE_DAYS`. A dismissal holds until there is activity after it
+/// and then `INACTIVE_DAYS` more without any. Hosted scan dates are only as
+/// good as reindexing (gotcha 58357), and a follow of a personal memory is
+/// recorded under the personal repo, so a repo working mostly from
+/// personal memories can look idle.
+fn inactivity_line(last_scan: Option<&str>, last_follow: Option<&str>, dismissed_at: Option<&str>) -> Option<String> {
+    let last = [last_scan, last_follow].into_iter().flatten().min_by(|a, b| agentops_graph::age_days(a).total_cmp(&agentops_graph::age_days(b)))?;
+    let idle = agentops_graph::age_days(last);
+    if idle < INACTIVE_DAYS || dismissed_at.is_some_and(|d| agentops_graph::age_days(d) < idle) {
+        return None;
+    }
+    Some(format!("\nlifecycle: inactive since {} (no scan or followed memory); consider set_repo_lifecycle sunset, or dismiss with set_repo_lifecycle active", day(last)))
+}
+
+fn day(timestamp: &str) -> &str {
+    &timestamp[..timestamp.len().min(10)]
 }
 
 /// The body line that marks a personal memory promoted from `repo`'s
@@ -183,6 +211,31 @@ mod tests {
         assert!(ensure_writable(&store, "r").is_ok() && status_lines(&store, "r").unwrap().is_empty());
         let dismissed = set(&store, "r", RepoLifecycle::Active, None).unwrap();
         assert!(dismissed.contains("dismissed") && store.repo_lifecycle("r").unwrap().unwrap().dismissed_at.is_some(), "{dismissed}");
+    }
+
+    #[test]
+    fn an_idle_repo_is_suggested_for_sunset_until_dismissed_and_again_after_new_activity_and_idleness() {
+        let (old, older, recent) = ("2020-03-01 00:00:00", "2019-01-01 00:00:00", "2099-01-01 00:00:00");
+        let line = inactivity_line(Some(older), Some(old), None).unwrap();
+        assert!(line.contains("inactive since 2020-03-01") && line.contains("set_repo_lifecycle sunset"), "the newer of the two: {line}");
+        assert_eq!(inactivity_line(Some(older), Some(recent), None), None, "a recent follow keeps it active");
+        assert_eq!(inactivity_line(Some(recent), None, None), None, "a recent scan too");
+        assert_eq!(inactivity_line(None, None, None), None, "nothing to date it by");
+        assert_eq!(inactivity_line(Some(older), None, Some(old)), None, "dismissed after the last activity");
+        assert!(inactivity_line(Some(old), None, Some(older)).is_some(), "activity after the dismissal, then 90 idle days: back");
+    }
+
+    #[test]
+    fn status_suggests_sunset_only_for_an_active_repo_and_dates_a_never_scanned_one() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let old = agentops_graph::RepoLifecycleRow { state: RepoLifecycle::Active, changed_at: "2020-01-01 00:00:00".into(), reason: None, dismissed_at: None };
+        store.restore_repo_lifecycle("r", &old).unwrap();
+        assert!(status_lines(&store, "r").unwrap().contains("inactive since 2020-01-01"), "never scanned: dated by its row");
+        store.restore_repo_lifecycle("r", &agentops_graph::RepoLifecycleRow { state: RepoLifecycle::Archived, ..old.clone() }).unwrap();
+        let archived = status_lines(&store, "r").unwrap();
+        assert!(archived.contains("archived since 2020-01-01") && !archived.contains("inactive"), "{archived}");
+        store.record_session_event("fresh", "s1", "prompt", "hi", None, "user_intent").unwrap();
+        assert_eq!(status_lines(&store, "fresh").unwrap(), "", "its first event is today");
     }
 
     #[test]
