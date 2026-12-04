@@ -159,6 +159,7 @@ impl PostgresGraphStore {
             client.execute("DELETE FROM consolidation_not_worth WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM hook_replies WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM session_handoffs WHERE repo = $1", &[&repo]).await?;
+            client.execute("DELETE FROM repo_lifecycle WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM session_usage WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM llm_usage WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM session_report WHERE repo = $1", &[&repo]).await?;
@@ -1131,6 +1132,58 @@ impl GraphStore for PostgresGraphStore {
         })
     }
 
+    fn repo_lifecycle(&self, repo: &str) -> Result<Option<agentops_graph::RepoLifecycleRow>> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            let row = client.query_opt("SELECT state, changed_at::text, reason, dismissed_at::text FROM repo_lifecycle WHERE repo = $1", &[&repo]).await?;
+            Ok(row.map(|r| agentops_graph::RepoLifecycleRow { state: agentops_graph::RepoLifecycle::from_db_str(r.get(0)).unwrap_or_default(), changed_at: r.get(1), reason: r.get(2), dismissed_at: r.get(3) }))
+        })
+    }
+
+    fn set_repo_lifecycle(&self, repo: &str, state: agentops_graph::RepoLifecycle, reason: Option<&str>) -> Result<()> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            client
+                .execute(
+                    "INSERT INTO repo_lifecycle (repo, state, reason) VALUES ($1, $2, $3) \
+                     ON CONFLICT (repo) DO UPDATE SET state = excluded.state, reason = excluded.reason, changed_at = now()",
+                    &[&repo, &state.as_db_str(), &reason],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn dismiss_inactive(&self, repo: &str) -> Result<()> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            client.execute("INSERT INTO repo_lifecycle (repo, state, dismissed_at) VALUES ($1, 'active', now()) ON CONFLICT (repo) DO UPDATE SET dismissed_at = now()", &[&repo]).await?;
+            Ok(())
+        })
+    }
+
+    fn restore_repo_lifecycle(&self, repo: &str, row: &agentops_graph::RepoLifecycleRow) -> Result<()> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            client
+                .execute(
+                    "INSERT INTO repo_lifecycle (repo, state, changed_at, reason, dismissed_at) VALUES ($1, $2, $3::text::timestamptz, $4, $5::text::timestamptz) \
+                     ON CONFLICT (repo) DO UPDATE SET state = excluded.state, changed_at = excluded.changed_at, reason = excluded.reason, dismissed_at = excluded.dismissed_at",
+                    &[&repo, &row.state.as_db_str(), &row.changed_at, &row.reason, &row.dismissed_at],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn clear_repo_lifecycle(&self, repo: &str) -> Result<()> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            client.execute("DELETE FROM repo_lifecycle WHERE repo = $1", &[&repo]).await?;
+            Ok(())
+        })
+    }
+
     fn not_worth(&self, repo: &str) -> Result<Vec<(String, String)>> {
         self.rt.block_on(async {
             let client = self.pool.get().await?;
@@ -1878,6 +1931,25 @@ mod tests {
     }
 
     #[test]
+    fn a_repo_lifecycle_round_trips_on_postgres() {
+        use agentops_graph::{RepoLifecycle, RepoLifecycleRow};
+        let store = require_store!();
+        let repo = unique_repo("pg-lifecycle");
+        assert_eq!(store.repo_lifecycle(&repo).unwrap(), None);
+        store.dismiss_inactive(&repo).unwrap();
+        store.set_repo_lifecycle(&repo, RepoLifecycle::Sunset, Some("winding down")).unwrap();
+        let row = store.repo_lifecycle(&repo).unwrap().unwrap();
+        assert_eq!((row.state, row.reason.as_deref()), (RepoLifecycle::Sunset, Some("winding down")));
+        assert!(row.dismissed_at.is_some() && agentops_graph::age_days(&row.changed_at) < 1.0, "{row:?}");
+        let old = RepoLifecycleRow { state: RepoLifecycle::Archived, changed_at: "2020-01-02 03:04:05+00".into(), reason: None, dismissed_at: None };
+        store.restore_repo_lifecycle(&repo, &old).unwrap();
+        let back = store.repo_lifecycle(&repo).unwrap().unwrap();
+        assert_eq!((back.state, &back.changed_at[..19], back.dismissed_at), (RepoLifecycle::Archived, "2020-01-02 03:04:05", None));
+        store.clear_repo_lifecycle(&repo).unwrap();
+        assert_eq!(store.repo_lifecycle(&repo).unwrap(), None);
+    }
+
+    #[test]
     fn wipe_repo_removes_only_its_own_llm_and_session_usage() {
         let store = require_store!();
         let (a, b) = (unique_repo("pg-wipe-a"), unique_repo("pg-wipe-b"));
@@ -1903,11 +1975,14 @@ mod tests {
         for repo in [&a, &b] {
             store.upsert_session_report(NewSessionReport { repo: repo.to_string(), session_id: "sess".into(), source: "transcript".into(), agent: "claude-code".into(), ..Default::default() }).unwrap();
             store.record_not_worth(repo, "m1-2", "digest").unwrap();
+            store.set_repo_lifecycle(repo, agentops_graph::RepoLifecycle::Archived, Some("done")).unwrap();
         }
 
         store.wipe_repo(&a).unwrap();
         assert!(store.not_worth(&a).unwrap().is_empty());
         assert_eq!(store.not_worth(&b).unwrap().len(), 1, "another repo's not-worth verdicts survive (gotcha 54241)");
+        assert_eq!(store.repo_lifecycle(&a).unwrap(), None);
+        assert_eq!(store.repo_lifecycle(&b).unwrap().map(|r| r.state), Some(agentops_graph::RepoLifecycle::Archived));
         assert!(store.session_reports_for_repo(&a).unwrap().is_empty());
         assert_eq!(store.session_reports_for_repo(&b).unwrap().len(), 1);
         assert!(store.llm_usage_for_repo(&a).unwrap().is_empty());

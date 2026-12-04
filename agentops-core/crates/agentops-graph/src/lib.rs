@@ -859,6 +859,51 @@ impl HandoffTrigger {
 /// How long an unbound handoff waits for its incoming session.
 pub const HANDOFF_TTL_HOURS: u32 = 24;
 
+/// Where a repo is in its life (H6). Only `set_repo_lifecycle` changes it,
+/// never a scan. `Sunset` and `Deprecated` are labels; `Archived` freezes
+/// the repo: nothing scans into it. A repo with no row is `Active`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepoLifecycle {
+    #[default]
+    Active,
+    Sunset,
+    Deprecated,
+    Archived,
+}
+
+impl RepoLifecycle {
+    pub fn as_db_str(&self) -> &'static str {
+        match self {
+            RepoLifecycle::Active => "active",
+            RepoLifecycle::Sunset => "sunset",
+            RepoLifecycle::Deprecated => "deprecated",
+            RepoLifecycle::Archived => "archived",
+        }
+    }
+
+    /// `None` for anything else, so a tool can refuse a typo.
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "active" => Some(RepoLifecycle::Active),
+            "sunset" => Some(RepoLifecycle::Sunset),
+            "deprecated" => Some(RepoLifecycle::Deprecated),
+            "archived" => Some(RepoLifecycle::Archived),
+            _ => None,
+        }
+    }
+}
+
+/// A repo's `repo_lifecycle` row. `dismissed_at` is when its inactivity
+/// notice was last dismissed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoLifecycleRow {
+    pub state: RepoLifecycle,
+    pub changed_at: String,
+    pub reason: Option<String>,
+    pub dismissed_at: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConsolidationProposal {
     pub proposal_id: i64,
@@ -1317,6 +1362,16 @@ pub trait GraphStore {
     /// Cancels an unbound, unexpired handoff. False when it is bound,
     /// cancelled, expired or unknown.
     fn cancel_handoff(&self, repo: &str, receipt_id: i64) -> Result<bool>;
+    /// `repo`'s lifecycle row; `None` when it was never set (active).
+    fn repo_lifecycle(&self, repo: &str) -> Result<Option<RepoLifecycleRow>>;
+    /// Sets the state and reason, `changed_at` now, keeping `dismissed_at`.
+    fn set_repo_lifecycle(&self, repo: &str, state: RepoLifecycle, reason: Option<&str>) -> Result<()>;
+    /// Records that `repo`'s inactivity notice was dismissed now.
+    fn dismiss_inactive(&self, repo: &str) -> Result<()>;
+    /// Writes a row as it was (migrate-graph).
+    fn restore_repo_lifecycle(&self, repo: &str, row: &RepoLifecycleRow) -> Result<()>;
+    /// Removes `repo`'s row (an unregistered connection starts over).
+    fn clear_repo_lifecycle(&self, repo: &str) -> Result<()>;
     /// Every event recorded for `repo` across *every* session_id, optionally
     /// filtered to one `event_kind` ("hit" or "activity") — unlike
     /// `session_events` above, not scoped to one caller-chosen session_id.

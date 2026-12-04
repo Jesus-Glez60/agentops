@@ -477,6 +477,16 @@ const MIGRATIONS_SLICE: &[M<'_>] = &[
     ),
     // H5a: why a session was handed off. NULL (an older row) reads as manual.
     M::up(r#"ALTER TABLE session_handoffs ADD COLUMN "trigger" TEXT;"#),
+    // H6: where a repo is in its life; no row means active.
+    M::up(
+        "CREATE TABLE repo_lifecycle (
+            repo TEXT PRIMARY KEY,
+            state TEXT NOT NULL,
+            changed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            reason TEXT,
+            dismissed_at TEXT
+        );",
+    ),
 ];
 
 /// An unbound handoff still waiting for its incoming session: the one rule
@@ -1252,6 +1262,47 @@ impl GraphStore for SqliteGraphStore {
 
     fn cancel_handoff(&self, repo: &str, receipt_id: i64) -> Result<bool> {
         Ok(self.conn.execute(&format!("UPDATE session_handoffs SET cancelled_at = CURRENT_TIMESTAMP WHERE repo = ?1 AND receipt_id = ?2 AND {}", handoff_live()), rusqlite::params![repo, receipt_id])? == 1)
+    }
+
+    fn repo_lifecycle(&self, repo: &str) -> Result<Option<crate::RepoLifecycleRow>> {
+        let row = self.conn.query_row("SELECT state, changed_at, reason, dismissed_at FROM repo_lifecycle WHERE repo = ?1", [repo], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?)));
+        match row {
+            Ok((state, changed_at, reason, dismissed_at)) => Ok(Some(crate::RepoLifecycleRow { state: crate::RepoLifecycle::from_db_str(&state).unwrap_or_default(), changed_at, reason, dismissed_at })),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn set_repo_lifecycle(&self, repo: &str, state: crate::RepoLifecycle, reason: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO repo_lifecycle (repo, state, reason) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (repo) DO UPDATE SET state = excluded.state, reason = excluded.reason, changed_at = CURRENT_TIMESTAMP",
+            rusqlite::params![repo, state.as_db_str(), reason],
+        )?;
+        Ok(())
+    }
+
+    fn dismiss_inactive(&self, repo: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO repo_lifecycle (repo, state, dismissed_at) VALUES (?1, 'active', CURRENT_TIMESTAMP) \
+             ON CONFLICT (repo) DO UPDATE SET dismissed_at = CURRENT_TIMESTAMP",
+            [repo],
+        )?;
+        Ok(())
+    }
+
+    fn restore_repo_lifecycle(&self, repo: &str, row: &crate::RepoLifecycleRow) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO repo_lifecycle (repo, state, changed_at, reason, dismissed_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT (repo) DO UPDATE SET state = excluded.state, changed_at = excluded.changed_at, reason = excluded.reason, dismissed_at = excluded.dismissed_at",
+            rusqlite::params![repo, row.state.as_db_str(), row.changed_at, row.reason, row.dismissed_at],
+        )?;
+        Ok(())
+    }
+
+    fn clear_repo_lifecycle(&self, repo: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM repo_lifecycle WHERE repo = ?1", [repo])?;
+        Ok(())
     }
 
     fn record_not_worth(&self, repo: &str, candidate_id: &str, sources_digest: &str) -> Result<()> {
@@ -2119,6 +2170,38 @@ mod tests {
         migrations().to_latest(&mut conn).unwrap();
         let trigger: String = conn.query_row(r#"SELECT COALESCE("trigger", 'manual') FROM session_handoffs"#, [], |r| r.get(0)).unwrap();
         assert_eq!(trigger, "manual");
+    }
+
+    #[test]
+    fn a_repo_lifecycle_round_trips_keeps_its_dismissal_and_clears() {
+        use crate::{RepoLifecycle, RepoLifecycleRow};
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        assert_eq!(store.repo_lifecycle("repo-a").unwrap(), None, "never set reads as active");
+        store.dismiss_inactive("repo-a").unwrap();
+        let dismissed = store.repo_lifecycle("repo-a").unwrap().unwrap();
+        assert_eq!(dismissed.state, RepoLifecycle::Active);
+        assert!(dismissed.dismissed_at.is_some());
+        store.set_repo_lifecycle("repo-a", RepoLifecycle::Archived, Some("client contract ended")).unwrap();
+        let row = store.repo_lifecycle("repo-a").unwrap().unwrap();
+        assert_eq!((row.state, row.reason.as_deref(), &row.dismissed_at), (RepoLifecycle::Archived, Some("client contract ended"), &dismissed.dismissed_at), "a state change keeps the dismissal");
+        assert_eq!(store.repo_lifecycle("repo-b").unwrap(), None, "rows are per repo");
+        let old = RepoLifecycleRow { state: RepoLifecycle::Sunset, changed_at: "2020-01-02 03:04:05".into(), reason: None, dismissed_at: None };
+        store.restore_repo_lifecycle("repo-b", &old).unwrap();
+        assert_eq!(store.repo_lifecycle("repo-b").unwrap(), Some(old), "restored as it was");
+        store.clear_repo_lifecycle("repo-a").unwrap();
+        assert_eq!(store.repo_lifecycle("repo-a").unwrap(), None);
+        assert_eq!(RepoLifecycle::from_db_str("archive"), None, "a typo isn't a state");
+    }
+
+    #[test]
+    fn a_populated_database_from_before_repo_lifecycle_migrates() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 31).unwrap();
+        conn.execute(r#"INSERT INTO session_handoffs (repo, receipt_id, from_session, from_agent, to_agent, content_hash, "trigger") VALUES ('repo-a', 1, 's1', 'claude-code', 'codex', 'h', 'quota')"#, []).unwrap();
+        migrations().to_latest(&mut conn).unwrap();
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM repo_lifecycle", [], |r| r.get(0)).unwrap();
+        let handoffs: i64 = conn.query_row("SELECT COUNT(*) FROM session_handoffs", [], |r| r.get(0)).unwrap();
+        assert_eq!((rows, handoffs), (0, 1));
     }
 
     #[test]

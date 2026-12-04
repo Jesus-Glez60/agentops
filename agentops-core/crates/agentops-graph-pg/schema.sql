@@ -448,3 +448,12 @@ END
 $$;
 CREATE INDEX IF NOT EXISTS idx_session_handoffs_from ON session_handoffs(repo, from_session);
 CREATE INDEX IF NOT EXISTS idx_session_handoffs_to ON session_handoffs(repo, to_session);
+
+-- H6: where a repo is in its life; no row means active.
+CREATE TABLE IF NOT EXISTS repo_lifecycle (
+    repo TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    changed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    reason TEXT,
+    dismissed_at TIMESTAMPTZ
+);

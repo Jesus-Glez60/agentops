@@ -1145,6 +1145,11 @@ fn migrate_recall_and_consolidation(src: &dyn agentops_graph::GraphStore, dst: &
         }
         copied += 1;
     }
+    // A repo's lifecycle (H6), as it was: an archived repo stays frozen.
+    if let Some(row) = src.repo_lifecycle(repo)? {
+        dst.restore_repo_lifecycle(repo, &row)?;
+        copied += 1;
+    }
     Ok((copied, skipped))
 }
 
@@ -3080,6 +3085,7 @@ mod tests {
         let guide = src.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.clone(), path: Some("handoff:s1".into()), name: Some("handoff".into()), container: None, start_line: None, end_line: None, content: Some("guide".into()) }).unwrap();
         let handoff = |receipt_id: i64| agentops_graph::Handoff { receipt_id, from_session: "s1".into(), from_agent: "claude-code".into(), to_agent: "codex".into(), to_session: None, content_hash: "h".into(), reason: Some("quota".into()), llm_fields: true, created_at: String::new(), cancelled: false, expired: false, trigger: Default::default() };
         src.record_handoff(&repo, &agentops_graph::Handoff { trigger: agentops_graph::HandoffTrigger::Quota, ..handoff(guide) }).unwrap();
+        src.set_repo_lifecycle(&repo, agentops_graph::RepoLifecycle::Archived, Some("contract ended")).unwrap();
         src.bind_handoff(&repo, guide, "s2").unwrap();
         src.record_handoff(&repo, &agentops_graph::Handoff { from_session: "s3".into(), ..handoff(999_999) }).unwrap();
         let lapsed = src.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.clone(), path: Some("handoff:s4".into()), name: Some("handoff".into()), container: None, start_line: None, end_line: None, content: Some("old guide".into()) }).unwrap();
@@ -3100,6 +3106,8 @@ mod tests {
             "remapped, still bound, an old one still expired; the unmapped one skipped"
         );
         assert_eq!(handoffs.iter().map(|h| h.trigger).collect::<Vec<_>>(), vec![agentops_graph::HandoffTrigger::Manual, agentops_graph::HandoffTrigger::Quota], "the trigger is copied");
+        let lifecycle = dst.repo_lifecycle(&repo).unwrap().unwrap();
+        assert_eq!((lifecycle.state, lifecycle.reason.as_deref()), (agentops_graph::RepoLifecycle::Archived, Some("contract ended")), "the lifecycle is copied");
         assert_eq!((na.memory_class, na.class_until.as_deref()), (MemoryClass::Temporal, Some("2026-12-31")));
         assert_eq!(nb.applies_to, Some(vec!["build-box".to_string()]));
         assert_eq!((&na.provenance, &nb.provenance), (&written_by, &agentops_graph::Provenance::default()));
