@@ -112,7 +112,9 @@ Read tools also write, in a small way. Calls such as `get_symbol` and `list_gotc
 
 | Tool | Access | R/W | Inputs | Returns |
 | --- | --- | --- | --- | --- |
-| `status` | Advisor | R | `path*` | Last scan's counts plus the repo-state summary, or "no scans recorded yet". |
+| `status` | Advisor | R | `path*` | Last scan's counts plus the repo-state summary, or "no scans recorded yet". A non-active lifecycle state, or for an idle active repo a sunset suggestion (H6). |
+| `set_repo_lifecycle` | Full | W | `path*`, `state*` (`active`, `sunset`, `deprecated`, `archived`), `reason` | "<repo> is now <state> (was <state>)", or, for an active repo set active, its inactivity notice dismissed (H6). |
+| `review_repo` | Advisor | R | `path*`, `offset`, `limit` (50, at most 200) | A Markdown review before archiving: header, memories, promoted marks, snippet candidates, how to promote (H6). |
 | `list_gotchas` | Advisor | R | `path*`, `session_id`, `query`, `tag`, `prominence` | One line per gotcha, title and node id; `Reduced` and `NeedsReview` last, marked with their reason. `prominence` (`full`, `pinned`, `reduced`, `needs_review`) keeps one curation state. `query` keeps gotchas whose title or body contains every word (case-insensitive); `tag` keeps those carrying that exact tag ([06-notes-and-consolidation.md](06-notes-and-consolidation.md), "Tags"); both combine with AND. Filtering happens in Rust, so both stores behave the same. With neither, the output is unchanged; with no match, `No gotchas match.` |
 | `get_symbol` | Advisor | R | `path*`, `name*`, `file`, `session_id`, `max_chars` | Symbol source, then the gotchas and decisions that affect it, with staleness and curation markers. |
 | `list_scans` | Advisor | R | `path*`, `limit` (default 10) | One line per scan with file and symbol deltas. |
@@ -242,6 +244,20 @@ So a hosted user cannot record a note with `POST /tools/add_note` and a personal
 `POST /repos/{id}/hooks/{event}` is the hosted half of `agentops hook-capture` (milestone 1). A remote-connected repo forwards each Claude Code hook payload there. It runs `agentops_mcp::hooks::handle`, the same function the local hook path calls, against the connection's store, and replies `{"output": <hook stdout JSON or null>}`. `event` is one of `posttooluse`, `posttoolusefailure`, `userpromptsubmit`, `sessionstart`, `pretooluse`, `subagentstart`; anything else is a 404. Auth is the same personal API key as `/repos/{id}/usage/sync` ([13-agent-integration.md](13-agent-integration.md), "Claude Code hooks").
 
 `POST /repos/{id}/memories/scope` with `{assign: [{node_id, applies_to}]}` sets the hosts each memory is tied to, normalized. An empty list clears a scope, and an id that isn't a memory in the repo refuses the whole batch. It replies `{assigned}` (milestone 4; `classify-memories --scope --apply`). The MCP tool `set_memory_scope {path, id, applies_to}` does the same for one memory, and `add_note` takes `applies_to`. Hook payloads now carry `client_host`, the client's normalized hostname. `GET /repos/{id}/nodes/{node_id}` returns `applies_to`.
+
+**A repo's lifecycle** (H6) is `active`, `sunset`, `deprecated` or `archived`. No row reads as `active`, and only `set_repo_lifecycle` changes it, never a scan. It refuses the personal memories connection.
+- **What the states do:** `sunset` and `deprecated` are labels. `archived` freezes the repo, at the two places every scan goes through:
+  - `persist_impl` refuses to write it, with "repo <repo> is archived; set_repo_lifecycle it back to active to scan". `scan_repo`, the CLI install and the hosted job all reach it.
+  - A hosted indexing job (`POST /repos/{id}/index`, retry, webhook) stops before stage 2, which would delete the checkout to re-clone it. The job ends failed with that reason; the connection's status is left as it was.
+- **Recall is unchanged.** It is per repo, so an archived repo's memories are never demoted elsewhere. Its portable knowledge outlives it by being copied to personal memories after `review_repo`.
+- **`review_repo`** writes nothing and calls no LLM:
+  - It lists the repo's gotchas and decisions (durable first, then by id, paged). Memories already copied to personal memories are marked, found by a body line `<!-- agentops:promoted-from <repo> <id> -->`; tags never reach the graph.
+  - It names up to 10 symbols that memories point at (`Affects` edges) as snippet candidates.
+  - The agent proposes which memories are portable, generalized, and the user approves each copy, written with `add_note personal: true` and that line. Promotion copies; the memory stays in the repo.
+- **Inactivity:** `status` suggests `set_repo_lifecycle sunset` for an active repo with no scan and no followed memory in 90 days. A never-scanned repo dates from its first event. Setting it active again dismisses the suggestion until there is newer activity and another 90 idle days.
+  - Hosted scan dates are only as good as reindexing (gotcha 58357).
+  - A follow of a personal memory is recorded under the personal repo, so a repo working mostly from personal memories can look idle.
+- **Data:** `wipe_repo` clears the row and migrate-graph copies it. `unregister_repo` keeps it, as it keeps the rest of the repo's graph, so a re-attached connection keeps its state.
 
 Consolidation proposals (milestone 4, [ADR 0056](adr/0056-consolidation-proposals.md)), same auth as the hook route:
 - `POST /repos/{id}/memories/consolidate` with `{session_id}` runs the session-end pass, at most 3 proposals. With `{candidates: [ids]}` it proposes exactly those dry-run candidates. Without a tenant LLM key it replies `{ran: false, reason}`, status 200; otherwise `{ran: true, log}`, the run's `consolidation_run` record.
