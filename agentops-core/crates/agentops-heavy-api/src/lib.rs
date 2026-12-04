@@ -2122,6 +2122,25 @@ mod tests {
         assert!(expected_checkout.join("README.md").exists(), "the job must actually clone into its checkout dir");
         assert!(expected_checkout.join("repo-map.md").exists(), "the docgen stage must actually write repo-map.md");
 
+        // H6: an archived repo's reindex stops before stage 2, which would
+        // delete the checkout to re-clone it.
+        let repo = agentops_mcp::repo_name(&expected_checkout);
+        agentops_mcp::open_store(&expected_checkout).unwrap().set_repo_lifecycle(&repo, agentops_graph::RepoLifecycle::Archived, None).unwrap();
+        let resp = app.clone().oneshot(Request::builder().method("POST").uri("/repos/widgets/index").header("content-type", "application/json").body(Body::from(json!({ "tenant": "acme" }).to_string())).unwrap()).await.unwrap();
+        assert!(resp.status().is_success(), "{}", resp.status());
+        let mut body = Value::Null;
+        for _ in 0..100 {
+            let resp = app.clone().oneshot(Request::builder().uri("/repos/widgets/index/status?tenant=acme").body(Body::empty()).unwrap()).await.unwrap();
+            body = body_json(resp).await;
+            if body["job"]["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(body["job"]["status"], "failed", "{body:#}");
+        assert!(body.to_string().contains("is archived"), "the stage says why: {body:#}");
+        assert!(expected_checkout.join("README.md").exists(), "the checkout wasn't deleted");
+
         let _ = std::fs::remove_dir_all(&bare_repo);
         let _ = std::fs::remove_dir_all(&checkouts_dir);
     }

@@ -285,6 +285,8 @@ pub fn persist(path: &Path, report: &ScanReport, with_embeddings: bool) -> Resul
 fn persist_impl(path: &Path, report: &ScanReport, with_embeddings: bool, cross_file_references: &[(PathBuf, usize, PathBuf, usize)]) -> Result<ScanPersistSummary> {
     let repo = repo_name(path);
     let store = crate::store::open_store(path)?;
+    // H6: an archived repo is frozen.
+    crate::lifecycle::ensure_writable(store.as_ref(), &repo)?;
 
     let mut kept_file_ids = Vec::with_capacity(report.files.len());
     let mut kept_symbol_ids = Vec::new();
@@ -606,6 +608,24 @@ mod tests {
 
     fn test_symbol(name: &str, start_line: usize) -> agentops_scanner::Symbol {
         agentops_scanner::Symbol { name: name.to_string(), container: None, kind: "function".to_string(), start_line, end_line: start_line, source: String::new(), references: Vec::new() }
+    }
+
+    #[test]
+    fn an_archived_repo_is_never_scanned_into_and_a_rescan_keeps_its_state() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn a() {}\n").unwrap();
+        scan_and_persist(dir.path(), false).unwrap();
+        let store = crate::store::open_store(dir.path()).unwrap();
+        let repo = repo_name(dir.path());
+        store.set_repo_lifecycle(&repo, agentops_graph::RepoLifecycle::Sunset, None).unwrap();
+        scan_and_persist(dir.path(), false).unwrap();
+        assert_eq!(store.repo_lifecycle(&repo).unwrap().unwrap().state, agentops_graph::RepoLifecycle::Sunset, "a rescan leaves the state alone");
+        store.set_repo_lifecycle(&repo, agentops_graph::RepoLifecycle::Archived, None).unwrap();
+        let scans = store.latest_scan(&repo).unwrap().map(|s| s.id);
+        let err = scan_and_persist(dir.path(), false).err().unwrap().to_string();
+        assert_eq!(err, crate::lifecycle::archived_refusal(&repo));
+        assert_eq!(store.latest_scan(&repo).unwrap().map(|s| s.id), scans, "nothing was written");
+        assert!(crate::lifecycle::is_archived_at(dir.path(), &repo).unwrap());
     }
 
     #[test]

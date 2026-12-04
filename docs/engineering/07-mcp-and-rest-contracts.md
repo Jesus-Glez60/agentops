@@ -259,7 +259,7 @@ Handoff (H4), same auth as the hook route:
 - Once a session hands off, it is denied at two layers (`handoff::Layer`):
   - **The hook, in the checkout that handed off.** `.context/agentops-handed-off.json` lists the sessions handed off there, and only their tool calls skip the hook's client-side filter. For a listed session, every `pretooluse` returns `permissionDecision: deny`, AgentOps MCP tools included, except the Bash command `agentops handoff --cancel`, matched exactly (`hooks::CANCEL_COMMAND`). Its `userpromptsubmit` returns the reason as context, and its other events return nothing; none of them record anything. A subagent's tool calls carry the parent's `session_id`, so they are denied too. Codex's shell tool is also named `Bash` with a string `command`.
   - **The MCP server, anywhere else** (another checkout or worktree, hosted `/mcp`). Write tools called with the session's `session_id` return an error; read tools, `end_session` and `report_usage` run (`hand_off_session` passes the gate, but the store refuses a second handoff of an open session). The gate can't always see the session, and three sets of write tools escape it:
-    - no `session_id` in the schema: `generate_docs`, `init_agents_md`, `set_memory_class`, `set_memory_scope`, `update_task_status`;
+    - no `session_id` in the schema: `generate_docs`, `init_agents_md`, `set_memory_class`, `set_memory_scope`, `set_repo_lifecycle`, `update_task_status`;
     - an optional `session_id`, gated only when passed: `add_note`, `create_task`, `explain_symbol`, `ingest_notes`, `persist_blueprint_doc`, `scan_repo`;
     - tools hosted `/mcp` serves outside `call_tool`, never gated: `register_repo`, `unregister_repo` and docbrain's tools.
 

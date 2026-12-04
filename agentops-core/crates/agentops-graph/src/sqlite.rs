@@ -1300,11 +1300,6 @@ impl GraphStore for SqliteGraphStore {
         Ok(())
     }
 
-    fn clear_repo_lifecycle(&self, repo: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM repo_lifecycle WHERE repo = ?1", [repo])?;
-        Ok(())
-    }
-
     fn record_not_worth(&self, repo: &str, candidate_id: &str, sources_digest: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO consolidation_not_worth (repo, candidate_id, sources_digest) VALUES (?1, ?2, ?3) \
@@ -2173,7 +2168,7 @@ mod tests {
     }
 
     #[test]
-    fn a_repo_lifecycle_round_trips_keeps_its_dismissal_and_clears() {
+    fn a_repo_lifecycle_round_trips_and_keeps_its_dismissal() {
         use crate::{RepoLifecycle, RepoLifecycleRow};
         let store = SqliteGraphStore::open_in_memory().unwrap();
         assert_eq!(store.repo_lifecycle("repo-a").unwrap(), None, "never set reads as active");
@@ -2188,8 +2183,6 @@ mod tests {
         let old = RepoLifecycleRow { state: RepoLifecycle::Sunset, changed_at: "2020-01-02 03:04:05".into(), reason: None, dismissed_at: None };
         store.restore_repo_lifecycle("repo-b", &old).unwrap();
         assert_eq!(store.repo_lifecycle("repo-b").unwrap(), Some(old), "restored as it was");
-        store.clear_repo_lifecycle("repo-a").unwrap();
-        assert_eq!(store.repo_lifecycle("repo-a").unwrap(), None);
         assert_eq!(RepoLifecycle::from_db_str("archive"), None, "a typo isn't a state");
     }
 

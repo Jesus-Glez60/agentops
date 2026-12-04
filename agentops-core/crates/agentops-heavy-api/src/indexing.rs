@@ -237,6 +237,23 @@ async fn run_job(deps: IndexingDeps, tenant: String, job_id: String, connection:
         }};
     }
 
+    // H6: an archived repo is frozen. Checked before stage 2, which deletes
+    // the checkout to re-clone it; the connection itself stays as it was.
+    let (archived_path, archived_repo) = (local_path.clone(), repo_name.clone());
+    match tokio::task::spawn_blocking(move || agentops_mcp::lifecycle::is_archived_at(&archived_path, &archived_repo)).await {
+        Ok(Ok(true)) => {
+            let reason = agentops_mcp::lifecycle::archived_refusal(&repo_name);
+            log!("skipped: {reason}");
+            let store = deps.indexing.lock().unwrap();
+            let _ = store.fail_stage(&tenant, &job_id, STAGE_ORDER[0], &reason);
+            let _ = store.finish_job(&tenant, &job_id, JobStatus::Failed);
+            return;
+        }
+        Ok(Ok(false)) => {}
+        Ok(Err(e)) => log!("couldn't read the repo's lifecycle ({e:#}); indexing anyway, and persisting refuses an archived repo"),
+        Err(e) => log!("couldn't read the repo's lifecycle ({e}); indexing anyway, and persisting refuses an archived repo"),
+    }
+
     // Stage 1: connection verified. For an SSH connection reaching this
     // job at all, `verify_repo`'s own key check already ran successfully
     // (or this is a reindex/retry of an already-`Active` connection) --

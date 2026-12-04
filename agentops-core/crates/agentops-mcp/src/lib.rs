@@ -6,6 +6,7 @@
 pub mod budget;
 pub mod handoff;
 pub mod hooks;
+pub mod lifecycle;
 
 /// The contract between `agentops hook-capture` (the laptop CLI) and the
 /// server. Bump it whenever the CLI must change for a server feature to

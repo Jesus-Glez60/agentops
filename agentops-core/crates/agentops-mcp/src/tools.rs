@@ -139,6 +139,14 @@ fn tool_specs() -> Vec<ToolSpec> {
             handler: tool_set_memory_class,
         },
         ToolSpec {
+            name: "set_repo_lifecycle",
+            description: "Moves a repo through its life: active, sunset (winding down), deprecated (reviewed, knowledge promoted) or archived (frozen: scans into it are refused). Only this tool changes it, never a scan. Setting active on an active repo dismisses its inactivity notice. Run review_repo before archiving.",
+            access: AccessMode::Full,
+            annotations: WRITE_IDEMPOTENT,
+            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "state": { "type": "string", "enum": ["active", "sunset", "deprecated", "archived"] }, "reason": { "type": "string" } }, "required": ["path", "state"] }),
+            handler: tool_set_repo_lifecycle,
+        },
+        ToolSpec {
             name: "set_memory_scope",
             description: "Ties a gotcha/decision/note to the machines it is about (hostnames where Claude Code runs), or clears that with an empty list. An error on another machine won't recall it; prompts and files still do, labelled with its hosts.",
             access: AccessMode::Advisor,
@@ -480,9 +488,10 @@ fn tool_status(args: &Value) -> anyhow::Result<String> {
                 scan.started_at, scan.files_added, scan.files_changed, scan.files_removed, scan.symbols_added, scan.symbols_changed, scan.symbols_removed
             );
             out.push_str(&render_repo_state_section(store.as_ref(), &repo)?);
+            out.push_str(&crate::lifecycle::status_lines(store.as_ref(), &repo)?);
             Ok(out)
         }
-        None => Ok(format!("repo: {repo}\nno scans recorded yet — call scan_repo first")),
+        None => Ok(format!("repo: {repo}\nno scans recorded yet — call scan_repo first{}", crate::lifecycle::status_lines(store.as_ref(), &repo)?)),
     }
 }
 
@@ -799,6 +808,13 @@ fn tool_set_memory_class(args: &Value) -> anyhow::Result<String> {
     anyhow::ensure!(agentops_graph::similarity::MEMORY_KINDS.contains(&node.kind), "only gotchas, decisions and notes have a class, not a {}", node.kind.as_db_str());
     store.set_memory_class(&repo, id, class, until.as_deref())?;
     Ok(format!("Node {id} is now {}{}.", class.as_db_str(), until.map(|u| format!(" until {u}")).unwrap_or_default()))
+}
+
+fn tool_set_repo_lifecycle(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = repo_context(args)?;
+    let state_str = get_str(args, "state").ok_or_else(|| anyhow::anyhow!("missing required 'state'"))?;
+    let state = agentops_graph::RepoLifecycle::from_db_str(state_str).ok_or_else(|| anyhow::anyhow!("state {state_str:?}: expected active, sunset, deprecated or archived"))?;
+    crate::lifecycle::set(store.as_ref(), &repo, state, get_str(args, "reason"))
 }
 
 /// `applies_to` from a tool call, each host `normalize_host`d; `None` when
@@ -1877,7 +1893,7 @@ mod tests {
         }
         absent.sort_unstable();
         optional.sort_unstable();
-        assert_eq!(absent, ["generate_docs", "init_agents_md", "set_memory_class", "set_memory_scope", "update_task_status"]);
+        assert_eq!(absent, ["generate_docs", "init_agents_md", "set_memory_class", "set_memory_scope", "set_repo_lifecycle", "update_task_status"]);
         assert_eq!(optional, ["add_note", "create_task", "explain_symbol", "ingest_notes", "persist_blueprint_doc", "scan_repo"]);
     }
 

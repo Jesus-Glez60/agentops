@@ -1176,14 +1176,6 @@ impl GraphStore for PostgresGraphStore {
         })
     }
 
-    fn clear_repo_lifecycle(&self, repo: &str) -> Result<()> {
-        self.rt.block_on(async {
-            let client = self.pool.get().await?;
-            client.execute("DELETE FROM repo_lifecycle WHERE repo = $1", &[&repo]).await?;
-            Ok(())
-        })
-    }
-
     fn not_worth(&self, repo: &str) -> Result<Vec<(String, String)>> {
         self.rt.block_on(async {
             let client = self.pool.get().await?;
@@ -1945,7 +1937,7 @@ mod tests {
         store.restore_repo_lifecycle(&repo, &old).unwrap();
         let back = store.repo_lifecycle(&repo).unwrap().unwrap();
         assert_eq!((back.state, &back.changed_at[..19], back.dismissed_at), (RepoLifecycle::Archived, "2020-01-02 03:04:05", None));
-        store.clear_repo_lifecycle(&repo).unwrap();
+        store.wipe_repo(&repo).unwrap();
         assert_eq!(store.repo_lifecycle(&repo).unwrap(), None);
     }
 

@@ -1370,8 +1370,6 @@ pub trait GraphStore {
     fn dismiss_inactive(&self, repo: &str) -> Result<()>;
     /// Writes a row as it was (migrate-graph).
     fn restore_repo_lifecycle(&self, repo: &str, row: &RepoLifecycleRow) -> Result<()>;
-    /// Removes `repo`'s row (an unregistered connection starts over).
-    fn clear_repo_lifecycle(&self, repo: &str) -> Result<()>;
     /// Every event recorded for `repo` across *every* session_id, optionally
     /// filtered to one `event_kind` ("hit" or "activity") — unlike
     /// `session_events` above, not scoped to one caller-chosen session_id.
