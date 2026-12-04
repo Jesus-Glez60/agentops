@@ -147,6 +147,14 @@ fn tool_specs() -> Vec<ToolSpec> {
             handler: tool_set_repo_lifecycle,
         },
         ToolSpec {
+            name: "review_repo",
+            description: "Read-only review of a repo before it is archived: its gotchas and decisions (durable first, oldest first, paged with offset/limit), which are already promoted to personal memories, and the symbols its memories point at most (snippet candidates). Propose the portable ones to the user, generalized; on approval, copy each with add_note personal: true and the promoted-from line the report gives.",
+            access: AccessMode::Advisor,
+            annotations: READ_ONLY,
+            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "offset": { "type": "integer" }, "limit": { "type": "integer" } }, "required": ["path"] }),
+            handler: tool_review_repo,
+        },
+        ToolSpec {
             name: "set_memory_scope",
             description: "Ties a gotcha/decision/note to the machines it is about (hostnames where Claude Code runs), or clears that with an empty list. An error on another machine won't recall it; prompts and files still do, labelled with its hosts.",
             access: AccessMode::Advisor,
@@ -808,6 +816,14 @@ fn tool_set_memory_class(args: &Value) -> anyhow::Result<String> {
     anyhow::ensure!(agentops_graph::similarity::MEMORY_KINDS.contains(&node.kind), "only gotchas, decisions and notes have a class, not a {}", node.kind.as_db_str());
     store.set_memory_class(&repo, id, class, until.as_deref())?;
     Ok(format!("Node {id} is now {}{}.", class.as_db_str(), until.map(|u| format!(" until {u}")).unwrap_or_default()))
+}
+
+fn tool_review_repo(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = repo_context(args)?;
+    let root = get_str(args, "path").map(Path::new);
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200) as usize;
+    crate::lifecycle::review(store.as_ref(), &repo, root, offset, limit)
 }
 
 fn tool_set_repo_lifecycle(args: &Value) -> anyhow::Result<String> {

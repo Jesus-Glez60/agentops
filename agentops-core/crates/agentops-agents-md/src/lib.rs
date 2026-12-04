@@ -16,7 +16,7 @@ use std::path::Path;
 
 /// Best-effort stack detection (package.json/pyproject.toml/go.mod/
 /// Cargo.toml/pubspec.yaml/*.tf).
-fn detect_stack(root: &Path) -> String {
+pub fn detect_stack(root: &Path) -> String {
     if let Ok(pkg) = std::fs::read_to_string(root.join("package.json")) {
         let framework = ["next", "nuxt", "remix", "react", "vue", "svelte", "express", "fastify", "nestjs", "react-native"].iter().find(|f| pkg.contains(&format!("\"{f}\""))).copied();
         return match framework {
