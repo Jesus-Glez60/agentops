@@ -305,6 +305,15 @@ async fn handle_tools_call(state: &AppState, caller: &TenantCaller, id: Value, p
         if obj.remove("personal").and_then(|v| v.as_bool()) == Some(true) && name == "add_note" {
             obj.insert("path".into(), json!(crate::personal::PERSONAL_ALIAS));
         }
+        // `review_repo` marks memories already copied to the caller's
+        // personal memories, which are keyed by user, not by the repo's
+        // tenant: the server passes that checkout, never the caller.
+        obj.remove("personal_path");
+        if name == "review_repo" {
+            if let Some(Ok(Some(path))) = caller.user_id.map(|uid| crate::personal::personal_path(state, uid, false)) {
+                obj.insert("personal_path".into(), json!(path.display().to_string()));
+            }
+        }
     }
 
     if let Some(connection_ref) = arguments.get("path").and_then(|v| v.as_str()).map(str::to_string) {

@@ -2649,6 +2649,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_repo_marks_only_what_the_caller_promoted_to_their_own_personal_memories() {
+        let (store, secrets) = test_state();
+        let accounts = agentops_accounts::AccountStore::open_in_memory().unwrap();
+        let (owner, owner_token) = signup(&accounts, "owner@example.com");
+        let (mate, _) = signup(&accounts, "mate@example.com");
+        accounts.switch_tenant(mate.id, &owner.tenant).unwrap();
+        let (_, mate_key) = accounts.create_user_api_key(mate.id, "Laptop").unwrap();
+        let keypair = agentops_repo_access::generate_deploy_keypair_for_repo(secrets.as_ref(), &owner.tenant, "old-repo").unwrap();
+        store.create_ssh_connection(&owner.tenant, "old-repo", "git@github.com:acme/old.git", &keypair).unwrap();
+        let checkouts = tempfile::tempdir().unwrap();
+        let checkout = crate::indexing::checkout_path(checkouts.path(), &owner.tenant, "old-repo");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let app = build_router(store, secrets, None, None, None, PathBuf::from("unused-docbrain-dir"), Some(accounts), None, test_indexing_store(), checkouts.path().to_path_buf(), None);
+        let call = |token: &str, name: &str, arguments: Value, n: i64| {
+            let mut req = mcp_request("tools/call", json!({ "name": name, "arguments": arguments }), n);
+            req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+            let app = app.clone();
+            async move { body_json(app.oneshot(req).await.unwrap()).await }
+        };
+        let text = |body: &Value| body["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+
+        let body = call(&owner_token, "add_note", json!({ "path": "old-repo", "title": "SQLite needs the file touched first", "body": "x", "note_type": "gotcha" }), 1).await;
+        let id: i64 = text(&body).split("\"node_id\":").nth(1).and_then(|t| t.split(',').next()).and_then(|n| n.trim().parse().ok()).unwrap_or_else(|| panic!("{body:?}"));
+        let repo = agentops_mcp::repo_name(&checkout);
+        let line = agentops_mcp::lifecycle::promoted_from_line(&repo, id);
+        let body = call(&owner_token, "add_note", json!({ "personal": true, "path": "old-repo", "title": "Touch the SQLite file before sqlx migrate", "body": format!("Generalized.\n\n{line}") }), 2).await;
+        assert_eq!(body["result"]["isError"], false, "{body:?}");
+
+        let marked = format!("gotcha {id}: SQLite needs the file touched first (already promoted)");
+        let owners = text(&call(&owner_token, "review_repo", json!({ "path": "old-repo" }), 3).await);
+        assert!(owners.contains(&marked), "the owner's own copy is found: {owners}");
+        let owner_personal = crate::indexing::checkout_path(checkouts.path(), &crate::personal::personal_tenant(owner.id), "personal");
+        let mates = text(&call(&mate_key, "review_repo", json!({ "path": "old-repo", "personal_path": owner_personal }), 4).await);
+        assert!(mates.contains(&format!("gotcha {id}:")) && !mates.contains("(already promoted)"), "a teammate's review never reads another user's personal memories, even when asked: {mates}");
+    }
+
+    #[tokio::test]
     async fn classify_kind_needs_the_orgs_own_llm_key() {
         let (store, secrets) = test_state();
         let accounts = agentops_accounts::AccountStore::open_in_memory().unwrap();

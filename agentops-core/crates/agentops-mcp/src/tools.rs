@@ -823,7 +823,12 @@ fn tool_review_repo(args: &Value) -> anyhow::Result<String> {
     let root = get_str(args, "path").map(Path::new);
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50).clamp(1, 200) as usize;
-    crate::lifecycle::review(store.as_ref(), &repo, root, offset, limit)
+    // Set by hosted /mcp from the signed-in user, never by the caller.
+    let personal = match get_str(args, "personal_path").map(Path::new) {
+        Some(p) => Some((crate::store::open_store(p)?, repo_name(p))),
+        None => None,
+    };
+    crate::lifecycle::review(store.as_ref(), &repo, root, personal.as_ref().map(|(s, r)| (s.as_ref(), r.as_str())), offset, limit)
 }
 
 fn tool_set_repo_lifecycle(args: &Value) -> anyhow::Result<String> {

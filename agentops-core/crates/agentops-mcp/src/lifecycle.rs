@@ -108,17 +108,15 @@ pub fn promoted_from_line(repo: &str, id: i64) -> String {
     format!("<!-- agentops:promoted-from {repo} {id} -->")
 }
 
-/// The personal memories repo of a hosted repo (`<connection>--<tenant>`).
-fn personal_repo_of(repo: &str) -> Option<String> {
-    repo.rsplit_once("--").map(|(_, tenant)| format!("personal--{tenant}"))
-}
-
 /// `review_repo`: a read-only report the agent works from before a repo is
 /// archived. Its memories (durable first, oldest first, paged), which of
 /// them are already promoted, and the symbols notes point at most (snippet
 /// candidates for H7). It calls no LLM: the agent proposes which memories
 /// are portable and you approve each copy.
-pub fn review(store: &dyn GraphStore, repo: &str, root: Option<&Path>, offset: usize, limit: usize) -> Result<String> {
+/// `personal` is the caller's personal memories store and repo, which only
+/// the hosted server knows (keyed by user, not by the repo's tenant; its
+/// own graph file in SQLite mode); without it nothing is marked promoted.
+pub fn review(store: &dyn GraphStore, repo: &str, root: Option<&Path>, personal: Option<(&dyn GraphStore, &str)>, offset: usize, limit: usize) -> Result<String> {
     anyhow::ensure!(!is_personal(repo), "review_repo reviews a project repo, not the personal memories connection");
     let state = store.repo_lifecycle(repo)?.map(|r| r.state).unwrap_or_default();
     let stack = root.filter(|r| r.exists()).map(agentops_agents_md::detect_stack).unwrap_or_else(|| "unknown".into());
@@ -134,8 +132,8 @@ pub fn review(store: &dyn GraphStore, repo: &str, root: Option<&Path>, offset: u
     }
     let counts = ["durable", "experimental", "temporal", "progress"].iter().filter_map(|c| by_class.get(c).map(|n| format!("{n} {c}"))).collect::<Vec<_>>().join(", ");
 
-    let promoted: Vec<String> = match personal_repo_of(repo) {
-        Some(personal) => store.all_nodes(&personal)?.into_iter().filter_map(|n| n.content).collect(),
+    let promoted: Vec<String> = match personal {
+        Some((personal_store, personal_repo)) => personal_store.all_nodes(personal_repo)?.into_iter().filter_map(|n| n.content).collect(),
         None => Vec::new(),
     };
     let is_promoted = |id: i64| promoted.iter().any(|c| c.contains(&promoted_from_line(repo, id)));
@@ -187,8 +185,9 @@ Memories: {} ({}).
     out += &format!(
         "
 ## Promoting
-Propose which memories are portable (true beyond this repo), each with a generalized title and body: no file paths, internal names or client details. For each one the user approves, call add_note with personal: true and end the body with `{}` (its id in place of N). Promotion copies; the memory stays here. Personal memories live on the hosted server: a local server refuses personal: true. Then set_repo_lifecycle archived when the user decides.
+{}Propose which memories are portable (true beyond this repo), each with a generalized title and body: no file paths, internal names or client details. For each one the user approves, call add_note with personal: true and end the body with `{}` (its id in place of N). Promotion copies; the memory stays here. Personal memories live on the hosted server: a local server refuses personal: true. Then set_repo_lifecycle archived when the user decides.
 ",
+        if personal.is_none() { "Promoted copies can't be checked here (no personal memories connection was given), so none are marked. " } else { "" },
         promoted_from_line(repo, 0).replace(" 0 -->", " N -->")
     );
     Ok(out)
@@ -256,7 +255,7 @@ mod tests {
     #[test]
     fn a_review_lists_memories_marks_promoted_ones_names_snippet_candidates_and_writes_nothing() {
         let store = SqliteGraphStore::open_in_memory().unwrap();
-        let repo = "conn-1--u42";
+        let repo = "conn-1--org7";
         let old_progress = memory(&store, repo, NodeKind::Gotcha, "Shipped the importer", MemoryClass::Progress);
         let durable = memory(&store, repo, NodeKind::Gotcha, "SQLite rejects non-constant defaults", MemoryClass::Durable);
         let decision = memory(&store, repo, NodeKind::Decision, "Postgres for hosted", MemoryClass::Durable);
@@ -268,7 +267,7 @@ mod tests {
         agentops_graph::upsert_node(&store, agentops_graph::NewNode { kind: NodeKind::Gotcha, repo: "personal--u42".into(), path: Some("vault:generalized".into()), name: Some("Generalized".into()), container: None, start_line: None, end_line: None, content: Some(format!("Generalized body\n{}", promoted_from_line(repo, durable))) }).unwrap();
 
         let before = (store.all_nodes(repo).unwrap().len(), store.all_edges(repo).unwrap().len(), store.session_events_for_repo(repo, None).unwrap().len(), store.repo_lifecycle(repo).unwrap());
-        let report = review(&store, repo, None, 0, 2).unwrap();
+        let report = review(&store, repo, None, Some((&store, "personal--u42")), 0, 2).unwrap();
         assert_eq!(before, (store.all_nodes(repo).unwrap().len(), store.all_edges(repo).unwrap().len(), store.session_events_for_repo(repo, None).unwrap().len(), store.repo_lifecycle(repo).unwrap()), "a review writes nothing");
 
         assert!(report.contains("State: active. Project type: unknown.") && report.contains("Memories: 3 (2 durable, 1 progress)"), "{report}");
@@ -277,10 +276,12 @@ mod tests {
         assert!(report.contains(&format!("gotcha {durable}: SQLite rejects non-constant defaults (already promoted)")), "{report}");
         assert!(report.contains("1 more: call review_repo with offset 2."));
         assert!(report.find("- open_db (src/db.rs:7), 2 memories").unwrap() < report.find("- migrate (src/db.rs:7), 1 memories").unwrap(), "{report}");
-        assert!(report.contains("<!-- agentops:promoted-from conn-1--u42 N -->") && report.contains("a local server refuses personal: true"));
-        let page2 = review(&store, repo, None, 2, 2).unwrap();
+        assert!(report.contains("<!-- agentops:promoted-from conn-1--org7 N -->") && report.contains("a local server refuses personal: true"));
+        let page2 = review(&store, repo, None, Some((&store, "personal--u42")), 2, 2).unwrap();
         assert!(page2.contains(&format!("gotcha {old_progress}:")) && !page2.contains("more: call"), "{page2}");
-        assert!(review(&store, "personal--u42", None, 0, 2).is_err(), "the personal connection isn't reviewed into itself");
+        let unknown = review(&store, repo, None, None, 0, 2).unwrap();
+        assert!(!unknown.contains("(already promoted)") && unknown.contains("can't be checked here"), "without the caller's personal repo nothing is marked: {unknown}");
+        assert!(review(&store, "personal--u42", None, None, 0, 2).is_err(), "the personal connection isn't reviewed into itself");
     }
 
     #[test]
