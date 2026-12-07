@@ -253,7 +253,7 @@ So a hosted user cannot record a note with `POST /tools/add_note` and a personal
 - **`review_repo`** writes nothing and calls no LLM:
   - It lists the repo's gotchas and decisions (durable first, then by id, paged). Memories already copied to personal memories are marked, found by a body line `<!-- agentops:promoted-from <repo> <id> -->`; tags never reach the graph.
   - It names up to 10 symbols that memories point at (`Affects` edges) as snippet candidates.
-  - The agent proposes which memories are portable, generalized, and the user approves each copy, written with `add_note personal: true` and that line. Promotion copies; the memory stays in the repo.
+  - The agent proposes which memories are portable, generalized, and the user approves each copy, written with `add_note personal: true`, `with_embeddings: true` and that line. Without embeddings a promoted memory loses the two personal seed slots to older embedded notes (H6 live run). Promotion copies; the memory stays in the repo.
 - **Inactivity:** `status` suggests `set_repo_lifecycle sunset` for an active repo with no scan and no followed memory in 90 days. A never-scanned repo dates from its first event. Setting it active again dismisses the suggestion until there is newer activity and another 90 idle days.
   - Hosted scan dates are only as good as reindexing (gotcha 58357).
   - A follow of a personal memory is recorded under the personal repo, so a repo working mostly from personal memories can look idle.

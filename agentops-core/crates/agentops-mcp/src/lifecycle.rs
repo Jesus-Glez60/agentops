@@ -185,7 +185,7 @@ Memories: {} ({}).
     out += &format!(
         "
 ## Promoting
-{}Propose which memories are portable (true beyond this repo), each with a generalized title and body: no file paths, internal names or client details. For each one the user approves, call add_note with personal: true and end the body with `{}` (its id in place of N). Promotion copies; the memory stays here. Personal memories live on the hosted server: a local server refuses personal: true. Then set_repo_lifecycle archived when the user decides.
+{}Propose which memories are portable (true beyond this repo), each with a generalized title and body: no file paths, internal names or client details. For each one the user approves, call add_note with personal: true and with_embeddings: true (without embeddings it loses recall to older embedded notes) and end the body with `{}` (its id in place of N). Promotion copies; the memory stays here. Personal memories live on the hosted server: a local server refuses personal: true. Then set_repo_lifecycle archived when the user decides.
 ",
         if personal.is_none() { "Promoted copies can't be checked here (no personal memories connection was given), so none are marked. " } else { "" },
         promoted_from_line(repo, 0).replace(" 0 -->", " N -->")
@@ -276,7 +276,7 @@ mod tests {
         assert!(report.contains(&format!("gotcha {durable}: SQLite rejects non-constant defaults (already promoted)")), "{report}");
         assert!(report.contains("1 more: call review_repo with offset 2."));
         assert!(report.find("- open_db (src/db.rs:7), 2 memories").unwrap() < report.find("- migrate (src/db.rs:7), 1 memories").unwrap(), "{report}");
-        assert!(report.contains("<!-- agentops:promoted-from conn-1--org7 N -->") && report.contains("a local server refuses personal: true"));
+        assert!(report.contains("<!-- agentops:promoted-from conn-1--org7 N -->") && report.contains("a local server refuses personal: true") && report.contains("with_embeddings: true"));
         let page2 = review(&store, repo, None, Some((&store, "personal--u42")), 2, 2).unwrap();
         assert!(page2.contains(&format!("gotcha {old_progress}:")) && !page2.contains("more: call"), "{page2}");
         let unknown = review(&store, repo, None, None, 0, 2).unwrap();

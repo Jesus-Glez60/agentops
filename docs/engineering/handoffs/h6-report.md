@@ -38,3 +38,18 @@
 - Hosted scan dates are only as good as reindexing (gotcha 58357: webhooks 401 since about October), so the inactivity line will be noisy for hosted repos.
 - A follow of a personal memory is recorded under the personal repo, so a repo working mostly from personal memories can look idle.
 - There is no web UI for lifecycle.
+
+## 6. Live run (job-hunter, 2026-12-04 to 12-07)
+The run happened on the hosted server, with one go-ahead per write. The author's first pick was a DDS repo, but none of the DDS repos has any AgentOps data, so the run used job-hunter.
+
+| Step | Result |
+| --- | --- |
+| a. `review_repo` | 12 durable memories (5 project-specific, 7 portable) and 8 snippet candidates (`.context/h6/review-job-hunter.md`). |
+| b. Promotion batch 1 | The author approved 3 of 4 drafts, written to `personal--u1` as notes 605001 to 605003, with promoted-from lines for 54221, 54223, 54226 and 54232. |
+| b. Check | **Failed first, then fixed.** The review marked nothing: it guessed the personal repo from the org tenant, but personal memories are keyed by user (`personal--u1`), and in SQLite mode they sit in their own graph file. Fixed in `ed2fb12` (hosted `/mcp` passes the caller's own personal checkout; gotcha 605004). The deployed fix marks all four. |
+| c. `set_repo_lifecycle archived` | `status` shows "archived since 2026-12-07" with the reason. Hosted `scan_repo` is refused with the exact text. |
+| d. Probe from r6 | **Failed first, then passed.** The `userpromptsubmit` hook from the r6 checkout, with a prompt sharing 8 words with the sqlx note's title, seeded two older notes instead. The promoted notes had no embeddings, so they lost the fused ranking (gotcha 610255). Re-saved with `with_embeddings: true` (same ids and content), the note came first: `[personal]`, 8 keyword hits, meaning 0.89. `review_repo`'s promotion instructions now ask for embeddings. |
+
+**Batch 2 (E to H) wasn't promoted.** The author asked to test it with OpenRouter and Groq keys. The live app stores only an org Groq key (from 2026-10-22) and no OpenRouter key, and no route runs the librarian classifier.
+
+**Outside H6:** r6-stream-hub has no AgentOps hooks configured (no `.claude/settings.json`), so its own Claude Code sessions don't recall anything until `agentops connect` installs them. The probe ran the same hook command by hand.
