@@ -2088,7 +2088,7 @@ mod tests {
         let resp = app.clone().oneshot(verify_req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let verify_body = body_json(resp).await;
-        assert_eq!(verify_body["status"], "active");
+        assert_eq!(verify_body["status"], "active", "{verify_body:#}");
         assert!(verify_body["job_id"].is_string(), "verify must kick off an indexing job, not just flip the connection to active");
 
         // The job runs on a detached `tokio::spawn`'d task -- poll the real
