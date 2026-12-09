@@ -50,6 +50,10 @@ The run happened on the hosted server, with one go-ahead per write. The author's
 | c. `set_repo_lifecycle archived` | `status` shows "archived since 2026-12-07" with the reason. Hosted `scan_repo` is refused with the exact text. |
 | d. Probe from r6 | **Failed first, then passed.** The `userpromptsubmit` hook from the r6 checkout, with a prompt sharing 8 words with the sqlx note's title, seeded two older notes instead. The promoted notes had no embeddings, so they lost the fused ranking (gotcha 610255). Re-saved with `with_embeddings: true` (same ids and content), the note came first: `[personal]`, 8 keyword hits, meaning 0.89. `review_repo`'s promotion instructions now ask for embeddings. |
 
-**Batch 2 (E to H) wasn't promoted.** The author asked to test it with OpenRouter and Groq keys. The live app stores only an org Groq key (from 2026-10-22) and no OpenRouter key, and no route runs the librarian classifier.
+**Batch 2 (E to H), 2026-12-09.** The author asked to test it with OpenRouter and Groq keys first. The live app held neither key, so the local `agentops librarian dry-run` ran with the keys in its environment for that one command. It scored the classifier against the review's 12 labeled memories (note 625941):
+- Groq and OpenRouter `gpt-oss-120b` were both gated out on a long multi-topic note: one ran out of completion tokens, the other returned unwrapped JSON.
+- Groq `qwen3.8-27b` reached 50% scope accuracy, with 4 failed calls.
+
+The classifier stays unused, as decided. The author approved the agent's four drafts, written to `personal--u1` with embeddings as notes 625943 to 625946 (promoted from 54228, 54229, 54231 and 54223). A re-run of `review_repo` marks all 7 portable memories as already promoted.
 
 **Outside H6:** r6-stream-hub has no AgentOps hooks configured (no `.claude/settings.json`), so its own Claude Code sessions don't recall anything until `agentops connect` installs them. The probe ran the same hook command by hand.
