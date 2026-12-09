@@ -179,7 +179,7 @@ If embedding plus the search exceed `DENSE_TIMEOUT_MS = 250`, the dense half is 
 - the personal seed (milestone 5 follow-up), where meaning alone pulled in unrelated personal memories;
 - command cues.
 
-Error cues filter the same way but after their limit; moving that changes the work eval, so it waits for the offline harness (gotcha 450303).
+Error cues filter the same way but after their limit; moving that changes the work eval, so it waits for a measurement on the frozen snapshot (gotcha 450303). The harness for that is `scripts/eval-snapshot.sh` (`handoffs/h7-report.md` §0).
 
 ## Recall during work: cue resolution
 
