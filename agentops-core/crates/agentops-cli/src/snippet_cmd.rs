@@ -144,7 +144,7 @@ pub(crate) fn run_check(installed: &Path, timeout: Duration) -> Result<CheckRun>
         output.push_str("\n[output cut]");
     }
     Ok(match status {
-        Some(status) => CheckRun { passed: status.success(), output: if status.success() { output } else { format!("{status}\n{output}") } },
+        Some(status) => CheckRun { passed: status.success(), output: if status.success() { output } else { format!("{}\n{status}", output.trim_end()) } },
         None => CheckRun { passed: false, output: format!("timed out after {} s\n{output}", timeout.as_secs()) },
     })
 }
@@ -265,7 +265,8 @@ mod tests {
         assert!(ok.output.contains("ref"), "{ok:?}");
 
         let failed = run("#!/bin/sh\necho 'FAIL: expected 1'\nexit 3\n", CHECK_TIMEOUT);
-        assert!(!failed.passed && failed.output.contains("FAIL: expected 1"), "{failed:?}");
+        // The script's own message comes first: its first line is what the server keeps.
+        assert!(!failed.passed && failed.output.starts_with("FAIL: expected 1\n") && failed.output.contains("exit status: 3"), "{failed:?}");
 
         let big = run("#!/bin/sh\nhead -c 20000 /dev/zero | tr '\\0' 'a'\n", CHECK_TIMEOUT);
         assert!(big.passed && big.output.len() < OUTPUT_MAX + 32 && big.output.ends_with("[output cut]"), "{}", big.output.len());

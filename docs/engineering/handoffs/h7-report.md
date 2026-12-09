@@ -103,12 +103,28 @@ The author split H7. H7a is the snippet itself. H7b, next, makes work-time file 
 | Item | Proof | Result |
 | --- | --- | --- |
 | The linter rejects a snippet missing a required section | `lint_rejects_each_rule`, `save_refuses_an_invalid_a_redacted_or_a_colliding_snippet` | pass |
-| A snippet whose check fails becomes `NeedsReview` | `a_failed_check_takes_the_snippet_out_of_recall_and_only_a_pass_brings_it_back`; live run | test passes; live pending |
+| A snippet whose check fails becomes `NeedsReview` | `a_failed_check_takes_the_snippet_out_of_recall_and_only_a_pass_brings_it_back`; live run step 5 | pass |
 | A snippet extracted from a test repo records repo, commit and project type | `a_saved_snippet_records_its_lineage_and_a_new_save_supersedes_it`, `a_snippet_is_saved_from_a_repo_into_the_callers_own_personal_memories` | pass |
-| Claude Code loads one snippet as a skill and uses it | live run: the session's `Skill` call | pending |
+| Claude Code loads one snippet as a skill and uses it | live run step 4: the r6 session's `Skill` call | pass |
 | Shared gates hold | Rust suite; `scripts/eval-snapshot.sh` | below |
 
 ### Gates
 - **Rust:** the full suite at `df5b7ec`: 1,515 passed, 0 failed.
 - **Frozen snapshot** (`scripts/eval-snapshot.sh` at `df5b7ec`, 1 run): work 4/20, prompt 14/20 (MRR 0.422), no `dense recall` fallback.
   - Every case's rank matches the step 0 baseline exactly. That's expected: the snapshot holds only this repo's rows, and snippets are personal memories.
+
+### Live run (hosted, 2026-12-09), one go-ahead per write
+1. **Draft.** From job-hunter's snippet candidates, `apply_to_application` and gotcha 54232, the agent drafted `sql-atomic-claim`.
+   - It is generalized: the claim is one `UPDATE … WHERE status = 'queued' RETURNING`, a `SELECT` on the losing path tells 404 from 409, and a failure puts the row back.
+   - Its `scripts/check` claims one SQLite row twice and expects exactly one win.
+2. **Save** (approved). `save_snippet` wrote node 641709, v1, with lineage job-hunter `apply_to_application` at `4e0556a` (the hosted checkout's HEAD).
+   - The project type came out "Unknown": `detect_stack` reads only the repo root, and job-hunter keeps its manifests in `backend/` and `apply-worker/` (gotcha 641710).
+3. **Install and check.** `agentops snippet install sql-atomic-claim --yes` wrote `~/.claude/skills/sql-atomic-claim/` (with the marker; `scripts/check` 0755). `check` passed: "ok: one claim won, the second got nothing".
+   - The running Claude Code session listed the new skill at once.
+4. **Use.** A fresh headless session in r6-stream-hub (`43620037-6995-4ce2-8e12-2e29d097bdc9`) was asked how workers should take a job from a SQLite table so only one gets it. The skill wasn't named in the prompt.
+   - Its only tool call was `Skill {"skill": "sql-atomic-claim"}`.
+   - It answered with the claim `UPDATE … RETURNING` and the follow-up `SELECT`.
+5. **Failure path.**
+   - Editing the installed check to expect the wrong row gave the drift warning, a failed check, and the snippet marked `needs review` in `list_snippets`. The CLI said the installed skill was still active.
+   - A reinstall and a passing check cleared it: "passed its check and is recalled again".
+   - **Found here:** the stored reason was `exit status: 1`, not the script's `FAIL:` line, because the status came first and only the first line is kept. Fixed in the next commit: the script's output comes first, and the status goes last.
