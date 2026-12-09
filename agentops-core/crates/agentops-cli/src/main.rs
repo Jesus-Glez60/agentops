@@ -21,6 +21,7 @@ mod mcp_client;
 mod recall_eval;
 mod remote_marker;
 mod router;
+mod statusline;
 mod usage;
 mod usage_report;
 mod work_recall_eval;
@@ -82,6 +83,10 @@ enum Command {
         #[arg(long, default_value = ".")]
         path: PathBuf,
     },
+    /// One segment for Claude Code's status line: reads its JSON on stdin
+    /// and prints this checkout's handoff, remote and graph state. Local
+    /// files only -- never creates, migrates or connects to a graph.
+    Statusline,
     /// List every repo `agentops install` has ever run against on this
     /// machine (from ~/.agentops/manifest.json).
     Repos,
@@ -966,6 +971,7 @@ fn main() -> Result<()> {
             install(&path, notes_path.as_deref(), dry_run, with_embeddings, with_lsp, no_ruler, &agents)
         }
         Command::Status { path } => status(&path),
+        Command::Statusline => statusline::run(),
         Command::Repos => repos(),
         Command::Forget { path, all_except } => forget(&path, all_except),
         Command::Docgen { path } => docgen(&path),
@@ -2565,12 +2571,12 @@ fn open_store(path: &Path) -> Result<(Box<dyn GraphStore>, String)> {
 fn status(path: &Path) -> Result<()> {
     let (store, repo) = open_store(path)?;
     println!("Graph store: {}", agentops_mcp::describe_backend(path));
-    println!("  files:       {}", store.nodes_by_kind(&repo, NodeKind::File)?.len());
-    println!("  symbols:     {}", store.nodes_by_kind(&repo, NodeKind::Symbol)?.len());
-    println!("  gotchas:     {}", store.nodes_by_kind(&repo, NodeKind::Gotcha)?.len());
-    println!("  decisions:   {}", store.nodes_by_kind(&repo, NodeKind::Decision)?.len());
-    println!("  notes:       {}", store.nodes_by_kind(&repo, NodeKind::Note)?.len());
-    println!("  definitions: {}", store.nodes_by_kind(&repo, NodeKind::Definition)?.len());
+    println!("  files:       {}", store.count_nodes(&repo, &[NodeKind::File])?);
+    println!("  symbols:     {}", store.count_nodes(&repo, &[NodeKind::Symbol])?);
+    println!("  gotchas:     {}", store.count_nodes(&repo, &[NodeKind::Gotcha])?);
+    println!("  decisions:   {}", store.count_nodes(&repo, &[NodeKind::Decision])?);
+    println!("  notes:       {}", store.count_nodes(&repo, &[NodeKind::Note])?);
+    println!("  definitions: {}", store.count_nodes(&repo, &[NodeKind::Definition])?);
 
     // A repo scanned before this feature existed, or with zero
     // gotchas/decisions ever recorded, genuinely has no row yet — omit the

@@ -219,7 +219,7 @@ pub(crate) fn touched_rel_path(payload: &Value, cwd: &Path, root: &Path) -> Opti
 /// them, holding the evidence the plan gate was looking for on the
 /// server). Claude Code sets `CLAUDE_PROJECT_DIR` to the root the session
 /// started in; without it, the nearest ancestor with a `.git`.
-fn hook_repo_root(cwd: &Path, project_dir: Option<&str>) -> PathBuf {
+pub(crate) fn hook_repo_root(cwd: &Path, project_dir: Option<&str>) -> PathBuf {
     if let Some(dir) = project_dir.filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);
     }

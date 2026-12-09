@@ -529,6 +529,20 @@ impl SqliteGraphStore {
         Ok(Self { conn })
     }
 
+    /// Opens an existing graph without writing to it: no parent directory,
+    /// no migrations, a read-only connection. For readers that run often and
+    /// must not create or migrate a graph (`agentops statusline`). Errors
+    /// when the file is missing or its schema is behind this binary's.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        ensure_vec_extension_registered();
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            .with_context(|| format!("opening sqlite db at {} read-only", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_millis(50))?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        anyhow::ensure!(version >= MIGRATIONS_SLICE.len() as i64, "{} is at schema {version}, this binary expects {}", path.display(), MIGRATIONS_SLICE.len());
+        Ok(Self { conn })
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         ensure_vec_extension_registered();
         let mut conn = Connection::open_in_memory().context("opening in-memory sqlite db")?;
@@ -1686,6 +1700,24 @@ mod tests {
         assert!(store.get_node("repo-a", keep).unwrap().is_some());
         assert!(store.get_node("repo-a", stale).unwrap().is_none());
         assert!(store.get_node("repo-b", other_repo).unwrap().is_some(), "pruning repo-a must not touch repo-b");
+    }
+
+    #[test]
+    fn open_read_only_reads_an_existing_graph_and_never_creates_or_migrates_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join(".context").join("graph.db");
+        assert!(SqliteGraphStore::open_read_only(&missing).is_err());
+        assert!(!dir.path().join(".context").exists());
+
+        let path = dir.path().join("graph.db");
+        upsert_node(&SqliteGraphStore::open(&path).unwrap(), node("r", NodeKind::Gotcha, None, Some("g"))).unwrap();
+        let store = SqliteGraphStore::open_read_only(&path).unwrap();
+        assert_eq!(store.count_nodes("r", &[NodeKind::Gotcha]).unwrap(), 1);
+        assert!(upsert_node(&store, node("r", NodeKind::Gotcha, None, Some("h"))).is_err());
+
+        let behind = dir.path().join("behind.db");
+        Connection::open(&behind).unwrap().execute_batch("PRAGMA user_version = 1").unwrap();
+        assert!(SqliteGraphStore::open_read_only(&behind).is_err());
     }
 
     #[test]

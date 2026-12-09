@@ -121,6 +121,7 @@ Re-run `connect` any time to add another tool.
 | `install` | Scan a repo into the graph and generate AGENTS.md (`--with-embeddings`, `--with-lsp`, `--notes-path`, `--dry-run`). |
 | `connect` | Connect a coding tool — local stdio MCP server, or `--remote` to a hosted server (see above). |
 | `status` | Show what's currently scanned for a repo. |
+| `statusline` | One segment for Claude Code's status line (handoff, remote, gotcha/decision counts, scan age). Reads local files only. |
 | `repos` | List every repo `agentops install` has run against on this machine. |
 | `forget` | Remove a repo from the local manifest (graph data untouched). |
 | `docgen` | Generate an onboarding/engineering doc (`repo-map.md`) from a scanned repo. |
