@@ -27,6 +27,7 @@ mod protocol;
 pub mod scan;
 mod server;
 pub mod session_guide;
+pub mod snippet;
 mod store;
 mod sync_docs;
 mod tools;

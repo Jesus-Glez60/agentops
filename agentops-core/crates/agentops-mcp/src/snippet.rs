@@ -1,0 +1,431 @@
+//! Snippets (H7a): a reusable piece of code kept as a skill package in the
+//! user's personal memories, so it travels to every repo they work in.
+//!
+//! A snippet is one personal `Note`. Its title is `<name>: <description>`,
+//! and its body carries the whole package, each part machine-readable:
+//! - `<!-- agentops:snippet <name> -->`, the identity marker;
+//! - `<!-- agentops:snippet-lineage version=… repo=… … -->`, where it came
+//!   from (values are JSON strings; unknown keys are ignored);
+//! - the SKILL.md body: the five required sections;
+//! - one `<!-- agentops:snippet-file "<path>" [exec] -->` per supporting
+//!   file, followed by a fenced block longer than any backtick run in the
+//!   file.
+//!
+//! [`lint`] runs on save and on install, so a snippet that breaks Claude
+//! Code's skill rules or misses a section is never stored or installed.
+
+use serde::{Deserialize, Serialize};
+
+/// The curation reason prefix `record_snippet_check` writes for a failed
+/// check, and the only `NeedsReview` a passing check clears.
+pub const SNIPPET_CHECK_FAILED: &str = "snippet check failed";
+/// The sections every snippet's SKILL.md body has, in this order.
+pub const SECTIONS: [&str; 5] = ["What it does", "Inputs", "Minimal example", "Variants", "When not to use it"];
+/// The snippet's own test, run by `agentops snippet check`.
+pub const CHECK_SCRIPT: &str = "scripts/check";
+/// Folders a supporting file may live in.
+pub const FILE_DIRS: [&str; 4] = ["scripts", "templates", "references", "assets"];
+/// Names a snippet can't take: the skills agentops installs itself, which
+/// share `~/.claude/skills/` and its ownership marker (gotcha 53973).
+pub const RESERVED_NAMES: [&str; 16] = [
+    "audit-plan", "constraint-driven-development", "context-engineering", "find-skills", "idea-refine", "interview-me", "library-docs", "plan",
+    "planning-and-task-breakdown", "ponytail-audit", "project-blueprint", "reverse-engineer", "save-note", "session", "spec-driven-development", "wrap",
+];
+/// The most text a snippet's files may hold in all.
+pub const MAX_FILES_BYTES: usize = 256 * 1024;
+
+const SNIPPET_MARKER: &str = "<!-- agentops:snippet ";
+const LINEAGE_MARKER: &str = "<!-- agentops:snippet-lineage ";
+const FILE_MARKER: &str = "<!-- agentops:snippet-file ";
+const MARKER_END: &str = " -->";
+
+/// One supporting file, relative to the skill's folder. Its content is
+/// stored ending in exactly one newline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnippetFile {
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub exec: bool,
+}
+
+/// Where a snippet came from. `commit` is the source checkout's HEAD when
+/// it was saved: on the hosted server, the last indexed commit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Lineage {
+    pub version: u32,
+    pub repo: String,
+    pub commit: String,
+    pub project_type: String,
+    pub path: String,
+    pub symbol: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Snippet {
+    pub name: String,
+    pub description: String,
+    /// The SKILL.md body, without frontmatter.
+    pub body: String,
+    pub files: Vec<SnippetFile>,
+    pub lineage: Lineage,
+}
+
+impl Snippet {
+    /// The note's title: the description's words stay searchable.
+    pub fn title(&self) -> String {
+        format!("{}: {}", self.name, self.description)
+    }
+
+    /// The note body that stores this snippet.
+    pub fn to_note_body(&self) -> String {
+        let l = &self.lineage;
+        let mut out = format!("{SNIPPET_MARKER}{}{MARKER_END}\n", self.name);
+        let fields = [("repo", &l.repo), ("commit", &l.commit), ("project_type", &l.project_type), ("path", &l.path), ("symbol", &l.symbol)];
+        out.push_str(&format!("{LINEAGE_MARKER}version={}", l.version));
+        for (key, value) in fields {
+            out.push_str(&format!(" {key}={}", marker_string(value)));
+        }
+        out.push_str(MARKER_END);
+        out.push_str("\n\n");
+        out.push_str(self.body.trim());
+        out.push('\n');
+        for file in &self.files {
+            let content = normalized(&file.content);
+            let fence = "`".repeat(longest_backtick_run(&content).max(2) + 1);
+            out.push_str(&format!("\n{FILE_MARKER}{}{}{MARKER_END}\n{fence}\n{content}{fence}\n", marker_string(&file.path), if file.exec { " exec" } else { "" }));
+        }
+        out
+    }
+
+    /// Parses a stored snippet from its note's title and content; `None`
+    /// when the content has no snippet marker.
+    pub fn from_note(title: &str, content: &str) -> Option<Snippet> {
+        let lines: Vec<&str> = content.lines().collect();
+        let mut name = None;
+        let mut lineage = Lineage::default();
+        let mut body = Vec::new();
+        let mut files = Vec::new();
+        let mut fence: Option<String> = None;
+        let mut i = 0;
+        while i < lines.len() {
+            let line = lines[i];
+            if let Some(open) = &fence {
+                body.push(line);
+                if line.trim_end() == open {
+                    fence = None;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(rest) = marker(line, SNIPPET_MARKER) {
+                name.get_or_insert_with(|| rest.trim().to_string());
+            } else if let Some(rest) = marker(line, LINEAGE_MARKER) {
+                lineage = parse_lineage(rest);
+            } else if let Some(rest) = marker(line, FILE_MARKER) {
+                let (path, flags) = parse_marker_string(rest.trim())?;
+                let open = lines.get(i + 1).map(|l| l.trim_end()).filter(|l| l.len() >= 3 && l.chars().all(|c| c == '`'))?;
+                let end = (i + 2..lines.len()).find(|&j| lines[j].trim_end() == open)?;
+                let mut text = lines[i + 2..end].join("\n");
+                text.push('\n');
+                files.push(SnippetFile { path, content: text, exec: flags.split_whitespace().any(|f| f == "exec") });
+                i = end + 1;
+                continue;
+            } else if files.is_empty() && !line.trim_start().starts_with("<!-- agentops:") {
+                if let Some(open) = fence_open(line) {
+                    fence = Some(open);
+                }
+                body.push(line);
+            }
+            i += 1;
+        }
+        let name = name?;
+        let description = title.strip_prefix(&format!("{name}: ")).unwrap_or(title).trim().to_string();
+        Some(Snippet { name, description, body: body.join("\n").trim().to_string(), files, lineage })
+    }
+
+    /// The SKILL.md Claude Code loads: frontmatter, then the body. The
+    /// description is quoted (gotcha 54074).
+    pub fn skill_md(&self) -> String {
+        format!("---\nname: {}\ndescription: {}\n---\n\n{}\n", self.name, marker_string(&self.description), self.body.trim())
+    }
+}
+
+/// Every reason `snippet` can't be stored or installed; empty when it can.
+pub fn lint(snippet: &Snippet) -> Vec<String> {
+    let mut problems = lint_frontmatter(&snippet.name, &snippet.description);
+    problems.extend(lint_body(&snippet.body));
+    problems.extend(lint_files(&snippet.files));
+    problems
+}
+
+/// Claude Code's rules for a skill's `name` and `description` (skills docs:
+/// name ≤ 64 of lowercase letters, digits and hyphens, no "anthropic" or
+/// "claude"; description non-empty, ≤ 1024, no XML tags), plus agentops's
+/// own: one line, no `$ARGUMENTS` (gotcha 53961), not a reserved name.
+pub fn lint_frontmatter(name: &str, description: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    if name.is_empty() || name.len() > 64 || !name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+        problems.push(format!("name {name:?} must be 1-64 lowercase letters, digits or hyphens"));
+    }
+    if name.contains("anthropic") || name.contains("claude") {
+        problems.push(format!("name {name:?} can't contain \"anthropic\" or \"claude\""));
+    }
+    if RESERVED_NAMES.contains(&name) {
+        problems.push(format!("name {name:?} is an agentops skill's name"));
+    }
+    if description.trim().is_empty() {
+        problems.push("description is empty".to_string());
+    }
+    if description.chars().count() > 1024 {
+        problems.push("description is over 1024 characters".to_string());
+    }
+    if description.contains('\n') {
+        problems.push("description must be one line".to_string());
+    }
+    if description.contains('<') || description.contains('>') {
+        problems.push("description can't contain XML tags (< or >)".to_string());
+    }
+    if description.contains("$ARGUMENTS") {
+        problems.push("description can't contain $ARGUMENTS: it shows as literal text in a skill".to_string());
+    }
+    problems
+}
+
+fn lint_body(body: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let headings: Vec<(usize, &str)> = body.lines().enumerate().filter_map(|(i, l)| l.strip_prefix("## ").map(|h| (i, h.trim()))).collect();
+    let mut last = None;
+    for section in SECTIONS {
+        match headings.iter().find(|(_, h)| h.eq_ignore_ascii_case(section)) {
+            None => problems.push(format!("missing section \"## {section}\"")),
+            Some(&(at, _)) => {
+                if last.is_some_and(|prev| at < prev) {
+                    problems.push(format!("section \"## {section}\" is out of order (expected: {})", SECTIONS.join(", ")));
+                }
+                last = Some(at);
+            }
+        }
+    }
+    if let Some(&(start, _)) = headings.iter().find(|(_, h)| h.eq_ignore_ascii_case("Minimal example")) {
+        let end = headings.iter().map(|&(i, _)| i).find(|&i| i > start).unwrap_or(usize::MAX);
+        if !body.lines().enumerate().any(|(i, l)| i > start && i < end && fence_open(l).is_some()) {
+            problems.push("section \"## Minimal example\" has no code block".to_string());
+        }
+    }
+    if body.lines().any(|l| l.trim_start().starts_with("<!-- agentops:")) {
+        problems.push("the body can't contain agentops markers".to_string());
+    }
+    problems
+}
+
+fn lint_files(files: &[SnippetFile]) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for file in files {
+        if !allowed_path(&file.path) {
+            problems.push(format!("file {:?} must be a relative path under {}", file.path, FILE_DIRS.join("/, ") + "/"));
+        }
+        if !seen.insert(file.path.as_str()) {
+            problems.push(format!("file {:?} appears twice", file.path));
+        }
+        if file.exec && file.path != CHECK_SCRIPT {
+            problems.push(format!("only {CHECK_SCRIPT} may be executable, not {:?}", file.path));
+        }
+        if file.content.contains('\0') {
+            problems.push(format!("file {:?} isn't text", file.path));
+        }
+    }
+    match files.iter().find(|f| f.path == CHECK_SCRIPT) {
+        None => problems.push(format!("missing {CHECK_SCRIPT}, the snippet's own test")),
+        Some(f) if !f.exec => problems.push(format!("{CHECK_SCRIPT} must be executable")),
+        Some(_) => {}
+    }
+    if files.iter().map(|f| f.content.len()).sum::<usize>() > MAX_FILES_BYTES {
+        problems.push(format!("files hold over {} KB", MAX_FILES_BYTES / 1024));
+    }
+    problems
+}
+
+fn allowed_path(path: &str) -> bool {
+    let mut parts = std::path::Path::new(path).components();
+    let first_ok = matches!(parts.next(), Some(std::path::Component::Normal(dir)) if FILE_DIRS.iter().any(|d| dir == *d));
+    let rest: Vec<_> = parts.collect();
+    first_ok && !rest.is_empty() && rest.iter().all(|c| matches!(c, std::path::Component::Normal(_))) && !path.contains('\\')
+}
+
+/// The SKILL.md frontmatter's `name` and `description`, for checking a
+/// skill file this module didn't write.
+pub fn skill_frontmatter(md: &str) -> Option<(String, String)> {
+    let rest = md.strip_prefix("---\n")?;
+    let yaml = &rest[..rest.find("\n---")?];
+    let field = |key: &str| {
+        yaml.lines().find_map(|l| l.strip_prefix(&format!("{key}:"))).map(|v| {
+            let v = v.trim();
+            serde_json::from_str::<String>(v).unwrap_or_else(|_| v.trim_matches('\'').to_string())
+        })
+    };
+    Some((field("name")?, field("description")?))
+}
+
+fn normalized(content: &str) -> String {
+    format!("{}\n", content.trim_end_matches(['\n', '\r']))
+}
+
+fn longest_backtick_run(text: &str) -> usize {
+    text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+}
+
+/// A JSON string, with `>` escaped so it can't close the HTML comment.
+fn marker_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_default().replace('>', "\\u003e")
+}
+
+/// The JSON string at the start of `text`, and what follows it.
+fn parse_marker_string(text: &str) -> Option<(String, &str)> {
+    let mut de = serde_json::Deserializer::from_str(text).into_iter::<String>();
+    let value = de.next()?.ok()?;
+    Some((value, &text[de.byte_offset()..]))
+}
+
+fn marker<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    line.trim().strip_prefix(prefix)?.strip_suffix(MARKER_END.trim_start()).map(str::trim)
+}
+
+fn parse_lineage(mut rest: &str) -> Lineage {
+    let mut lineage = Lineage::default();
+    while let Some((key, after)) = rest.trim_start().split_once('=') {
+        let key = key.trim();
+        let (value, next) = if after.starts_with('"') {
+            match parse_marker_string(after) {
+                Some(parsed) => parsed,
+                None => break,
+            }
+        } else {
+            let end = after.find(' ').unwrap_or(after.len());
+            (after[..end].to_string(), &after[end..])
+        };
+        match key {
+            "version" => lineage.version = value.parse().unwrap_or(0),
+            "repo" => lineage.repo = value,
+            "commit" => lineage.commit = value,
+            "project_type" => lineage.project_type = value,
+            "path" => lineage.path = value,
+            "symbol" => lineage.symbol = value,
+            _ => {}
+        }
+        rest = next;
+    }
+    lineage
+}
+
+/// The fence a line opens: three or more backticks at its start.
+fn fence_open(line: &str) -> Option<String> {
+    let ticks = line.trim_start().chars().take_while(|&c| c == '`').count();
+    (ticks >= 3).then(|| "`".repeat(ticks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snippet() -> Snippet {
+        Snippet {
+            name: "atomic-claim".to_string(),
+            description: "Claim a queued row with one UPDATE … WHERE status = 'queued'".to_string(),
+            body: "## What it does\nClaims a row.\n\n## Inputs\nA table.\n\n## Minimal example\n```sql\nUPDATE jobs SET status = 'running' WHERE id = ? AND status = 'queued';\n```\n\n## Variants\nRETURNING.\n\n## When not to use it\nMulti-row claims.".to_string(),
+            files: vec![
+                SnippetFile { path: "scripts/check".to_string(), content: "#!/bin/sh\nsqlite3 :memory: < references/claim.sql\n".to_string(), exec: true },
+                SnippetFile { path: "references/claim.sql".to_string(), content: "-- a fence inside: ```\nSELECT 1;\n".to_string(), exec: false },
+            ],
+            lineage: Lineage { version: 2, repo: "o--job-hunter--t".to_string(), commit: "abc123".to_string(), project_type: "Rust, Node.js".to_string(), path: "backend/src/db.rs".to_string(), symbol: "apply_to_application".to_string() },
+        }
+    }
+
+    #[test]
+    fn a_snippet_round_trips_through_its_stored_form() {
+        let s = snippet();
+        assert!(lint(&s).is_empty(), "{:?}", lint(&s));
+        let stored = s.to_note_body();
+        // Storage trims the body and may append a tags marker.
+        let content = format!("{}\n\n<!-- agentops:tags snippet -->", stored.trim());
+        assert_eq!(Snippet::from_note(&s.title(), &content), Some(s));
+    }
+
+    #[test]
+    fn a_marker_inside_a_fence_is_content() {
+        let mut s = snippet();
+        s.body = s.body.replace("Claims a row.", "Claims a row.\n```\n<!-- agentops:snippet-file \"scripts/x\" exec -->\n```");
+        s.files[1].content = "<!-- agentops:snippet-file \"assets/y\" -->\n````\n".to_string();
+        let parsed = Snippet::from_note(&s.title(), &s.to_note_body()).unwrap();
+        assert_eq!(parsed.files.len(), 2);
+        assert_eq!(parsed.files[1].content, s.files[1].content);
+        assert!(parsed.body.contains("snippet-file \"scripts/x\""));
+    }
+
+    #[test]
+    fn unknown_lineage_keys_are_ignored() {
+        let l = parse_lineage("version=3 match=\"*.rs\" repo=\"r\" commit=\"c\"");
+        assert_eq!((l.version, l.repo.as_str(), l.commit.as_str()), (3, "r", "c"));
+    }
+
+    #[test]
+    fn lint_rejects_each_rule() {
+        let cases: Vec<(&str, Box<dyn Fn(&mut Snippet)>)> = vec![
+            ("must be 1-64", Box::new(|s: &mut Snippet| s.name = "Atomic_Claim".into())),
+            ("must be 1-64", Box::new(|s: &mut Snippet| s.name = "a".repeat(65))),
+            ("\"anthropic\" or \"claude\"", Box::new(|s: &mut Snippet| s.name = "claude-helper".into())),
+            ("agentops skill's name", Box::new(|s: &mut Snippet| s.name = "plan".into())),
+            ("description is empty", Box::new(|s: &mut Snippet| s.description = " ".into())),
+            ("over 1024", Box::new(|s: &mut Snippet| s.description = "x".repeat(1025))),
+            ("one line", Box::new(|s: &mut Snippet| s.description = "a\nb".into())),
+            ("XML tags", Box::new(|s: &mut Snippet| s.description = "use <b>this</b>".into())),
+            ("$ARGUMENTS", Box::new(|s: &mut Snippet| s.description = "run with $ARGUMENTS".into())),
+            ("missing section \"## Variants\"", Box::new(|s: &mut Snippet| s.body = s.body.replace("## Variants", "## Other"))),
+            ("out of order", Box::new(|s: &mut Snippet| s.body = format!("## When not to use it\nx\n\n{}", s.body.replace("## When not to use it\nMulti-row claims.", "")))),
+            ("has no code block", Box::new(|s: &mut Snippet| s.body = s.body.replace("```sql", "").replace("```", ""))),
+            ("can't contain agentops markers", Box::new(|s: &mut Snippet| s.body.push_str("\n<!-- agentops:snippet x -->"))),
+            ("must be a relative path", Box::new(|s: &mut Snippet| s.files[1].path = "../etc/passwd".into())),
+            ("must be a relative path", Box::new(|s: &mut Snippet| s.files[1].path = "src/lib.rs".into())),
+            ("must be a relative path", Box::new(|s: &mut Snippet| s.files[1].path = "/abs/scripts/x".into())),
+            ("appears twice", Box::new(|s: &mut Snippet| s.files[1].path = "scripts/check".into())),
+            ("may be executable", Box::new(|s: &mut Snippet| s.files[1].exec = true)),
+            ("missing scripts/check", Box::new(|s: &mut Snippet| { s.files.remove(0); })),
+            ("must be executable", Box::new(|s: &mut Snippet| s.files[0].exec = false)),
+            ("isn't text", Box::new(|s: &mut Snippet| s.files[1].content = "a\0b".into())),
+            ("files hold over", Box::new(|s: &mut Snippet| s.files[1].content = "x".repeat(MAX_FILES_BYTES + 1))),
+        ];
+        for (expected, mutate) in cases {
+            let mut s = snippet();
+            mutate(&mut s);
+            let problems = lint(&s);
+            assert!(problems.iter().any(|p| p.contains(expected)), "expected {expected:?} in {problems:?}");
+        }
+    }
+
+    #[test]
+    fn the_shipped_skills_pass_the_frontmatter_rules_and_are_reserved() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../prompts/skills");
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let md = std::fs::read_to_string(&path).unwrap();
+            let (name, description) = skill_frontmatter(&md).unwrap_or_else(|| panic!("{} has no frontmatter", path.display()));
+            assert_eq!(Some(name.as_str()), path.file_stem().and_then(|s| s.to_str()), "{}", path.display());
+            // Reserved names are rejected for snippets; the shipped skills own them.
+            let problems: Vec<String> = lint_frontmatter(&name, &description).into_iter().filter(|p| !p.contains("agentops skill's name")).collect();
+            assert!(problems.is_empty(), "{}: {problems:?}", path.display());
+            names.push(name);
+        }
+        names.sort();
+        assert_eq!(names, RESERVED_NAMES.to_vec(), "RESERVED_NAMES must list every shipped skill");
+    }
+
+    #[test]
+    fn skill_md_quotes_the_description() {
+        let s = snippet();
+        let md = s.skill_md();
+        assert_eq!(skill_frontmatter(&md), Some((s.name.clone(), s.description.clone())));
+        assert!(md.contains("description: \"Claim a queued row"));
+    }
+}
