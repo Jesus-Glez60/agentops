@@ -229,6 +229,25 @@ Milestone 5 item 4 (`agentops-heavy-api/src/personal.rs`). Facts about the perso
 - **Import.** `agentops import-memory --personal --memory-dir <user-level dir> --project <a connected repo>` writes into it.
 - **Local mode** has no personal connection: `add_note personal: true` fails there, and nothing personal is recalled.
 
+### Snippets as skills
+
+H7a (`agentops-cli/src/snippet_cmd.rs`; the format and tools are in doc 07). A snippet saved with `save_snippet` becomes a Claude Code skill on the user's machine:
+- **`agentops snippet install <name> [--path <repo>] [--yes]`:**
+  - fetches it with `list_snippets`, lints it, and shows SKILL.md and every file;
+  - asks, unless `--yes`, which is required outside a terminal;
+  - writes `~/.claude/skills/<name>/` through `merge_global_skills`, so the folder carries `.agentops-managed`. A same-named folder without the marker is the user's own and is left alone (the install fails).
+  - `scripts/check` is made executable. `--path` names a connected repo, whose `.context/agentops-remote.json` holds the server and key.
+- **`agentops snippet check <name> [--yes]`:**
+  - warns when the installed copy differs from the saved snippet;
+  - shows `scripts/check` and asks;
+  - runs it from a temp copy with `HOME` there, `PATH` fixed to the system and package-manager bins, and nothing else inherited. It runs in its own process group, stopped whole after 120 s, with output capped at 4 KB.
+  - Pass or fail and the output's first line go to `record_snippet_check`. On a failure it says the installed skill is still active in Claude Code until its folder is removed.
+- **Trust:**
+  - A skill in `~/.claude/skills/` loads in every repo and can run its scripts, so treat it like installed software.
+  - A passing check is the snippet's own test, written with it: a regression signal, not a safety review.
+  - Snippets come only from repos the user names. Personal memories surface everywhere, so client code doesn't belong in one.
+- **Recall:** a snippet is a personal note, so prompt seeds can offer it like any personal memory. Work-time file cues don't read personal memories yet (H7b).
+
 ### Importing MEMORY.md
 
 Claude Code's own auto-memory (MEMORY.md) is imported once with `agentops import-memory` ([06-notes-and-consolidation.md](06-notes-and-consolidation.md), "Importing Claude Code's MEMORY.md"), then turned off per project with `agentops memory-off`, which writes `autoMemoryEnabled: false` to `.claude/settings.local.json` (verified in the milestone 2 spike: the session's system prompt loses its memory section). Milestone 1's redirect of memory writes to `add_note` stays on as a backstop.

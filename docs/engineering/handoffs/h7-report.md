@@ -83,3 +83,32 @@ The gate is now the snapshot run, at the step 1 numbers: **work 4/20 and prompt 
 - The eval calls `resolve_cue` directly, so it skips `on_cue`'s filter for memories scoped to other hosts.
   - Two of the 12 error-case targets are scoped to `thedamnserver` in the snapshot: 104450 (e08's) and 54102.
   - In a live session on any other host, the hook would skip both even at rank 1. The eval scores them as if the cue came from that host.
+
+## 1. H7a: snippets become installable skills
+The author split H7. H7a is the snippet itself. H7b, next, makes work-time file cues read personal memories and adds the cross-repo eval case.
+
+### What changed from the milestone as written
+- **No `extract_snippet` tool.** `review_repo`, `get_symbol` and `related_context` already give the agent everything it needs to draft one. `save_snippet` records the lineage itself and carries the instruction to show the user the whole package and save only on approval.
+- **A snippet is a personal note, not a folder on the server.** It needs no new node kind or storage, it goes through the app's own write path, and it is installed locally as a folder.
+- **Checks run on the user's machine** (the author's choice). The server only records pass or fail.
+
+### What shipped
+| Commit | What |
+| --- | --- |
+| `2acd83a` | The snippet format and `lint` (`agentops-mcp/src/snippet.rs`). The shipped skills are checked against the frontmatter rules and are reserved names. |
+| `7b9af6d` | `save_snippet`, `list_snippets`, `record_snippet_check`; hosted `/mcp` sets the personal paths itself. |
+| `df5b7ec` | `agentops snippet install` and `check`. |
+
+### Done-when → proof
+| Item | Proof | Result |
+| --- | --- | --- |
+| The linter rejects a snippet missing a required section | `lint_rejects_each_rule`, `save_refuses_an_invalid_a_redacted_or_a_colliding_snippet` | pass |
+| A snippet whose check fails becomes `NeedsReview` | `a_failed_check_takes_the_snippet_out_of_recall_and_only_a_pass_brings_it_back`; live run | test passes; live pending |
+| A snippet extracted from a test repo records repo, commit and project type | `a_saved_snippet_records_its_lineage_and_a_new_save_supersedes_it`, `a_snippet_is_saved_from_a_repo_into_the_callers_own_personal_memories` | pass |
+| Claude Code loads one snippet as a skill and uses it | live run: the session's `Skill` call | pending |
+| Shared gates hold | Rust suite; `scripts/eval-snapshot.sh` | below |
+
+### Gates
+- **Rust:** the full suite at `df5b7ec`: 1,515 passed, 0 failed.
+- **Frozen snapshot** (`scripts/eval-snapshot.sh` at `df5b7ec`, 1 run): work 4/20, prompt 14/20 (MRR 0.422), no `dense recall` fallback.
+  - Every case's rank matches the step 0 baseline exactly. That's expected: the snapshot holds only this repo's rows, and snippets are personal memories.

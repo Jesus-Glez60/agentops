@@ -115,6 +115,9 @@ Read tools also write, in a small way. Calls such as `get_symbol` and `list_gotc
 | `status` | Advisor | R | `path*` | Last scan's counts plus the repo-state summary, or "no scans recorded yet". A non-active lifecycle state, or for an idle active repo a sunset suggestion (H6). |
 | `set_repo_lifecycle` | Full | W | `path*`, `state*` (`active`, `sunset`, `deprecated`, `archived`), `reason` | "<repo> is now <state> (was <state>)", or, for an active repo set active, its inactivity notice dismissed (H6). |
 | `review_repo` | Advisor | R | `path*`, `offset`, `limit` (50, at most 200) | A Markdown review before archiving: header, memories, promoted marks, snippet candidates, how to promote (H6). |
+| `save_snippet` | Full | W | `path*` (the source repo), `file*`, `symbol*`, `name*`, `description*`, `body*`, `files*`, `session_id` | "Saved snippet <name> v<n> (node <id>) to your personal memories, from <repo> <symbol> at commit <sha>…" plus `result: {node_id, name, version, repo, commit, project_type}` (H7a, hosted only). |
+| `list_snippets` | Advisor | R | `path*` (`personal`), `name` | One line per live snippet; with `name`, its SKILL.md, files and `result: {node_id, needs_review, curation_reason, snippet}` (H7a). |
+| `record_snippet_check` | Full | W | `path*` (`personal`), `name*`, `passed*`, `output` | Marks the snippet needs-review on a failed check, or clears a state a failed check set (H7a). |
 | `list_gotchas` | Advisor | R | `path*`, `session_id`, `query`, `tag`, `prominence` | One line per gotcha, title and node id; `Reduced` and `NeedsReview` last, marked with their reason. `prominence` (`full`, `pinned`, `reduced`, `needs_review`) keeps one curation state. `query` keeps gotchas whose title or body contains every word (case-insensitive); `tag` keeps those carrying that exact tag ([06-notes-and-consolidation.md](06-notes-and-consolidation.md), "Tags"); both combine with AND. Filtering happens in Rust, so both stores behave the same. With neither, the output is unchanged; with no match, `No gotchas match.` |
 | `get_symbol` | Advisor | R | `path*`, `name*`, `file`, `session_id`, `max_chars` | Symbol source, then the gotchas and decisions that affect it, with staleness and curation markers. |
 | `list_scans` | Advisor | R | `path*`, `limit` (default 10) | One line per scan with file and symbol deltas. |
@@ -259,6 +262,22 @@ So a hosted user cannot record a note with `POST /tools/add_note` and a personal
   - A follow of a personal memory is recorded under the personal repo, so a repo working mostly from personal memories can look idle.
 - **Data:** `wipe_repo` clears the row and migrate-graph copies it. `unregister_repo` keeps it, as it keeps the rest of the repo's graph, so a re-attached connection keeps its state.
 
+**Snippets** (H7a, `agentops-mcp/src/snippet.rs`) are reusable code kept as Claude Code skills in the user's personal memories, so they travel to every repo.
+- **Stored as** one personal note, always a durable knowledge note. The title is `<name>: <description>`. The body is an identity marker `<!-- agentops:snippet <name> -->`, a lineage marker `<!-- agentops:snippet-lineage version=<n> repo=… commit=… project_type=… path=… symbol=… -->` (JSON string values; unknown keys ignored), the SKILL.md body, then one `<!-- agentops:snippet-file "<path>" [exec] -->` per file, each followed by a fence longer than any backtick run in it.
+- **`lint`** runs on save and install:
+  - `name`: 1-64 lowercase letters, digits or hyphens, no "anthropic" or "claude", not a shipped skill's name.
+  - `description`: one line, 1-1024 characters, no `<`, `>` or `$ARGUMENTS`.
+  - The body has the sections `## What it does`, `## Inputs`, `## Minimal example` (with a code block), `## Variants`, `## When not to use it`, in that order.
+  - Files live under `scripts/`, `templates/`, `references/` or `assets/`, at most 256 KB in all. `scripts/check` is required, and only it may be executable.
+- **`save_snippet`** reads the lineage from the source repo's checkout. The symbol must be in its graph and the file inside it; the commit is its HEAD, which on the hosted server is the last indexed commit. It refuses:
+  - the personal repo, or a directory that isn't a git checkout;
+  - text the secret gate would change, since the installed script would differ;
+  - a title whose file name another snippet already takes.
+  - Saving a name again bumps its version. The same title updates the note in place; a new one supersedes the old note.
+  - Hosted `/mcp` sets `personal_path` and `personal_notes_path` itself, creating the personal memories on the first save, and drops any a caller sends. Without them (a local server) the tool refuses.
+- **`record_snippet_check`:** a failure sets `NeedsReview` with the reason `snippet check failed: <first line>`, so recall stops offering it; a pass clears only that.
+- **The CLI** (`agentops snippet install|check <name>`, doc 13) calls `list_snippets` and `record_snippet_check` through `/mcp`.
+
 Consolidation proposals (milestone 4, [ADR 0056](adr/0056-consolidation-proposals.md)), same auth as the hook route:
 - `POST /repos/{id}/memories/consolidate` with `{session_id}` runs the session-end pass, at most 3 proposals. With `{candidates: [ids]}` it proposes exactly those dry-run candidates. Without a tenant LLM key it replies `{ran: false, reason}`, status 200; otherwise `{ran: true, log}`, the run's `consolidation_run` record.
 - `POST /repos/{id}/memories/consolidate/candidates` lists the repo's unblocked merge pairs with titles and writes nothing.
@@ -275,8 +294,8 @@ Handoff (H4), same auth as the hook route:
 - Once a session hands off, it is denied at two layers (`handoff::Layer`):
   - **The hook, in the checkout that handed off.** `.context/agentops-handed-off.json` lists the sessions handed off there, and only their tool calls skip the hook's client-side filter. For a listed session, every `pretooluse` returns `permissionDecision: deny`, AgentOps MCP tools included, except the Bash command `agentops handoff --cancel`, matched exactly (`hooks::CANCEL_COMMAND`). Its `userpromptsubmit` returns the reason as context, and its other events return nothing; none of them record anything. A subagent's tool calls carry the parent's `session_id`, so they are denied too. Codex's shell tool is also named `Bash` with a string `command`.
   - **The MCP server, anywhere else** (another checkout or worktree, hosted `/mcp`). Write tools called with the session's `session_id` return an error; read tools, `end_session` and `report_usage` run (`hand_off_session` passes the gate, but the store refuses a second handoff of an open session). The gate can't always see the session, and three sets of write tools escape it:
-    - no `session_id` in the schema: `generate_docs`, `init_agents_md`, `set_memory_class`, `set_memory_scope`, `set_repo_lifecycle`, `update_task_status`;
-    - an optional `session_id`, gated only when passed: `add_note`, `create_task`, `explain_symbol`, `ingest_notes`, `persist_blueprint_doc`, `scan_repo`;
+    - no `session_id` in the schema: `generate_docs`, `init_agents_md`, `record_snippet_check`, `set_memory_class`, `set_memory_scope`, `set_repo_lifecycle`, `update_task_status`;
+    - an optional `session_id`, gated only when passed: `add_note`, `create_task`, `explain_symbol`, `ingest_notes`, `persist_blueprint_doc`, `save_snippet`, `scan_repo`;
     - tools hosted `/mcp` serves outside `call_tool`, never gated: `register_repo`, `unregister_repo` and docbrain's tools.
 
     `the_write_tools_the_handoff_gate_cant_always_see_are_the_documented_ones` pins the first two lists. The consolidate route and usage sync aren't gated.
