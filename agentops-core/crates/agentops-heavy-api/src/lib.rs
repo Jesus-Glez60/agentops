@@ -2686,6 +2686,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_snippet_is_saved_from_a_repo_into_the_callers_own_personal_memories() {
+        let (store, secrets) = test_state();
+        let accounts = agentops_accounts::AccountStore::open_in_memory().unwrap();
+        let (owner, owner_token) = signup(&accounts, "owner@example.com");
+        let (mate, _) = signup(&accounts, "mate@example.com");
+        accounts.switch_tenant(mate.id, &owner.tenant).unwrap();
+        let (_, mate_key) = accounts.create_user_api_key(mate.id, "Laptop").unwrap();
+        let keypair = agentops_repo_access::generate_deploy_keypair_for_repo(secrets.as_ref(), &owner.tenant, "src-repo").unwrap();
+        store.create_ssh_connection(&owner.tenant, "src-repo", "git@github.com:acme/src.git", &keypair).unwrap();
+        let checkouts = tempfile::tempdir().unwrap();
+        let checkout = crate::indexing::checkout_path(checkouts.path(), &owner.tenant, "src-repo");
+        std::fs::create_dir_all(checkout.join("src")).unwrap();
+        std::fs::write(checkout.join("Cargo.toml"), "[package]\nname = \"src\"\n").unwrap();
+        std::fs::write(checkout.join("src/db.rs"), "pub fn claim() {}\n").unwrap();
+        for args in [vec!["init", "-q"], vec!["add", "."], vec!["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]] {
+            assert!(std::process::Command::new("git").arg("-C").arg(&checkout).args(&args).status().unwrap().success());
+        }
+        let repo = agentops_mcp::repo_name(&checkout);
+        let graph = agentops_mcp::open_store(&checkout).unwrap();
+        graph.add_node(agentops_graph::NewNode { kind: agentops_graph::NodeKind::Symbol, repo: repo.clone(), path: Some("src/db.rs".into()), name: Some("claim".into()), container: None, start_line: Some(1), end_line: Some(1), content: None }).unwrap();
+        // Saving is Full mode only.
+        let teams = TeamStore::open_in_memory().unwrap();
+        teams.set_mcp_access_mode(&owner.tenant, "full").unwrap();
+        let app = build_router(store, secrets, None, None, None, PathBuf::from("unused-docbrain-dir"), Some(accounts), Some(teams), test_indexing_store(), checkouts.path().to_path_buf(), None);
+        let call = |token: &str, name: &str, arguments: Value, n: i64| {
+            let mut req = mcp_request("tools/call", json!({ "name": name, "arguments": arguments }), n);
+            req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+            let app = app.clone();
+            async move { body_json(app.oneshot(req).await.unwrap()).await }
+        };
+        let text = |body: &Value| body["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        let personal = crate::indexing::checkout_path(checkouts.path(), &crate::personal::personal_tenant(owner.id), "personal");
+        let elsewhere = tempfile::tempdir().unwrap();
+
+        let body = "## What it does\nClaims a row.\n\n## Inputs\nA table.\n\n## Minimal example\n```sql\nUPDATE t SET s = 'running' WHERE id = ? AND s = 'queued';\n```\n\n## Variants\nRETURNING.\n\n## When not to use it\nMulti-row claims.";
+        let args = json!({
+            "path": "src-repo", "file": "src/db.rs", "symbol": "claim", "name": "atomic-claim", "description": "Claim one queued row atomically", "body": body,
+            "files": [{ "path": "scripts/check", "content": "#!/bin/sh\ntrue\n", "exec": true }],
+            // Server-set only: a caller's choice of where to write is dropped.
+            "personal_path": elsewhere.path(), "personal_notes_path": elsewhere.path(),
+        });
+        assert!(!personal.exists());
+        let saved = call(&owner_token, "save_snippet", args, 1).await;
+        assert_eq!(saved["result"]["isError"], false, "{saved:?}");
+        assert!(text(&saved).contains(&format!("from {repo} claim at commit")), "{saved:?}");
+        let notes = crate::indexing::notes_dir_for_checkout(&personal);
+        assert!(notes.join("atomic-claim-claim-one-queued-row-atomically.md").exists(), "the first save creates the personal memories and writes to their notes folder");
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+
+        let listed = text(&call(&owner_token, "list_snippets", json!({ "path": "personal" }), 2).await);
+        assert!(listed.contains("- atomic-claim v1 "), "{listed}");
+        let one = text(&call(&owner_token, "list_snippets", json!({ "path": "personal", "name": "atomic-claim" }), 3).await);
+        assert!(one.starts_with("---\nname: atomic-claim\ndescription: \"Claim one queued row atomically\""), "{one}");
+        assert!(one.contains("\"exec\":true"), "{one}");
+
+        let mates = text(&call(&mate_key, "list_snippets", json!({ "path": "personal" }), 4).await);
+        assert!(mates.contains("no personal memories yet"), "{mates}");
+        assert!(!crate::indexing::checkout_path(checkouts.path(), &crate::personal::personal_tenant(mate.id), "personal").exists());
+    }
+
+    #[tokio::test]
     async fn classify_kind_needs_the_orgs_own_llm_key() {
         let (store, secrets) = test_state();
         let accounts = agentops_accounts::AccountStore::open_in_memory().unwrap();

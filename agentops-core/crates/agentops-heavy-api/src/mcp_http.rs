@@ -309,8 +309,18 @@ async fn handle_tools_call(state: &AppState, caller: &TenantCaller, id: Value, p
         // personal memories, which are keyed by user, not by the repo's
         // tenant: the server passes that checkout, never the caller.
         obj.remove("personal_path");
+        obj.remove("personal_notes_path");
         if name == "review_repo" {
             if let Some(Ok(Some(path))) = caller.user_id.map(|uid| crate::personal::personal_path(state, uid, false)) {
+                obj.insert("personal_path".into(), json!(path.display().to_string()));
+            }
+        }
+        // `save_snippet`'s `path` is the repo the code comes from; the
+        // snippet itself goes to the caller's personal memories, created
+        // on the first save, with notes in that connection's notes folder.
+        if name == "save_snippet" {
+            if let Some(Ok(Some(path))) = caller.user_id.map(|uid| crate::personal::personal_path(state, uid, true)) {
+                obj.insert("personal_notes_path".into(), json!(crate::indexing::notes_dir_for_checkout(&path).display().to_string()));
                 obj.insert("personal_path".into(), json!(path.display().to_string()));
             }
         }

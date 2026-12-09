@@ -155,6 +155,45 @@ fn tool_specs() -> Vec<ToolSpec> {
             handler: tool_review_repo,
         },
         ToolSpec {
+            name: "save_snippet",
+            description: "Saves a snippet, a reusable piece of code packaged as a Claude Code skill, to the user's personal memories (hosted server only). Draft it first from review_repo's snippet candidates, get_symbol and related_context: a SKILL.md body with the sections ## What it does, ## Inputs, ## Minimal example (with a code block), ## Variants and ## When not to use it, generalized (no client names, internal paths or secrets), and an executable scripts/check that tests it. Show the user the whole package and call this only on their approval. `path` is the repo the code comes from, with `file` and `symbol` naming it there; its lineage (repo, commit, project type) is recorded from that checkout. Saving a name again bumps its version. The user installs it with `agentops snippet install <name>`.",
+            access: AccessMode::Full,
+            annotations: ToolAnnotations { read_only_hint: false, destructive_hint: false, idempotent_hint: false, open_world_hint: false },
+            input_schema: || {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "The repo the code comes from." },
+                        "file": { "type": "string", "description": "The source file, relative to the repo." },
+                        "symbol": { "type": "string", "description": "The symbol the snippet is drafted from, in that file." },
+                        "name": { "type": "string", "description": "Lowercase letters, digits and hyphens; at most 64; no 'anthropic' or 'claude'." },
+                        "description": { "type": "string", "description": "One line: what it does and when to use it. No < or >." },
+                        "body": { "type": "string", "description": "The SKILL.md body (no frontmatter) with the five sections." },
+                        "files": { "type": "array", "items": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" }, "exec": { "type": "boolean" } }, "required": ["path", "content"] }, "description": "Supporting files under scripts/, templates/, references/ or assets/; scripts/check (exec: true) is required." },
+                        "session_id": { "type": "string" },
+                    },
+                    "required": ["path", "file", "symbol", "name", "description", "body", "files"],
+                })
+            },
+            handler: tool_save_snippet,
+        },
+        ToolSpec {
+            name: "list_snippets",
+            description: "Lists the user's snippets (path: \"personal\", hosted server only): name, version, description, check state and lineage. With `name`, also that snippet's whole package (SKILL.md and files) in the result line, as `agentops snippet install` reads it.",
+            access: AccessMode::Advisor,
+            annotations: READ_ONLY,
+            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "name": { "type": "string" } }, "required": ["path"] }),
+            handler: tool_list_snippets,
+        },
+        ToolSpec {
+            name: "record_snippet_check",
+            description: "Records the result of `agentops snippet check <name>`, the snippet's own test run on the user's machine (path: \"personal\"). A failure marks the snippet needs-review, so recall stops offering it; a later pass clears that.",
+            access: AccessMode::Full,
+            annotations: WRITE_IDEMPOTENT,
+            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "name": { "type": "string" }, "passed": { "type": "boolean" }, "output": { "type": "string" } }, "required": ["path", "name", "passed"] }),
+            handler: tool_record_snippet_check,
+        },
+        ToolSpec {
             name: "set_memory_scope",
             description: "Ties a gotcha/decision/note to the machines it is about (hostnames where Claude Code runs), or clears that with an empty list. An error on another machine won't recall it; prompts and files still do, labelled with its hosts.",
             access: AccessMode::Advisor,
@@ -829,6 +868,46 @@ fn tool_review_repo(args: &Value) -> anyhow::Result<String> {
         None => None,
     };
     crate::lifecycle::review(store.as_ref(), &repo, root, personal.as_ref().map(|(s, r)| (s.as_ref(), r.as_str())), offset, limit)
+}
+
+fn tool_save_snippet(args: &Value) -> anyhow::Result<String> {
+    use crate::snippet::{Snippet, SnippetFile};
+    // Set by hosted /mcp from the signed-in user, never by the caller.
+    let (Some(personal), Some(notes)) = (get_str(args, "personal_path"), get_str(args, "personal_notes_path")) else { anyhow::bail!("{}", crate::snippet::NEEDS_PERSONAL) };
+    let (store, repo) = repo_context(args)?;
+    let required = |key: &str| get_str(args, key).ok_or_else(|| anyhow::anyhow!("missing required '{key}'"));
+    let lineage = crate::snippet::lineage_for(store.as_ref(), &repo, Path::new(required("path")?), required("symbol")?, required("file")?)?;
+    let files: Vec<SnippetFile> = serde_json::from_value(args.get("files").cloned().unwrap_or(Value::Array(Vec::new()))).map_err(|e| anyhow::anyhow!("files: {e}"))?;
+    let snippet = Snippet { name: required("name")?.to_string(), description: required("description")?.to_string(), body: required("body")?.to_string(), files, lineage };
+    let (id, saved) = crate::snippet::save(Path::new(personal), Path::new(notes), snippet, true)?;
+    let l = &saved.lineage;
+    let structured = json!({ "node_id": id, "name": saved.name, "version": l.version, "repo": l.repo, "commit": l.commit, "project_type": l.project_type });
+    Ok(format!("Saved snippet {} v{} (node {id}) to your personal memories, from {} {} at commit {}. Install it with `agentops snippet install {}`.\nresult: {structured}", saved.name, l.version, l.repo, l.symbol, l.commit, saved.name))
+}
+
+/// The personal repo a snippet tool was pointed at; anything else is
+/// refused.
+fn personal_context(args: &Value) -> anyhow::Result<(Box<dyn GraphStore>, String)> {
+    let (store, repo) = repo_context(args)?;
+    anyhow::ensure!(crate::lifecycle::is_personal(&repo), "{}", crate::snippet::NEEDS_PERSONAL);
+    Ok((store, repo))
+}
+
+fn tool_list_snippets(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = personal_context(args)?;
+    let snippets = crate::snippet::live_snippets(store.as_ref(), &repo)?;
+    let Some(name) = get_str(args, "name") else { return Ok(crate::snippet::list_text(&snippets)) };
+    let s = snippets.iter().find(|s| s.snippet.name == name).ok_or_else(|| anyhow::anyhow!("no snippet named {name:?}"))?;
+    let structured = json!({ "node_id": s.id, "needs_review": s.prominence == agentops_graph::NodeProminence::NeedsReview, "curation_reason": s.curation_reason, "snippet": s.snippet });
+    let files: Vec<String> = s.snippet.files.iter().map(|f| format!("{}{}", f.path, if f.exec { " (executable)" } else { "" })).collect();
+    Ok(format!("{}\n{}Files: {}\nresult: {structured}", s.snippet.skill_md(), crate::snippet::list_text(std::slice::from_ref(s)), files.join(", ")))
+}
+
+fn tool_record_snippet_check(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = personal_context(args)?;
+    let name = get_str(args, "name").ok_or_else(|| anyhow::anyhow!("missing required 'name'"))?;
+    let passed = args.get("passed").and_then(Value::as_bool).ok_or_else(|| anyhow::anyhow!("missing required 'passed'"))?;
+    crate::snippet::record_check(store.as_ref(), &repo, name, passed, get_str(args, "output").unwrap_or(""))
 }
 
 fn tool_set_repo_lifecycle(args: &Value) -> anyhow::Result<String> {
@@ -1914,8 +1993,8 @@ mod tests {
         }
         absent.sort_unstable();
         optional.sort_unstable();
-        assert_eq!(absent, ["generate_docs", "init_agents_md", "set_memory_class", "set_memory_scope", "set_repo_lifecycle", "update_task_status"]);
-        assert_eq!(optional, ["add_note", "create_task", "explain_symbol", "ingest_notes", "persist_blueprint_doc", "scan_repo"]);
+        assert_eq!(absent, ["generate_docs", "init_agents_md", "record_snippet_check", "set_memory_class", "set_memory_scope", "set_repo_lifecycle", "update_task_status"]);
+        assert_eq!(optional, ["add_note", "create_task", "explain_symbol", "ingest_notes", "persist_blueprint_doc", "save_snippet", "scan_repo"]);
     }
 
     /// Module 6's actual payoff: two separate MCP calls (simulating two

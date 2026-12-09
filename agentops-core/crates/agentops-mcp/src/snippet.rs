@@ -325,6 +325,126 @@ fn fence_open(line: &str) -> Option<String> {
     (ticks >= 3).then(|| "`".repeat(ticks))
 }
 
+/// What a snippet tool says outside the user's personal memories.
+pub const NEEDS_PERSONAL: &str = "snippets live in personal memories, which need the hosted server (agentops connect --remote)";
+
+/// A snippet as stored: its note, and the curation a check left on it.
+#[derive(Debug, Clone)]
+pub struct Stored {
+    pub id: i64,
+    pub snippet: Snippet,
+    pub prominence: agentops_graph::NodeProminence,
+    pub curation_reason: Option<String>,
+}
+
+/// The live snippets in `repo` (a personal repo), one per name: notes
+/// carrying the snippet marker whose class is still recalled today (a
+/// superseded version isn't), the highest version first if two survive.
+pub fn live_snippets(store: &dyn agentops_graph::GraphStore, repo: &str) -> anyhow::Result<Vec<Stored>> {
+    let today = agentops_graph::utc_today();
+    let mut by_name: std::collections::BTreeMap<String, Stored> = std::collections::BTreeMap::new();
+    for node in store.nodes_by_kind(repo, agentops_graph::NodeKind::Note)? {
+        if !node.memory_class.recallable_at(&today, node.class_until.as_deref()) {
+            continue;
+        }
+        let (Some(title), Some(content)) = (node.name.as_deref(), node.content.as_deref()) else { continue };
+        let Some(snippet) = Snippet::from_note(title, content) else { continue };
+        let stored = Stored { id: node.id, snippet, prominence: node.prominence, curation_reason: node.curation_reason };
+        match by_name.get(&stored.snippet.name) {
+            Some(kept) if kept.snippet.lineage.version >= stored.snippet.lineage.version => {}
+            _ => {
+                by_name.insert(stored.snippet.name.clone(), stored);
+            }
+        }
+    }
+    Ok(by_name.into_values().collect())
+}
+
+/// Where a snippet drafted from `symbol` in `file` of the checkout at
+/// `checkout` (repo `repo`) comes from. Refuses what has no lineage to
+/// record: the personal repo, a file outside the checkout, a symbol the
+/// graph doesn't have there, or a directory that isn't a git checkout.
+pub fn lineage_for(store: &dyn agentops_graph::GraphStore, repo: &str, checkout: &std::path::Path, symbol: &str, file: &str) -> anyhow::Result<Lineage> {
+    anyhow::ensure!(!crate::lifecycle::is_personal(repo), "a snippet comes from a repo's code; the personal repo has none");
+    let root = checkout.canonicalize().map_err(|e| anyhow::anyhow!("repo {repo} has no checkout on this server ({e}); a snippet needs one for its lineage"))?;
+    let source = root.join(file).canonicalize().map_err(|_| anyhow::anyhow!("file {file:?} isn't in repo {repo}'s checkout"))?;
+    anyhow::ensure!(source.starts_with(&root) && source.is_file(), "file {file:?} isn't in repo {repo}'s checkout");
+    let rel = source.strip_prefix(&root)?.to_string_lossy().replace('\\', "/");
+    let found = store.nodes_in_file(repo, &rel)?.into_iter().any(|n| n.kind == agentops_graph::NodeKind::Symbol && n.name.as_deref() == Some(symbol));
+    anyhow::ensure!(found, "no symbol {symbol:?} in {rel} of repo {repo}; rescan it, or check the name");
+    let out = std::process::Command::new("git").arg("-C").arg(&root).args(["rev-parse", "HEAD"]).output();
+    let commit = match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => anyhow::bail!("repo {repo}'s checkout isn't a git checkout; a snippet records the commit it came from"),
+    };
+    Ok(Lineage { version: 0, repo: repo.to_string(), commit, project_type: agentops_agents_md::detect_stack(&root), path: rel, symbol: symbol.to_string() })
+}
+
+/// Stores `snippet` (its lineage already computed, version unset) in the
+/// personal repo at `personal`, notes under `notes_dir`. Lints first,
+/// refuses text the secret gate would change (the installed script would
+/// differ from the drafted one) and a title another snippet's file name
+/// already takes. Saving a name again bumps its version and supersedes
+/// the old note. Always a durable knowledge note, whatever its words say.
+pub fn save(personal: &std::path::Path, notes_dir: &std::path::Path, mut snippet: Snippet, with_embeddings: bool) -> anyhow::Result<(i64, Snippet)> {
+    let problems = lint(&snippet);
+    anyhow::ensure!(problems.is_empty(), "the snippet isn't valid:\n- {}", problems.join("\n- "));
+    let store = crate::store::open_store(personal)?;
+    let repo = crate::scan::repo_name(personal);
+    let live = live_snippets(store.as_ref(), &repo)?;
+    let previous = live.iter().find(|s| s.snippet.name == snippet.name);
+    snippet.lineage.version = previous.map_or(1, |p| p.snippet.lineage.version + 1);
+    let (title, body) = (snippet.title(), snippet.to_note_body());
+    let slug = crate::notes::slug(&title);
+    if let Some(other) = live.iter().find(|s| s.snippet.name != snippet.name && crate::notes::slug(&s.snippet.title()) == slug) {
+        anyhow::bail!("snippet {:?} already uses the file name {slug}.md; change the description", other.snippet.name);
+    }
+    let redacted = agentops_security::redact(&title).redacted_count + agentops_security::redact(&body).redacted_count;
+    anyhow::ensure!(redacted == 0, "{redacted} credential-shaped string(s) would be redacted, so the stored snippet would differ from this one; move them out of the snippet (read them from the environment instead)");
+    let result = crate::notes::add_note_with(personal, &title, &body, Some(agentops_notes::NoteType::Knowledge), &["snippet".to_string()], Some(notes_dir), with_embeddings, crate::notes::AddMode::Write)?;
+    let id = result.node_id.ok_or_else(|| anyhow::anyhow!("the snippet note wasn't written"))?;
+    let supersedes: Vec<i64> = previous.map(|p| p.id).filter(|&old| old != id).into_iter().collect();
+    crate::notes::apply_memory_class(personal, id, &title, Some((agentops_graph::MemoryClass::Durable, None)), &supersedes)?;
+    Ok((id, snippet))
+}
+
+/// Records a local `agentops snippet check` run on the live snippet
+/// `name`: a failure marks it `NeedsReview`, out of recall, with the first
+/// line of its output; a pass clears only a state a failed check set.
+pub fn record_check(store: &dyn agentops_graph::GraphStore, repo: &str, name: &str, passed: bool, output: &str) -> anyhow::Result<String> {
+    use agentops_graph::NodeProminence;
+    let stored = live_snippets(store, repo)?.into_iter().find(|s| s.snippet.name == name).ok_or_else(|| anyhow::anyhow!("no snippet named {name:?}"))?;
+    if !passed {
+        let first: String = output.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no output").chars().take(200).collect();
+        store.set_curation(repo, stored.id, NodeProminence::NeedsReview, Some(&format!("{SNIPPET_CHECK_FAILED}: {first}")))?;
+        return Ok(format!("Snippet {name} is marked needs review (node {}): its check failed: {first}", stored.id));
+    }
+    let set_by_check = stored.prominence == NodeProminence::NeedsReview && stored.curation_reason.as_deref().is_some_and(|r| r.starts_with(SNIPPET_CHECK_FAILED));
+    if set_by_check {
+        store.set_curation(repo, stored.id, NodeProminence::Full, None)?;
+        return Ok(format!("Snippet {name} passed its check and is recalled again (node {}).", stored.id));
+    }
+    Ok(format!("Snippet {name} passed its check (node {}).", stored.id))
+}
+
+/// One line per live snippet: name, version, description, check state and
+/// lineage.
+pub fn list_text(snippets: &[Stored]) -> String {
+    if snippets.is_empty() {
+        return "No snippets yet. Draft one from review_repo's candidates and save it with save_snippet.".to_string();
+    }
+    let mut out = format!("{} snippet(s):\n", snippets.len());
+    for s in snippets {
+        let l = &s.snippet.lineage;
+        let state = match (&s.prominence, &s.curation_reason) {
+            (agentops_graph::NodeProminence::NeedsReview, reason) => format!(" [needs review: {}]", reason.as_deref().unwrap_or("")),
+            _ => String::new(),
+        };
+        out.push_str(&format!("- {} v{} (node {}): {}{state}. From {} {} at {}, {}.\n", s.snippet.name, l.version, s.id, s.snippet.description, l.repo, l.symbol, &l.commit[..l.commit.len().min(12)], l.project_type));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +539,138 @@ mod tests {
         }
         names.sort();
         assert_eq!(names, RESERVED_NAMES.to_vec(), "RESERVED_NAMES must list every shipped skill");
+    }
+
+    /// A git checkout with one committed Rust file whose symbol `claim` is
+    /// in the checkout's own graph.
+    fn source_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"src\"\n").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/db.rs"), "pub fn claim() {}\n").unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(root).args(args).output().unwrap().status.success(), "git {args:?}");
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]);
+        let store = crate::store::open_store(root).unwrap();
+        let repo = crate::scan::repo_name(root);
+        let node = agentops_graph::NewNode { kind: agentops_graph::NodeKind::Symbol, repo: repo.clone(), path: Some("src/db.rs".into()), name: Some("claim".into()), container: None, start_line: Some(1), end_line: Some(1), content: Some("pub fn claim() {}".into()) };
+        store.add_node(node).unwrap();
+        (dir, repo)
+    }
+
+    fn saved(personal: &std::path::Path, notes: &std::path::Path, s: Snippet) -> anyhow::Result<(i64, Snippet)> {
+        save(personal, notes, s, false)
+    }
+
+    #[test]
+    fn a_saved_snippet_records_its_lineage_and_a_new_save_supersedes_it() {
+        let (src, repo) = source_repo();
+        let store = crate::store::open_store(src.path()).unwrap();
+        let lineage = lineage_for(store.as_ref(), &repo, src.path(), "claim", "src/db.rs").unwrap();
+        let head = std::process::Command::new("git").arg("-C").arg(src.path()).args(["rev-parse", "HEAD"]).output().unwrap();
+        assert_eq!(lineage.commit, String::from_utf8_lossy(&head.stdout).trim());
+        assert_eq!((lineage.repo.as_str(), lineage.path.as_str(), lineage.symbol.as_str(), lineage.project_type.as_str()), (repo.as_str(), "src/db.rs", "claim", "Rust"));
+
+        let personal = tempfile::tempdir().unwrap();
+        let notes = tempfile::tempdir().unwrap();
+        // A progress word in the description must not hide the snippet.
+        let mut s = snippet();
+        s.description = "Implemented atomic claim of a queued row, shipped and complete".into();
+        s.lineage = lineage.clone();
+        let (first, v1) = saved(personal.path(), notes.path(), s.clone()).unwrap();
+        assert_eq!(v1.lineage.version, 1);
+        let pstore = crate::store::open_store(personal.path()).unwrap();
+        let prepo = crate::scan::repo_name(personal.path());
+        let node = pstore.get_node(&prepo, first).unwrap().unwrap();
+        assert_eq!((node.kind, node.memory_class), (agentops_graph::NodeKind::Note, agentops_graph::MemoryClass::Durable));
+        let live = live_snippets(pstore.as_ref(), &prepo).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].snippet.lineage, Lineage { version: 1, ..lineage.clone() });
+
+        // Same title: updated in place. New title: a new note, the old one superseded.
+        let (same, v2) = saved(personal.path(), notes.path(), s.clone()).unwrap();
+        assert_eq!((same, v2.lineage.version), (first, 2));
+        s.description = "Claim one queued row atomically".into();
+        let (second, v3) = saved(personal.path(), notes.path(), s).unwrap();
+        assert_ne!(second, first);
+        let live = live_snippets(pstore.as_ref(), &prepo).unwrap();
+        assert_eq!((live.len(), live[0].id, v3.lineage.version), (1, second, 3));
+    }
+
+    #[test]
+    fn lineage_refuses_what_it_cant_record() {
+        let (src, repo) = source_repo();
+        let store = crate::store::open_store(src.path()).unwrap();
+        let err = |r: anyhow::Result<Lineage>| format!("{:#}", r.unwrap_err());
+        assert!(err(lineage_for(store.as_ref(), &repo, src.path(), "claim", "../outside.rs")).contains("isn't in repo"));
+        assert!(err(lineage_for(store.as_ref(), &repo, src.path(), "missing", "src/db.rs")).contains("no symbol"));
+        assert!(err(lineage_for(store.as_ref(), "personal--u1", src.path(), "claim", "src/db.rs")).contains("personal repo"));
+        assert!(err(lineage_for(store.as_ref(), &repo, &src.path().join("nope"), "claim", "src/db.rs")).contains("no checkout"));
+        std::fs::remove_dir_all(src.path().join(".git")).unwrap();
+        assert!(err(lineage_for(store.as_ref(), &repo, src.path(), "claim", "src/db.rs")).contains("isn't a git checkout"));
+    }
+
+    #[test]
+    fn save_refuses_an_invalid_a_redacted_or_a_colliding_snippet() {
+        let personal = tempfile::tempdir().unwrap();
+        let notes = tempfile::tempdir().unwrap();
+        let mut missing = snippet();
+        missing.body = missing.body.replace("## Inputs", "## Other");
+        assert!(format!("{:#}", saved(personal.path(), notes.path(), missing).unwrap_err()).contains("missing section \"## Inputs\""));
+
+        let mut secret = snippet();
+        secret.files[0].content = "#!/bin/sh\napi_key = \"fixture_value_0123456789\"\n".into();
+        assert!(format!("{:#}", saved(personal.path(), notes.path(), secret).unwrap_err()).contains("would be redacted"));
+
+        saved(personal.path(), notes.path(), snippet()).unwrap();
+        let mut other = snippet();
+        other.name = "atomic".into();
+        other.description = "claim: Claim a queued row with one UPDATE … WHERE status = 'queued'".into();
+        assert!(format!("{:#}", saved(personal.path(), notes.path(), other).unwrap_err()).contains("already uses the file name"));
+    }
+
+    #[test]
+    fn a_failed_check_takes_the_snippet_out_of_recall_and_only_a_pass_brings_it_back() {
+        use agentops_graph::NodeProminence;
+        let personal = tempfile::tempdir().unwrap();
+        let notes = tempfile::tempdir().unwrap();
+        let (id, _) = saved(personal.path(), notes.path(), snippet()).unwrap();
+        let store = crate::store::open_store(personal.path()).unwrap();
+        let repo = crate::scan::repo_name(personal.path());
+        let recalled = || agentops_retrieval::recall_lexical_with(store.as_ref(), &repo, "atomic claim queued row", 5, &Default::default(), None).unwrap().iter().any(|(p, _)| p.node_id == id);
+        assert!(recalled());
+
+        record_check(store.as_ref(), &repo, "atomic-claim", false, "\n  FAIL: sqlite3 not found\nmore").unwrap();
+        let node = store.get_node(&repo, id).unwrap().unwrap();
+        assert_eq!(node.prominence, NodeProminence::NeedsReview);
+        assert_eq!(node.curation_reason.as_deref(), Some("snippet check failed: FAIL: sqlite3 not found"));
+        assert!(!recalled());
+
+        record_check(store.as_ref(), &repo, "atomic-claim", true, "").unwrap();
+        assert_eq!(store.get_node(&repo, id).unwrap().unwrap().prominence, NodeProminence::Full);
+        assert!(recalled());
+
+        // A needs-review someone else set stays.
+        store.set_curation(&repo, id, NodeProminence::NeedsReview, Some("unsure it's still right")).unwrap();
+        record_check(store.as_ref(), &repo, "atomic-claim", true, "").unwrap();
+        assert_eq!(store.get_node(&repo, id).unwrap().unwrap().prominence, NodeProminence::NeedsReview);
+        assert!(record_check(store.as_ref(), &repo, "nope", true, "").is_err());
+    }
+
+    #[test]
+    fn the_snippet_tools_stay_in_personal_memories() {
+        use crate::tools::{call_tool, AccessMode};
+        let (src, _) = source_repo();
+        let path = src.path().display().to_string();
+        let args = serde_json::json!({ "path": path, "file": "src/db.rs", "symbol": "claim", "name": "atomic-claim", "description": "d", "body": "b", "files": [] });
+        let local = call_tool(AccessMode::Full, "save_snippet", &args).unwrap();
+        assert!(local.is_error && format!("{local:?}").contains("hosted server"), "{local:?}");
+        assert!(call_tool(AccessMode::Advisor, "save_snippet", &args).unwrap().is_error);
+        assert!(call_tool(AccessMode::Advisor, "record_snippet_check", &serde_json::json!({ "path": path, "name": "x", "passed": true })).unwrap().is_error);
+        let listed = call_tool(AccessMode::Advisor, "list_snippets", &serde_json::json!({ "path": path })).unwrap();
+        assert!(listed.is_error && format!("{listed:?}").contains("hosted server"), "{listed:?}");
     }
 
     #[test]
