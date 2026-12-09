@@ -21,6 +21,7 @@ mod mcp_client;
 mod recall_eval;
 mod remote_marker;
 mod router;
+mod snippet_cmd;
 mod statusline;
 mod usage;
 mod usage_report;
@@ -529,6 +530,12 @@ enum Command {
         #[command(subcommand)]
         action: LibrarianAction,
     },
+    /// Snippets (H7a): reusable code saved to your personal memories with
+    /// the save_snippet tool, installed here as Claude Code skills.
+    Snippet {
+        #[command(subcommand)]
+        action: SnippetAction,
+    },
     /// Interactive first-run setup wizard for a classic (non-Docker,
     /// non-PM2) terminal deployment — collects the same config a Docker
     /// `.env` or the PM2 `/setup` page would, writes `.env` to the current
@@ -835,6 +842,35 @@ enum UsageAction {
 }
 
 #[derive(Subcommand)]
+enum SnippetAction {
+    /// Installs snippet <name> as a Claude Code skill in
+    /// ~/.claude/skills/<name>/ (every repo loads it). Shows the skill and
+    /// its files first and asks, unless --yes; never replaces a skill
+    /// folder you made yourself.
+    Install {
+        name: String,
+        /// A repo connected to the hosted server (its .context marker
+        /// holds the key).
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Runs installed snippet <name>'s scripts/check here, from a temp
+    /// copy with a scrubbed environment and a 120 s limit, and records
+    /// pass or fail on the server: a failure marks the snippet needs
+    /// review, so recall stops offering it. Shows the script and asks,
+    /// unless --yes. A pass is the snippet's own test, not a safety review.
+    Check {
+        name: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum LibrarianAction {
     /// Fetches every gotcha from this repo's remote AgentOps server
     /// (`.context/agentops-remote.json`) into `<out>/notes.json`, and writes
@@ -1041,6 +1077,10 @@ fn main() -> Result<()> {
                 handoff: usage_report::parse_tokens(&handoff_tokens)?,
                 json,
             }),
+        },
+        Command::Snippet { action } => match action {
+            SnippetAction::Install { name, path, yes } => snippet_cmd::install(&path, &name, yes),
+            SnippetAction::Check { name, path, yes } => snippet_cmd::check(&path, &name, yes),
         },
         Command::Librarian { action } => match action {
             LibrarianAction::ExportLabels { path, out } => {

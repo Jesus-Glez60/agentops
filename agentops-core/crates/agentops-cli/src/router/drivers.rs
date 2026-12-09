@@ -260,7 +260,7 @@ impl Drivers {
 }
 
 /// SIGTERM to the turn's process group, then SIGKILL after 10 s.
-fn stop(child: &mut std::process::Child) {
+pub(crate) fn stop(child: &mut std::process::Child) {
     let group = format!("-{}", child.id());
     let _ = Command::new("kill").args(["-TERM", "--", &group]).status();
     let until = Instant::now() + Duration::from_secs(10);
