@@ -177,3 +177,32 @@ The council found that the snippet's own vocabulary (claim, queued, status, work
 - **The score:** the BGE cosine between the snippet's description, match words and body (up to "## Variants") and the file's path words plus symbol names, sorted.
 - **What a pass means:** a held-out check with a second snippet, not code. A fail closes H7.
 - **Not measurable:** stored symbol vectors, because nothing writes them to the graph store. Only file names embedded at measure time are scored.
+
+### Result (2026-12-10): fail
+The measurement was a throwaway example built at `0b6260b`, run twice on snapshot v2 by `~/agentops-eval/snippet-measure.sh`. Both runs gave identical scores. It covered 369 files: 3 positives and 366 negatives.
+
+| | value |
+| --- | --- |
+| **gap** (lowest positive minus highest negative) | **−0.032** (rule: at least +0.02), so **fail** |
+| gap without the teams file | −0.032 (unchanged) |
+| positive ranks | graph `sqlite.rs` 1 (0.720), teams `lib.rs` 6 (0.687), graph-pg `lib.rs` 10 (0.680) |
+| top negatives | docbrain-graph `sqlite.rs` 2 (0.712), mcp `lifecycle.rs` 3, `tools.rs` 4, `scan.rs` 5, repo-access `indexing_store.rs` 7, `proposals.rs` 8 |
+| files that call or describe claims (report-only) | `work_recall.rs` 9, the graph trait 11, cli `main.rs` 13, `hooks.rs` 24, `work_recall_eval.rs` 25, `recall_stats.rs` 29, `dashboard.rs` 33 |
+| rank AUC; recall@3; recall@5 | 0.990; 1 of 3; 1 of 3 |
+| mean score by file size | 1-2 symbols 0.504 (157 files); 3-10 0.535 (110); 11-50 0.603 (83); 51+ 0.651 (19) |
+| word rule on the same labels | 0 of 3 positives, 0 of 366 negatives |
+| truncated file texts | 0 |
+| embed latency | cold first call 345 ms (over the 250 ms budget), warm p95 30 ms, max 93 ms |
+
+**What it means:**
+- Meaning ranks the claim files high: an AUC of 0.99, with all three in the top 10 of 369.
+- But no threshold separates them. Negatives sit between them, led by another project's SQLite store (docbrain-graph `sqlite.rs`, with no claim code; its only `ON CONFLICT` is an upsert), and then by agentops' own store and lifecycle code.
+- The score follows file size and "this is a storage file" more than "this file claims a row". Big files score higher (0.65 against 0.50).
+- With n_pos = 3 this is a weak test, but it fails by a wide margin under a rule written in advance. It isn't a near miss.
+
+**H7's cross-repo row stays not met.** Neither words (H7b) nor the meaning of file names (H7c) separate a snippet's matching area. As agreed, this closes H7. What still works:
+- The snippet slot itself, which is safe, with no false positives.
+- Snippets reaching other repos through Claude Code's own skill matching (H7a, r6).
+- Keyword prompt seeds.
+
+**Next idea (not done):** a signal inside the code itself (statement shape, such as an `UPDATE … WHERE status` with a row-count check), or letting the user attach a snippet to files. Either needs its own plan.
