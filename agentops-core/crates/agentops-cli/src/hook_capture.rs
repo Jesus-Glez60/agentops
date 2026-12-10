@@ -547,6 +547,15 @@ mod tests {
         assert!(is_connected_with(checkout.path(), true, None));
         assert!(!is_connected_with(checkout.path(), false, None), "without the store a checkout alone isn't enough");
         assert!(!is_connected_with(checkout.path(), true, Some(checkout.path())), "a home directory under git for its dotfiles");
+        assert!(is_connected_with(checkout.path(), true, Some(plain.path())), "a checkout that isn't home stays connected");
+        // The home path as given can be another spelling of the same folder.
+        #[cfg(unix)]
+        {
+            let link_dir = tempfile::tempdir().unwrap();
+            let link = link_dir.path().join("home");
+            std::os::unix::fs::symlink(checkout.path(), &link).unwrap();
+            assert!(!is_connected_with(checkout.path(), true, Some(&link)), "home through a symlink is still home");
+        }
     }
 
     #[test]
