@@ -212,6 +212,17 @@ So a doc or config file with no `Affects` link now reaches memories only through
 
 **What is never a cue.** Paths on `WORK_CUE_SKIP` (`.git/`, `.context/`, `target/`, `node_modules/`, `.next/`, lockfiles).
 
+**The snippet slot** (H7b; `agentops-mcp/src/work_recall.rs` `snippet_cue`, `snippet.rs` `matching`). A file cue can also offer one of the user's snippets, which live in their personal memories (doc 07), so a pattern saved from one repo turns up in another.
+- **The source:** snippets only, not other personal memories. A snippet has no edges in the work repo, so it matches on words instead.
+- **File tokens:** the lowercase words of the file's repo-relative path and of its symbols' names, split at non-alphanumerics and at camelCase.
+- **The rule:** a snippet matches when at least 2 of its declared match words, and at least half of them, are among those tokens. Words match exactly (`claims` isn't `claim`). Best first: the share matched, then the count, then the name. A needs-review snippet, or one without match words, never matches.
+- **Its own slot:** at most one snippet per file cue, after the repo's own memory and outside `resolve_cue`, so `on_cue`, its single slot and the repo gates are untouched.
+  - The line is `- [personal snippet] <name>: <description> (fetch_content path "personal" id <id>)`, its description cut to fit what's left of `WORK_RECALL_BUDGET`.
+  - It is claimed in the personal repo under `on_cue`'s context key, so each context sees a snippet once, and parallel reads show it once (F71).
+  - It is recorded as a work-time injection, so `MAX_INJECTED_PER_CONTEXT` and `SUBAGENT_MAX_INJECTED` count it. Snippets this session wrote aren't shown back.
+- **Where it runs:** hosted Postgres only, where the personal repo shares the store. It doesn't run in local mode, on error and command cues, in the replay (`work-recall/replay`, `--replay`), or for Codex `apply_patch` edits, which aren't cues.
+- **Measured** by `work-recall-eval` cases marked `personal` (a hit at rank 1) and `expect_none` (any match is a false positive), scored locally with `--personal-repo` and reported apart from the repo cases (`h7-report.md` §2).
+
 ## Prominence dampening
 
 A `Reduced` gotcha ranks ×0.1 in `dense`, `hybrid` and `gist_then_detail`, and every result shows "⚠ reduced prominence — <reason>". The decision "Gotchas are curated, never resolved/dismissed -- don't reintroduce a bug-tracker model" lists the other surfaces it reaches: `list_gotchas`, `get_symbol`, `explain_symbol`'s prompt and docgen. Hosted `/local-search` applies it too (`dashboard.rs`); the single-operator `/local-search` in `agentops-api/src/search.rs` does not. In `dense` mode the distance is divided by the multiplier for sorting only; the printed distance is unchanged.

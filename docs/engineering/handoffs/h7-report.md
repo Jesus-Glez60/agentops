@@ -128,3 +128,21 @@ The author split H7. H7a is the snippet itself. H7b, next, makes work-time file 
    - Editing the installed check to expect the wrong row gave the drift warning, a failed check, and the snippet marked `needs review` in `list_snippets`. The CLI said the installed skill was still active.
    - A reinstall and a passing check cleared it: "passed its check and is recalled again".
    - **Found here:** the stored reason was `exit status: 1`, not the script's `FAIL:` line, because the status came first and only the first line is kept. Fixed in the next commit: the script's output comes first, and the status goes last.
+
+## 2. H7b: a snippet surfaces on a matching file in another repo
+H7a's snippets reached another repo only through keyword prompt seeds and Claude Code's own skill matching. Work-time file cues read only the work repo's graph.
+
+### The author's decisions
+- **Snippets only, on file cues.** Other personal memories stay off them: work-time noise is content, not score (253842).
+- **Declared match words.** A file matches when its path and symbol words hold at least 2 of them and at least half.
+- **A slot of its own,** after the repo's memory, so the repo gates can't move.
+- **Honest words.** They are drawn from the snippet's own text and frozen with every eval cue before the first run. A miss is the result, not something to tune away.
+
+### What shipped
+| Commit | What |
+| --- | --- |
+| `da9c593` | Match words (format, lint, `save_snippet`); `snippet::matching`; `snippet_cue` and its hook wiring. |
+| `04b8a62` | `work-recall-eval` snippet and `expect_none` cases (`--personal-repo`, local only); the harness flag. |
+
+### Known before measuring
+The council found that the snippet's own vocabulary (claim, queued, status, worker, atomic) appears in agentops' claim code only as `claim` and `status`. Under the half rule, the cross-repo case may miss. That would mean declared words don't bridge two repos' vocabularies. The measurement below decides.
