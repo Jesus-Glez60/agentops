@@ -6,6 +6,8 @@ H8 (Hermes ideas, round 2), 2026-12-10.
 
 Accepted, 2026-12-10, with H8c. It adds a third blocking case to the two in [ADR 0049](0049-hooks-may-block-two-narrow-cases.md), on a different hook.
 
+Amended 2026-12-10, after the wrap reviews. "At most once per turn" now means: a stop with no new repo edit since a nudge is never turned back again. On Claude Code a continuation carries `stop_hook_active` and is never blocked. On a host without the flag, an agent that edits again after a nudge, still without checking, is nudged again for those edits. This closes a hole: Claude Code fires no Stop on a user interrupt, so a turn-scoped "already nudged" silenced the edits of a later turn that had no prompt row. The "caps continuations at 8" point below is from Claude Code's hooks reference (Stop decision control).
+
 ## Context
 
 Hermes runs a `pre_verify` callback once per turn: when code was edited and the agent is about to finish, it can keep the agent going. AgentOps had no Stop hook. Agents here sometimes finish a turn having edited code without running the tests, so a check the user would have asked for never ran.

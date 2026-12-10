@@ -83,6 +83,8 @@ What changed:
 
 The test is `a_turn_without_a_prompt_row_gets_its_own_nudge_and_an_interrupted_check_doesnt_count`.
 
+The solo review of that commit found one more hole. Claude Code fires no Stop when the user interrupts, so a nudged turn the user interrupted wrote no `turn_end`, and a later turn with no prompt row inherited its nudge. The gate now counts only a check or a nudge **since the last repo edit**. A stop with no new edit since a nudge is still never blocked; a new unchecked edit is. ADR 0058 is amended to match. Test: `an_interrupted_nudge_doesnt_silence_the_next_turn_and_a_flagless_host_isnt_nudged_twice`, which also covers a host that never sends `stop_hook_active`.
+
 Known gaps:
 - **Bash edits.** Edits made through Bash scripts (sed, codegen) leave no `file_modified` row, so the gate stays silent.
 - **Codex edits.** Codex edits files through `apply_patch`. Whether those become `file_modified` rows is unverified, so on Codex the gate may never fire.

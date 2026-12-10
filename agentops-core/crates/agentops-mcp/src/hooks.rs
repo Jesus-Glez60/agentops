@@ -688,9 +688,11 @@ pub const VERIFY_COMMAND_TAG: &str = "verify-command";
 
 /// The opt-in verify gate on `Stop` (H8c, `connect --verify-gate`). When
 /// this turn edited a file in the repo and no check ran after the last such
-/// edit, the stop is turned back once with the repo's check command. Never
-/// twice in a turn: the host's `stop_hook_active`, and a `verify_nudged`
-/// row as well, since Codex's flag hasn't been seen live. Silent when the
+/// edit, the stop is turned back once with the repo's check command. A stop
+/// with no new repo edit since a nudge is never turned back again: the
+/// host's `stop_hook_active` covers a continuation, and a `verify_nudged`
+/// row after the last edit covers hosts whose flag hasn't been seen live
+/// (Codex). Silent when the
 /// turn edited nothing, or the client sent no repo root. A turn starts
 /// after its prompt (`user_intent`, or `recall_skipped` for a short one) or
 /// after the last stop let through (`turn_end`), whichever is later.
@@ -715,7 +717,10 @@ fn stop_block(store: &dyn GraphStore, repo: &str, session_id: &str, payload: &Va
     let turn_start = events.iter().rposition(|e| e.agent_id.is_none() && (e.event_kind == "user_intent" || e.event_kind == RECALL_SKIPPED || e.event_kind == TURN_END)).map_or(0, |i| i + 1);
     let turn = &events[turn_start..];
     let Some(last_edit) = turn.iter().rposition(|e| e.event_kind == "file_modified" && roots.iter().any(|r| e.description.starts_with(r.as_str()))) else { return Ok(None) };
-    if turn[last_edit..].iter().any(|e| e.event_kind == VERIFY_RAN) || turn.iter().any(|e| e.event_kind == VERIFY_NUDGED) {
+    // A check or a nudge since the last repo edit settles it. A nudge
+    // before that edit doesn't: a stop the user interrupted fires no Stop,
+    // writes no `turn_end`, and the next turn may have no prompt row.
+    if turn[last_edit..].iter().any(|e| e.event_kind == VERIFY_RAN || e.event_kind == VERIFY_NUDGED) {
         return Ok(None);
     }
     let (command, reason) = match verify_command(store, repo)? {
@@ -1679,6 +1684,28 @@ mod tests {
         edit("s9", "/work/app/src/login.rs");
         let out = handle(s, &repo, "turn.stop", &json!({ "session_id": "s9", REPO_ROOT_FIELD: "/work/app", "turn_id": "t1" })).unwrap().unwrap();
         assert!(out["reason"].as_str().unwrap().contains("`agentops-test-remote --rust`, this repo's check command (from a memory tagged"), "{out}");
+    }
+
+    /// Solo review of a216295: a nudged stop the user interrupts fires no
+    /// Stop and writes no `turn_end`; a later turn with no prompt row still
+    /// gets its own nudge. A host that never sends `stop_hook_active` isn't
+    /// nudged twice for the same edits.
+    #[test]
+    fn an_interrupted_nudge_doesnt_silence_the_next_turn_and_a_flagless_host_isnt_nudged_twice() {
+        let (_dir, store, repo) = store();
+        let s = store.as_ref();
+        let edit = |path: &str| handle(s, &repo, "posttooluse", &json!({ "tool_name": "Edit", "tool_input": { "file_path": path }, "session_id": "s" })).unwrap();
+        let stop = || handle(s, &repo, "stop", &json!({ "session_id": "s", REPO_ROOT_FIELD: "/work/app" })).unwrap();
+        handle(s, &repo, "userpromptsubmit", &json!({ "prompt": "fix the login bug in the session handler", "session_id": "s" })).unwrap();
+        edit("/work/app/src/a.rs");
+        assert!(stop().is_some(), "nudged");
+        assert_eq!(stop(), None, "no flag, no new edit: not nudged again");
+        edit("/work/app/src/a.rs");
+        assert!(stop().is_some(), "the continuation edited again without checking");
+        // The user interrupts: no Stop fires, so no turn_end. A task
+        // notification opens the next turn, with no prompt row.
+        edit("/work/app/src/b.rs");
+        assert!(stop().is_some(), "the new turn's edit gets its own nudge");
     }
 
     /// Wrap review (2026-12-10): a turn that starts with no prompt row (a
