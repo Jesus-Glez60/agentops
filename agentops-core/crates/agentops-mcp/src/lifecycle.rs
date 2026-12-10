@@ -119,7 +119,7 @@ pub fn promoted_from_line(repo: &str, id: i64) -> String {
 pub fn review(store: &dyn GraphStore, repo: &str, root: Option<&Path>, personal: Option<(&dyn GraphStore, &str)>, offset: usize, limit: usize) -> Result<String> {
     anyhow::ensure!(!is_personal(repo), "review_repo reviews a project repo, not the personal memories connection");
     let state = store.repo_lifecycle(repo)?.map(|r| r.state).unwrap_or_default();
-    let stack = root.filter(|r| r.exists()).map(agentops_agents_md::detect_stack).unwrap_or_else(|| "unknown".into());
+    let stack = root.filter(|r| r.exists()).map(agentops_agents_md::detect_stacks).unwrap_or_else(|| "unknown".into());
     let last_scan = store.latest_scan(repo)?.map(|s| s.started_at).unwrap_or_else(|| "never".into());
     let last_follow = store.session_events_for_repo(repo, Some(crate::hooks::MEMORY_FOLLOWED))?.pop().map(|e| e.created_at).unwrap_or_else(|| "never".into());
 

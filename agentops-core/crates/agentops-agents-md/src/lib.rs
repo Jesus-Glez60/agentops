@@ -52,6 +52,49 @@ pub fn detect_stack(root: &Path) -> String {
     "Unknown".to_string()
 }
 
+/// Folders a subfolder scan never treats as a project.
+const NOT_PROJECTS: [&str; 5] = ["node_modules", "target", "vendor", "docs", "examples"];
+
+/// The stack of the nearest directory from `start` up to `root` (both
+/// included) that has one: a monorepo's file belongs to its own package.
+/// "Unknown" when none does, or `start` isn't under `root`.
+pub fn detect_stack_near(root: &Path, start: &Path) -> String {
+    let mut dir = Some(start);
+    while let Some(d) = dir.filter(|d| d.starts_with(root)) {
+        let stack = detect_stack(d);
+        if stack != "Unknown" {
+            return stack;
+        }
+        dir = d.parent();
+    }
+    "Unknown".to_string()
+}
+
+/// `detect_stack` for a whole repo: the root's stack, or, with no manifest
+/// at the root, each immediate subfolder's that has one, by folder name,
+/// as `backend: Rust; web: Node.js, TypeScript/JavaScript`. Hidden folders
+/// and `NOT_PROJECTS` are skipped. "Unknown" when nothing is found.
+pub fn detect_stacks(root: &Path) -> String {
+    let stack = detect_stack(root);
+    if stack != "Unknown" {
+        return stack;
+    }
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    let found: Vec<String> = dirs
+        .iter()
+        .filter_map(|d| {
+            let name = d.file_name()?.to_str()?;
+            if name.starts_with('.') || NOT_PROJECTS.contains(&name) {
+                return None;
+            }
+            let stack = detect_stack(d);
+            (stack != "Unknown").then(|| format!("{name}: {stack}"))
+        })
+        .collect();
+    if found.is_empty() { stack } else { found.join("; ") }
+}
+
 fn has_extension(root: &Path, ext: &str) -> bool {
     std::fs::read_dir(root).into_iter().flatten().flatten().any(|e| e.path().extension().and_then(|e| e.to_str()) == Some(ext))
 }
@@ -174,6 +217,36 @@ pub fn generate(root: &Path, opts: &GenerateOptions) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_repo_without_a_root_manifest_lists_its_subfolders_stacks_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(detect_stacks(root), "Unknown", "empty");
+        for (sub, file, text) in [("web", "package.json", "{}"), ("backend", "Cargo.toml", "[package]"), ("docs", "package.json", "{}"), (".tools", "go.mod", "module x"), ("deep/inner", "go.mod", "module y")] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+            fs::write(root.join(sub).join(file), text).unwrap();
+        }
+        assert_eq!(detect_stacks(root), "backend: Rust; web: Node.js, TypeScript/JavaScript", "sorted; docs, hidden and two-level folders skipped");
+        assert_eq!(detect_stack(root), "Unknown", "detect_stack itself is unchanged");
+        fs::write(root.join("Cargo.toml"), "[workspace]").unwrap();
+        assert_eq!(detect_stacks(root), "Rust", "a root manifest still wins");
+    }
+
+    #[test]
+    fn a_files_stack_is_its_nearest_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("backend/src/db")).unwrap();
+        fs::write(root.join("backend/Cargo.toml"), "[package]").unwrap();
+        assert_eq!(detect_stack_near(root, &root.join("backend/src/db")), "Rust");
+        assert_eq!(detect_stack_near(root, &root.join("backend")), "Rust");
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        assert_eq!(detect_stack_near(root, &root.join("scripts")), "Unknown", "nothing up to the root");
+        fs::write(root.join("package.json"), "{}").unwrap();
+        assert_eq!(detect_stack_near(root, &root.join("scripts")), "Node.js, TypeScript/JavaScript", "the root counts");
+        assert_eq!(detect_stack_near(&root.join("backend"), root), "Unknown", "a start outside the root");
+    }
 
     #[test]
     fn detects_nextjs_stack_from_package_json() {

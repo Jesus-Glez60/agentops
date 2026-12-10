@@ -411,7 +411,7 @@ pub fn lineage_for(store: &dyn agentops_graph::GraphStore, repo: &str, checkout:
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         _ => anyhow::bail!("repo {repo}'s checkout isn't a git checkout; a snippet records the commit it came from"),
     };
-    Ok(Lineage { version: 0, repo: repo.to_string(), commit, project_type: agentops_agents_md::detect_stack(&root), path: rel, symbol: symbol.to_string() })
+    Ok(Lineage { version: 0, repo: repo.to_string(), commit, project_type: agentops_agents_md::detect_stack_near(&root, source.parent().unwrap_or(&root)), path: rel, symbol: symbol.to_string() })
 }
 
 /// Stores `snippet` (its lineage already computed, version unset) in the
@@ -706,6 +706,24 @@ mod tests {
         assert_ne!(second, first);
         let live = live_snippets(pstore.as_ref(), &prepo).unwrap();
         assert_eq!((live.len(), live[0].id, v3.lineage.version), (1, second, 3));
+    }
+
+    #[test]
+    fn lineage_records_the_source_files_own_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("backend/src")).unwrap();
+        std::fs::write(root.join("backend/Cargo.toml"), "[package]\nname = \"b\"\n").unwrap();
+        std::fs::write(root.join("backend/src/main.rs"), "fn apply() {}\n").unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(root).args(args).output().unwrap().status.success(), "git {args:?}");
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "init"]);
+        let store = crate::store::open_store(root).unwrap();
+        let repo = crate::scan::repo_name(root);
+        store.add_node(agentops_graph::NewNode { kind: agentops_graph::NodeKind::Symbol, repo: repo.clone(), path: Some("backend/src/main.rs".into()), name: Some("apply".into()), container: None, start_line: Some(1), end_line: Some(1), content: None }).unwrap();
+        let lineage = lineage_for(store.as_ref(), &repo, root, "apply", "backend/src/main.rs").unwrap();
+        assert_eq!(lineage.project_type, "Rust", "no root manifest: the file's own package");
     }
 
     #[test]
