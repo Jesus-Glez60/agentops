@@ -646,16 +646,17 @@ fn post_tool_use_failure(store: &dyn GraphStore, repo: &str, payload: &Value, em
     let capped = cap(&description, DEFAULT_CHAR_BUDGET, 0);
     let redacted = agentops_security::redact(&capped.text);
     store.record_session_event_in(repo, session_id, &payload.tool_name, &redacted.text, None, "error", agent_id(raw))?;
+    // The error is a work cue, unless the user interrupted the call. An
+    // interrupted check didn't run either, so it doesn't count for the gate.
+    if raw.get("is_interrupt").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Ok(None);
+    }
     // A failed test run is still a check that ran (H8c): the gate asks
     // whether the checks ran, not whether they passed.
     if let Some(command) = (payload.tool_name == "Bash").then(|| raw.get("tool_input").and_then(|i| i.get("command")).and_then(Value::as_str)).flatten() {
         if agentops_retrieval::work_recall::is_verify_command(command) {
             store.record_session_event_in(repo, session_id, &payload.tool_name, &agentops_security::redact(command).text, None, VERIFY_RAN, agent_id(raw))?;
         }
-    }
-    // The error is a work cue, unless the user interrupted the call.
-    if raw.get("is_interrupt").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return Ok(None);
     }
     let injected = work_cue(store, repo, raw, &agentops_retrieval::work_recall::WorkCue::Error { text: redacted.text }, embedder)?;
     Ok(injected.map(|context| hook_output("PostToolUseFailure", Some(&context), None)))
@@ -671,6 +672,11 @@ pub const VERIFY_RAN: &str = "verify_ran";
 /// `event_kind` of a stop the verify gate turned back (description: the
 /// command it named). One per turn at most.
 pub const VERIFY_NUDGED: &str = "verify_nudged";
+/// `event_kind` of a stop the gate let through: the end of a turn. A turn
+/// can start without a prompt row (a task notification or a subagent's
+/// hand-back is filtered on the client), so the next turn starts after
+/// this one instead of reaching back into a nudged turn.
+pub const TURN_END: &str = "turn_end";
 /// The payload field `agentops hook-capture` sets on a stop to the repo's
 /// root, so the gate counts only edits inside the repo: a plan file or a
 /// scratch file is recorded as an edit too, by its absolute path.
@@ -685,9 +691,19 @@ pub const VERIFY_COMMAND_TAG: &str = "verify-command";
 /// edit, the stop is turned back once with the repo's check command. Never
 /// twice in a turn: the host's `stop_hook_active`, and a `verify_nudged`
 /// row as well, since Codex's flag hasn't been seen live. Silent when the
-/// turn edited nothing, or the client sent no repo root. A turn starts at
-/// its prompt (`user_intent`, or `recall_skipped` for a short one).
+/// turn edited nothing, or the client sent no repo root. A turn starts
+/// after its prompt (`user_intent`, or `recall_skipped` for a short one) or
+/// after the last stop let through (`turn_end`), whichever is later.
 fn stop(store: &dyn GraphStore, repo: &str, payload: &Value) -> Result<Option<Value>> {
+    let session_id = session_id(payload);
+    let blocked = stop_block(store, repo, session_id, payload)?;
+    if blocked.is_none() {
+        store.record_session_event(repo, session_id, "Stop", "", None, TURN_END)?;
+    }
+    Ok(blocked)
+}
+
+fn stop_block(store: &dyn GraphStore, repo: &str, session_id: &str, payload: &Value) -> Result<Option<Value>> {
     if payload.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
         return Ok(None);
     }
@@ -695,27 +711,34 @@ fn stop(store: &dyn GraphStore, repo: &str, payload: &Value) -> Result<Option<Va
     if roots.is_empty() {
         return Ok(None);
     }
-    let session_id = session_id(payload);
     let events = store.session_events(repo, session_id)?;
-    let turn_start = events.iter().rposition(|e| e.agent_id.is_none() && (e.event_kind == "user_intent" || e.event_kind == RECALL_SKIPPED)).map_or(0, |i| i + 1);
+    let turn_start = events.iter().rposition(|e| e.agent_id.is_none() && (e.event_kind == "user_intent" || e.event_kind == RECALL_SKIPPED || e.event_kind == TURN_END)).map_or(0, |i| i + 1);
     let turn = &events[turn_start..];
     let Some(last_edit) = turn.iter().rposition(|e| e.event_kind == "file_modified" && roots.iter().any(|r| e.description.starts_with(r.as_str()))) else { return Ok(None) };
     if turn[last_edit..].iter().any(|e| e.event_kind == VERIFY_RAN) || turn.iter().any(|e| e.event_kind == VERIFY_NUDGED) {
         return Ok(None);
     }
-    let command = verify_command(store, repo)?;
-    let reason = match &command {
-        Some(c) => format!("Files in this repo changed after the last check, and no test or build has run since. Run `{c}` (this repo's check command, from AgentOps) and fix what fails before finishing, or say why it doesn't apply."),
-        None => "Files in this repo changed after the last check, and no test or build has run since. Run the repo's tests and build and fix what fails before finishing, or say why it doesn't apply.".to_string(),
+    let (command, reason) = match verify_command(store, repo)? {
+        Some(CheckCommand::Tagged(c)) => (c.clone(), format!("Run `{c}`, this repo's check command (from a memory tagged `{VERIFY_COMMAND_TAG}`), and fix what fails before finishing, or say why it doesn't apply.")),
+        Some(CheckCommand::LastRun(c)) => (c.clone(), format!("Run `{c}`, the last check run in this repo, or the repo's own tests and build if that one doesn't fit, and fix what fails before finishing, or say why it doesn't apply. (Tag a memory `{VERIFY_COMMAND_TAG}` to name the right command.)")),
+        None => ("run the checks".to_string(), "Run this repo's tests and build (no check command is recorded yet) and fix what fails before finishing, or say why it doesn't apply.".to_string()),
     };
-    store.record_session_event(repo, session_id, "Stop", command.as_deref().unwrap_or("run the checks"), None, VERIFY_NUDGED)?;
+    store.record_session_event(repo, session_id, "Stop", &command, None, VERIFY_NUDGED)?;
+    let reason = format!("Files in this repo changed, and no test or build has run since the last change. {reason}");
     Ok(Some(serde_json::json!({ "decision": "block", "reason": reason })))
 }
 
+/// Where the gate's check command came from: what it may claim about it.
+enum CheckCommand {
+    Tagged(String),
+    LastRun(String),
+}
+
 /// The repo's check command: a memory tagged `verify-command` (its first
-/// code span, else its first line), else the last check any session here
-/// ran. Read only when the gate is about to turn a stop back.
-fn verify_command(store: &dyn GraphStore, repo: &str) -> Result<Option<String>> {
+/// code span, else its first line that isn't a comment or a heading), else
+/// the last check any session here ran. Read only when the gate is about to
+/// turn a stop back.
+fn verify_command(store: &dyn GraphStore, repo: &str) -> Result<Option<CheckCommand>> {
     for kind in [agentops_graph::NodeKind::Decision, agentops_graph::NodeKind::Gotcha, agentops_graph::NodeKind::Note] {
         for node in store.nodes_by_kind(repo, kind)? {
             let Some(content) = node.content.as_deref() else { continue };
@@ -723,13 +746,13 @@ fn verify_command(store: &dyn GraphStore, repo: &str) -> Result<Option<String>> 
                 continue;
             }
             let span = content.split('`').nth(1).filter(|s| !s.trim().is_empty() && !s.contains('\n'));
-            let line = content.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("<!--"));
+            let line = content.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("<!--") && !l.starts_with('#'));
             if let Some(command) = span.or(line) {
-                return Ok(Some(command.trim().to_string()));
+                return Ok(Some(CheckCommand::Tagged(command.trim().to_string())));
             }
         }
     }
-    Ok(store.session_events_for_repo(repo, Some(VERIFY_RAN))?.pop().map(|e| e.description))
+    Ok(store.session_events_for_repo(repo, Some(VERIFY_RAN))?.pop().map(|e| CheckCommand::LastRun(e.description)))
 }
 
 // ---------------------------------------------------------------------
@@ -1609,7 +1632,7 @@ mod tests {
         edit("s1", "/work/app/src/login.rs");
         let out = stop("s1", json!({})).expect("an unchecked edit is turned back");
         assert_eq!(out["decision"], "block");
-        assert!(out["reason"].as_str().unwrap().contains("Run the repo's tests and build"), "no command known yet: {out}");
+        assert!(out["reason"].as_str().unwrap().contains("no check command is recorded yet"), "no command known yet: {out}");
         assert_eq!(stop("s1", json!({})), None, "never twice in a turn");
         assert_eq!(stop("s1", json!({ "stop_hook_active": true })), None);
 
@@ -1626,7 +1649,7 @@ mod tests {
         bash("s3", "cargo test -p app");
         edit("s3", "/private/work/app/src/db.rs");
         let out = stop("s3", json!({})).unwrap();
-        assert!(out["reason"].as_str().unwrap().contains("`cargo test -p app`"), "{out}");
+        assert!(out["reason"].as_str().unwrap().contains("`cargo test -p app`, the last check run in this repo"), "{out}");
 
         // A failed check still counts.
         prompt("s4");
@@ -1655,7 +1678,40 @@ mod tests {
         prompt("s9");
         edit("s9", "/work/app/src/login.rs");
         let out = handle(s, &repo, "turn.stop", &json!({ "session_id": "s9", REPO_ROOT_FIELD: "/work/app", "turn_id": "t1" })).unwrap().unwrap();
-        assert!(out["reason"].as_str().unwrap().contains("`agentops-test-remote --rust`"), "{out}");
+        assert!(out["reason"].as_str().unwrap().contains("`agentops-test-remote --rust`, this repo's check command (from a memory tagged"), "{out}");
+    }
+
+    /// Wrap review (2026-12-10): a turn that starts with no prompt row (a
+    /// task notification is filtered on the client) mustn't inherit the
+    /// previous turn's nudge; an interrupted check isn't a check; a tagged
+    /// memory's heading isn't its command.
+    #[test]
+    fn a_turn_without_a_prompt_row_gets_its_own_nudge_and_an_interrupted_check_doesnt_count() {
+        let (_dir, store, repo) = store();
+        let s = store.as_ref();
+        let edit = |path: &str| handle(s, &repo, "posttooluse", &json!({ "tool_name": "Edit", "tool_input": { "file_path": path }, "session_id": "s" })).unwrap();
+        let stop = |active: bool| handle(s, &repo, "stop", &json!({ "session_id": "s", REPO_ROOT_FIELD: "/work/app", "stop_hook_active": active })).unwrap();
+        handle(s, &repo, "userpromptsubmit", &json!({ "prompt": "fix the login bug in the session handler", "session_id": "s" })).unwrap();
+        edit("/work/app/src/a.rs");
+        assert!(stop(false).is_some(), "turn 1 is nudged");
+        assert_eq!(stop(true), None, "its continuation stops");
+        // Turn 2 began with a task notification: no prompt row reached the server.
+        edit("/work/app/src/b.rs");
+        assert!(stop(false).is_some(), "turn 2's unchecked edit gets its own nudge");
+        assert_eq!(stop(true), None);
+
+        // Turn 3: an interrupted check doesn't clear the gate.
+        edit("/work/app/src/c.rs");
+        handle(s, &repo, "posttoolusefailure", &json!({ "tool_name": "Bash", "tool_input": { "command": "cargo test" }, "error": "interrupted", "is_interrupt": true, "session_id": "s" })).unwrap();
+        let out = stop(false).expect("an interrupted check didn't run");
+        assert!(!out["reason"].as_str().unwrap().contains("`cargo test`"), "nor is it the command suggested: {out}");
+        stop(true);
+
+        // A tagged memory without a code span: its heading is skipped.
+        agentops_graph::upsert_node(s, agentops_graph::NewNode { kind: agentops_graph::NodeKind::Note, repo: repo.clone(), path: Some("vault:c.md".into()), name: Some("Checks".into()), container: None, start_line: None, end_line: None, content: Some("# Checks\nmake ci\n<!-- agentops:tags verify-command -->".into()) }).unwrap();
+        edit("/work/app/src/d.rs");
+        let out = stop(false).unwrap();
+        assert!(out["reason"].as_str().unwrap().contains("Run `make ci`, this repo's check command"), "{out}");
     }
 
     #[test]

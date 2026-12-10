@@ -76,6 +76,13 @@ What changed:
 | Also tested | Edits outside the repo (a plan file), a turn without edits, and a stop with no root are silent. A Bash-only edit isn't seen (the documented gap). The client forwards a short `cargo test`. Codex's `turn.stop` name reaches the gate. No hook loads the embedding model (`every_store_hook_runs_without_loading_the_embedding_model`) |
 | Shared gates | Rust workspace 1,550 passed, 0 failed. Snapshot v2 at `f083b0f`: 3 identical runs, work 4/20, snippet cases 0/2 with 0/2 false positives, prompt 14/20 (MRR 0.422; p50 94 ms, p95 120 ms). All equal the baseline |
 
+**Wrap-review fixes (2026-12-10).** The wrap council found three defects in the shipped gate, fixed in one follow-up commit:
+- **Turn boundary.** A turn opened by a task notification or a subagent's hand-back has no prompt row, because the client filters those prompts. Such a turn reached back into the previous one, and a nudge there silenced its unchecked edits. Every stop the gate lets through now records `turn_end`, and a turn starts after the later of the two.
+- **Interrupted runs.** A check the user interrupted no longer counts, and is no longer offered as the command.
+- **The nudge's wording.** It says where the command came from: a tagged memory, the last check run here, or nothing recorded. A tagged memory's Markdown heading is never taken as the command.
+
+The test is `a_turn_without_a_prompt_row_gets_its_own_nudge_and_an_interrupted_check_doesnt_count`.
+
 Known gaps:
 - **Bash edits.** Edits made through Bash scripts (sed, codegen) leave no `file_modified` row, so the gate stays silent.
 - **Codex edits.** Codex edits files through `apply_patch`. Whether those become `file_modified` rows is unverified, so on Codex the gate may never fire.
