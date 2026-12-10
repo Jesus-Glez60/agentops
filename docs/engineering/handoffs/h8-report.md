@@ -84,3 +84,33 @@ What changed:
 | p95 under 300 ms on production | **Met.** `9a4d9c9` was deployed at 18:16 UTC (the container was created at 18:16:01 and was healthy). 200 sequential calls through hosted `/mcp` from the author's Mac, network included, after 10 warm-up calls, rotating 10 queries: p50 75 ms, **p95 156 ms**, max 428 ms, 0 errors. The first reply had 7 real hits for "deploy key". **Unverified:** whether the Postgres planner uses `idx_session_events_fts` (psql over ssh is blocked, gotcha 235645); the latency holds either way |
 | An existing database migrates | `the_session_events_fts_migration_indexes_existing_events` (an event written at schema 32 is found after migrating) |
 | Shared gates | Rust workspace: 1,541 passed, 1 failed. The failure was `verify_triggers_indexing_and_the_job_reaches_succeeded_over_http`, a leftover temp dir keyed by pid (gotcha 657769, unrelated). It passed on rerun (heavy-api 208/0). Snapshot v2 at `4738b49`: 3 identical runs, work 4/20, snippet cases 0/2 with 0/2 false positives, prompt 14/20 (MRR 0.422; p50 93 ms, p95 115 ms). All equal the H7 baseline |
+
+## e. Snippet lifecycle (2026-12-10, `8afdb47`)
+
+Snippets are now active, stale or archived by use, with no LLM. Nothing is moved or deleted. The rules are in `07-mcp-and-rest-contracts.md` ("Lifecycle"):
+- **Use** is a follow of the snippet's note, or its last save, install or check.
+- **Stale** after 30 days without use; **archived** after 90; active again on any use.
+- **Exempt:** pinned snippets, and ones last installed in a repo whose lifecycle is active.
+- Archived snippets stay listable and installable. Work-time file cues stop offering them.
+
+What changed, against the plan:
+- **The state is computed when read** (`snippet::lifecycles`), so there is no state table. The plan review chose this over storing moves. It also covers the spec's dry run: nothing ever moves, and `list_snippets` shows each snippet's state and why. The planned `agentops snippet curate` report would have repeated `list_snippets`, so it wasn't built.
+- **Use dates live in `snippet_use`** (migration 34), keyed by name in the personal repo. An install or a check has no session, so it can't be a session event, and the name survives `migrate-graph`'s renumbering. `migrate-graph` copies the rows as they were; Postgres `wipe_repo` clears them.
+- **Saves are recorded as use too.** `Node` has no creation date, and `last_touched_at` is empty on Postgres, so the plan's "save date" fallback had nothing to read. A snippet saved before H8e, with nothing recorded, reads as active. The first deploy therefore archives nothing.
+- **Installs are reported.**
+  - `agentops snippet install` calls the new `record_snippet_install` with the repo's connection (protocol 6). The server resolves the repo and passes the caller's own personal checkout itself, as for `save_snippet`.
+  - A failed report prints a warning and keeps the install.
+  - The plan's "no remote marker" case can't happen: installing already needs the marker.
+- **Recall cost.** The snippet slot works out the state only after a file matches, which is rare, so a hook that matches nothing pays nothing.
+- **A date that doesn't parse is skipped.** `age_days` reads one as infinitely old, which would have archived the snippet.
+
+| Check | Evidence |
+| --- | --- |
+| A test for each move | `a_snippets_state_follows_its_newest_use_and_its_exemptions`: saved 3 days ago is active, 40 is stale, 100 is archived; old but checked yesterday, or followed today, is active again |
+| A test for each exemption | The same test: pinned; installed in a repo with no lifecycle row, hence active; **not** exempt once that repo is sunset |
+| The dry run leaves the store unchanged | Nothing moves: the state is computed when read, and `lifecycles` writes nothing |
+| `list_snippets` shows the state | `[archived, not offered by work-time recall: last saved 100 day(s) ago]` in the unit test. Hosted: `[active: last saved 0 day(s) ago]`, then `[active: installed in <repo>, an active repo]` after `record_snippet_install` (`a_snippet_is_saved_from_a_repo_into_the_callers_own_personal_memories`) |
+| sql-atomic-claim stays active while used | **Pending deploy.** Live: install it here with the new CLI, then `list_snippets` |
+| Also tested | Work-time recall skips an archived snippet and offers it again after a check (`an_archived_snippet_is_not_offered_until_it_is_used_again`). A check, even a failed one, and an install are recorded (`a_check_and_an_install_are_recorded_as_use`). `snippet_use` round-trips on SQLite and on real Postgres (`snippet_use_stamps_each_kind_and_keeps_the_rest[_on_postgres]`). `migrate-graph` copies it as it was (`migrate_graph_copies_class_scope_claims_proposals_and_verdicts_and_skips_unmapped_ids`). A teammate's install records nothing (the hosted test) |
+| Shared gates | Rust workspace 1,547 passed, 0 failed. Snapshot v2 at `8afdb47`: 3 identical runs, work 4/20, snippet cases 0/2 with 0/2 false positives, prompt 14/20 (MRR 0.422; p50 95 ms, p95 114 ms). All equal the baseline |
+| Known gap | `migrate-graph` re-stamps session events with the migration time, so after a migration a snippet's last follow reads as that day. Save, install and check dates are kept |
