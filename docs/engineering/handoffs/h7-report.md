@@ -146,3 +146,24 @@ H7a's snippets reached another repo only through keyword prompt seeds and Claude
 
 ### Known before measuring
 The council found that the snippet's own vocabulary (claim, queued, status, worker, atomic) appears in agentops' claim code only as `claim` and `status`. Under the half rule, the cross-repo case may miss. That would mean declared words don't bridge two repos' vocabularies. The measurement below decides.
+
+### Measurement (2026-12-10), words frozen before the run
+- **Match words** (approved by the author from the snippet's own text): `claim, queued, worker, status, atomic`. `sql-atomic-claim` was re-saved as v2 in place: node 641709, `match=` in its lineage marker.
+- **Cases** (frozen first; `work-recall-eval.jsonl` sha256 `10b4cd40…72334574`): `s01` agentops-graph-pg `lib.rs`, `s02` agentops-graph `sqlite.rs` (both expect the snippet); `n01` heavy-api `lib.rs` (a hub) and `n02` retrieval `words.rs`, both `expect_none`.
+- **Snapshot v2** (sha256 `de6a0306…f0b7e60`, mode 600): the frozen 12-09 agentops rows plus one row, node 641709, read from production with one `COPY (SELECT …)`. Generated columns were left for Postgres to recompute, and the nodes sequence was reset and checked.
+- **Result at `c5e237b`**, 3 identical runs, no dense fallback:
+  - repo cases: work 4/20 and prompt 14/20 (MRR 0.422), identical to the step 0 baseline case by case;
+  - **snippet cases: 0/2 hits, false positives 0/2.**
+
+| case | file symbols | words found | needed |
+| --- | --- | --- | --- |
+| `s01` | 160 | claim, status | 3 of 5 |
+| `s02` | 187 | claim, status | 3 of 5 |
+| `n01` | 126 | status | (none expected) |
+| `n02` | 2 | none | (none expected) |
+
+**H7b's result: declared words don't bridge two repos' vocabularies.**
+- The snippet says "queued", "worker" and "atomic" because job-hunter's code was about a job queue. agentops' claim code (`claim_shown`, `claim_hook_reply`, `bind_handoff`) does the same atomic claim with none of those words.
+- The rule is safe: no false positive on the hub or the unrelated file.
+- But it doesn't recall the snippet where it applies. The Done-when row "a file cue in the matching area surfaces the snippet in another repo" is **not met**.
+- Tuning the words or the threshold to make `s01` pass would fit the eval to this case (430970), so it wasn't done.
