@@ -62,6 +62,7 @@ Decisions with a recorded reason, one file each. A record exists only when its "
 | [0054](0054-memory-classes.md) | Memory classes | Milestone 3b |
 | [0055](0055-model-training-is-parked.md) | Model training is parked | Milestone 4 |
 | [0056](0056-consolidation-proposals.md) | Consolidation proposals | Milestone 4 |
+| [0057](0057-pins-every-prompt.md) | Pins are sent on every prompt | H8 |
 
 ## Pending: rationale not recorded
 
