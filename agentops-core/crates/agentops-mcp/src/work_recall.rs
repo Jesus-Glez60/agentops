@@ -138,6 +138,41 @@ fn work_injected(context: &[&SessionEvent]) -> usize {
     context.iter().filter(|e| e.event_kind == RECALL_INJECTED && e.tool_name == WORK_RECALL_TOOL).map(|e| crate::hooks::parse_injected(&e.description).len()).sum()
 }
 
+/// The snippet slot of a file cue (H7b): the best of the user's snippets
+/// (in `personal`) whose matching area holds the file at `path`, that this
+/// context hasn't been shown, as one line within `room` characters. Claimed
+/// in the personal repo under the same context key `on_cue` uses, and
+/// recorded as a work-time injection, so the per-context ceilings count
+/// it. `None` when nothing matches or a ceiling is reached.
+pub fn snippet_cue(store: &dyn GraphStore, repo: &str, personal: &str, session_id: &str, agent_id: Option<&str>, path: &str, room: usize) -> Result<Option<String>> {
+    let events = store.session_events(repo, session_id)?;
+    let whole: Vec<&SessionEvent> = events.iter().filter(|e| e.agent_id.as_deref() == agent_id).collect();
+    let injected = work_injected(&whole);
+    let full = match agent_id {
+        Some(_) => injected >= SUBAGENT_MAX_INJECTED,
+        None => injected >= MAX_INJECTED_PER_CONTEXT,
+    };
+    if full {
+        return Ok(None);
+    }
+    let snippets = crate::snippet::live_snippets(store, personal)?;
+    if snippets.is_empty() {
+        return Ok(None);
+    }
+    let symbols = store.nodes_in_file(repo, path)?;
+    let tokens = crate::snippet::file_tokens(path, symbols.iter().filter(|n| n.kind == agentops_graph::NodeKind::Symbol).filter_map(|n| n.name.as_deref()));
+    let context = claim_context(&events, agent_id);
+    let mut seen: HashSet<i64> = store.recall_shown_rows(personal, Some(session_id), None)?.into_iter().filter(|r| r.context == context).map(|r| r.node_id).collect();
+    seen.extend(written_ids(&events));
+    let Some((pick, _)) = crate::snippet::matching(&snippets, &tokens).into_iter().find(|(s, _)| !seen.contains(&s.id)) else { return Ok(None) };
+    let Some(line) = crate::snippet::cue_line(pick, room) else { return Ok(None) };
+    if store.claim_shown(personal, session_id, &context, &[pick.id], "snippet_cue")?.is_empty() {
+        return Ok(None);
+    }
+    store.record_session_event_in(repo, session_id, WORK_RECALL_TOOL, &format!("ids {}", pick.id), None, RECALL_INJECTED, agent_id)?;
+    Ok(Some(line))
+}
+
 /// One work cue in `agent_id`'s context: resolve, record, activate, and
 /// maybe show (see the module docs). `None` when nothing is shown; with
 /// the off switch set, the cue is still resolved and recorded.
@@ -412,7 +447,7 @@ pub fn replay(store: &dyn GraphStore, repo: &str, log: &mut MemoryLog, steps: &[
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn event(kind: &str, description: &str, agent: Option<&str>) -> SessionEvent {
@@ -531,6 +566,79 @@ mod tests {
         let shown: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
         pg.wipe_repo(&repo).unwrap();
         assert_eq!(shown, 1, "memory {id} shown once across 8 parallel reads");
+    }
+
+    /// A snippet note in `personal` whose match words a file holding a
+    /// `claim_next_job_status` symbol matches.
+    pub(crate) fn snippet_note(store: &dyn GraphStore, personal: &str) -> i64 {
+        let s = crate::snippet::Snippet {
+            name: "sql-claim".into(),
+            description: "Claim one queued row for exactly one worker".into(),
+            body: "## What it does\nx".into(),
+            files: Vec::new(),
+            lineage: Default::default(),
+            match_words: vec!["claim".into(), "status".into(), "queued".into()],
+        };
+        agentops_graph::upsert_node(store, agentops_graph::NewNode { kind: agentops_graph::NodeKind::Note, repo: personal.into(), path: Some("vault:sql-claim.md".into()), name: Some(s.title()), container: None, start_line: None, end_line: None, content: Some(s.to_note_body()) }).unwrap()
+    }
+
+    pub(crate) fn job_symbol(store: &dyn GraphStore, repo: &str) {
+        agentops_graph::upsert_node(store, agentops_graph::NewNode { kind: agentops_graph::NodeKind::Symbol, repo: repo.into(), path: Some("src/jobs.rs".into()), name: Some("claim_next_job_status".into()), container: None, start_line: Some(1), end_line: Some(9), content: None }).unwrap();
+    }
+
+    #[test]
+    fn a_snippet_shows_once_per_context_and_counts_toward_the_ceiling() {
+        let store = agentops_graph::SqliteGraphStore::open_in_memory().unwrap();
+        let id = snippet_note(&store, "personal--u1");
+        job_symbol(&store, "r");
+        let cue = |agent: Option<&str>| snippet_cue(&store, "r", "personal--u1", "s", agent, "src/jobs.rs", 800).unwrap();
+        let line = cue(None).unwrap();
+        assert!(line.contains(&format!("sql-claim: Claim one queued row for exactly one worker (fetch_content path \"personal\" id {id})")), "{line}");
+        assert_eq!(cue(None), None, "once per context");
+        let rows = store.recall_shown_rows("personal--u1", Some("s"), None).unwrap();
+        assert_eq!(rows.iter().map(|r| (r.node_id, r.source.as_str(), r.context.as_str())).collect::<Vec<_>>(), vec![(id, "snippet_cue", "main#0")], "claimed in the personal repo, under on_cue's context key");
+        let events = store.session_events("r", "s").unwrap();
+        let whole: Vec<&SessionEvent> = events.iter().filter(|e| e.agent_id.is_none()).collect();
+        assert_eq!(work_injected(&whole), 1, "the ceiling counts it");
+        assert!(cue(Some("a1")).is_some(), "a subagent is its own context");
+        assert_eq!(snippet_cue(&store, "r", "personal--u1", "s", None, "src/ui.rs", 800).unwrap(), None, "a file outside its matching area");
+
+        // Past the main context's ceiling, a new session's first cue shows nothing.
+        let many = (0..MAX_INJECTED_PER_CONTEXT).map(|i| (5000 + i).to_string()).collect::<Vec<_>>().join(",");
+        store.record_session_event_in("r", "s2", WORK_RECALL_TOOL, &format!("ids {many}"), None, RECALL_INJECTED, None).unwrap();
+        assert_eq!(snippet_cue(&store, "r", "personal--u1", "s2", None, "src/jobs.rs", 800).unwrap(), None);
+        // A snippet this session wrote isn't shown back.
+        store.record_session_event_in("r", "s3", "add_note", &format!("ids {id}"), None, crate::hooks::MEMORY_WRITTEN, None).unwrap();
+        assert_eq!(snippet_cue(&store, "r", "personal--u1", "s3", None, "src/jobs.rs", 800).unwrap(), None);
+    }
+
+    /// F71 for the snippet slot: parallel reads of one matching file show
+    /// the snippet once. Skips without Postgres.
+    #[test]
+    fn parallel_reads_of_a_matching_file_show_the_snippet_once() {
+        let url = std::env::var("AGENTOPS_TEST_DATABASE_URL").unwrap_or_else(|_| "postgres://postgres:test@localhost:5433/agentops_test".to_string());
+        let Ok(pg) = agentops_graph_pg::PostgresGraphStore::connect(&url) else {
+            eprintln!("skipping parallel_reads_of_a_matching_file_show_the_snippet_once: no Postgres reachable at {url}");
+            return;
+        };
+        let pg = std::sync::Arc::new(pg);
+        let (repo, personal) = (format!("f71-snippet-{}", std::process::id()), format!("personal--f71-{}", std::process::id()));
+        snippet_note(pg.as_ref(), &personal);
+        job_symbol(pg.as_ref(), &repo);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let (pg, repo, personal, barrier) = (pg.clone(), repo.clone(), personal.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    snippet_cue(pg.as_ref(), &repo, &personal, "s", None, "src/jobs.rs", 800).unwrap().is_some() as usize
+                })
+            })
+            .collect();
+        let shown: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        pg.wipe_repo(&repo).unwrap();
+        pg.wipe_repo(&personal).unwrap();
+        assert_eq!(shown, 1, "the snippet shown once across 8 parallel reads");
     }
 
     #[test]

@@ -212,6 +212,7 @@ mod tests {
             body: "## What it does\nx\n\n## Inputs\nx\n\n## Minimal example\n```sh\nx\n```\n\n## Variants\nx\n\n## When not to use it\nx".into(),
             files: vec![SnippetFile { path: CHECK_SCRIPT.into(), content: check.into(), exec: true }, SnippetFile { path: "references/x.txt".into(), content: "ref\n".into(), exec: false }],
             lineage: Lineage { version: 1, ..Default::default() },
+            match_words: vec!["claim".into(), "queued".into(), "status".into()],
         }
     }
 

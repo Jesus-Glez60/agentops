@@ -69,6 +69,10 @@ pub struct Snippet {
     pub body: String,
     pub files: Vec<SnippetFile>,
     pub lineage: Lineage,
+    /// The words a file must share with the snippet to be in its matching
+    /// area (H7b, [`matching`]); stored in the lineage marker as `match`.
+    #[serde(default)]
+    pub match_words: Vec<String>,
 }
 
 impl Snippet {
@@ -85,6 +89,9 @@ impl Snippet {
         out.push_str(&format!("{LINEAGE_MARKER}version={}", l.version));
         for (key, value) in fields {
             out.push_str(&format!(" {key}={}", marker_string(value)));
+        }
+        if !self.match_words.is_empty() {
+            out.push_str(&format!(" match={}", marker_string(&self.match_words.join(","))));
         }
         out.push_str(MARKER_END);
         out.push_str("\n\n");
@@ -104,6 +111,7 @@ impl Snippet {
         let lines: Vec<&str> = content.lines().collect();
         let mut name = None;
         let mut lineage = Lineage::default();
+        let mut match_words = Vec::new();
         let mut body = Vec::new();
         let mut files = Vec::new();
         let mut fence: Option<String> = None;
@@ -121,7 +129,7 @@ impl Snippet {
             if let Some(rest) = marker(line, SNIPPET_MARKER) {
                 name.get_or_insert_with(|| rest.trim().to_string());
             } else if let Some(rest) = marker(line, LINEAGE_MARKER) {
-                lineage = parse_lineage(rest);
+                (lineage, match_words) = parse_lineage(rest);
             } else if let Some(rest) = marker(line, FILE_MARKER) {
                 let (path, flags) = parse_marker_string(rest.trim())?;
                 let open = lines.get(i + 1).map(|l| l.trim_end()).filter(|l| l.len() >= 3 && l.chars().all(|c| c == '`'))?;
@@ -141,7 +149,7 @@ impl Snippet {
         }
         let name = name?;
         let description = title.strip_prefix(&format!("{name}: ")).unwrap_or(title).trim().to_string();
-        Some(Snippet { name, description, body: body.join("\n").trim().to_string(), files, lineage })
+        Some(Snippet { name, description, body: body.join("\n").trim().to_string(), files, lineage, match_words })
     }
 
     /// The SKILL.md Claude Code loads: frontmatter, then the body. The
@@ -156,6 +164,7 @@ pub fn lint(snippet: &Snippet) -> Vec<String> {
     let mut problems = lint_frontmatter(&snippet.name, &snippet.description);
     problems.extend(lint_body(&snippet.body));
     problems.extend(lint_files(&snippet.files));
+    problems.extend(lint_match_words(&snippet.match_words));
     problems
 }
 
@@ -188,6 +197,29 @@ pub fn lint_frontmatter(name: &str, description: &str) -> Vec<String> {
     }
     if description.contains("$ARGUMENTS") {
         problems.push("description can't contain $ARGUMENTS: it shows as literal text in a skill".to_string());
+    }
+    problems
+}
+
+/// Words that sit in nearly every path, so a match on them says nothing.
+pub const MATCH_STOPLIST: [&str; 11] = ["src", "lib", "rs", "crates", "core", "mod", "main", "test", "tests", "index", "agentops"];
+
+fn lint_match_words(words: &[String]) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !(3..=8).contains(&words.len()) {
+        problems.push(format!("match words: give 3-8, not {}", words.len()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for w in words {
+        if w.len() < 3 || !w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
+            problems.push(format!("match word {w:?} must be 3+ lowercase letters or digits"));
+        }
+        if MATCH_STOPLIST.contains(&w.as_str()) {
+            problems.push(format!("match word {w:?} is in nearly every path; pick a word about what the code does"));
+        }
+        if !seen.insert(w.as_str()) {
+            problems.push(format!("match word {w:?} appears twice"));
+        }
     }
     problems
 }
@@ -292,8 +324,9 @@ fn marker<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     line.trim().strip_prefix(prefix)?.strip_suffix(MARKER_END.trim_start()).map(str::trim)
 }
 
-fn parse_lineage(mut rest: &str) -> Lineage {
+fn parse_lineage(mut rest: &str) -> (Lineage, Vec<String>) {
     let mut lineage = Lineage::default();
+    let mut words = Vec::new();
     while let Some((key, after)) = rest.trim_start().split_once('=') {
         let key = key.trim();
         let (value, next) = if after.starts_with('"') {
@@ -312,11 +345,12 @@ fn parse_lineage(mut rest: &str) -> Lineage {
             "project_type" => lineage.project_type = value,
             "path" => lineage.path = value,
             "symbol" => lineage.symbol = value,
+            "match" => words = value.split(',').map(str::trim).filter(|w| !w.is_empty()).map(String::from).collect(),
             _ => {}
         }
         rest = next;
     }
-    lineage
+    (lineage, words)
 }
 
 /// The fence a line opens: three or more backticks at its start.
@@ -427,6 +461,70 @@ pub fn record_check(store: &dyn agentops_graph::GraphStore, repo: &str, name: &s
     Ok(format!("Snippet {name} passed its check (node {}).", stored.id))
 }
 
+/// The lowercase words of `text`: split on anything that isn't a letter or
+/// a digit, and at camelCase boundaries (`claimHookReply` → claim, hook,
+/// reply; `HTTPServer` → http, server; `v2Api` → v2, api).
+pub fn words_of(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for run in text.split(|c: char| !c.is_alphanumeric()).filter(|r| !r.is_empty()) {
+        let chars: Vec<char> = run.chars().collect();
+        let mut start = 0;
+        for i in 1..chars.len() {
+            let (prev, cur) = (chars[i - 1], chars[i]);
+            let next_lower = chars.get(i + 1).is_some_and(|c| c.is_lowercase());
+            if ((prev.is_lowercase() || prev.is_ascii_digit()) && cur.is_uppercase()) || (prev.is_uppercase() && cur.is_uppercase() && next_lower) {
+                words.push(chars[start..i].iter().collect::<String>().to_lowercase());
+                start = i;
+            }
+        }
+        words.push(chars[start..].iter().collect::<String>().to_lowercase());
+    }
+    words
+}
+
+/// A file's tokens for matching: the words of its repo-relative path and of
+/// its symbols' names.
+pub fn file_tokens<'a>(path: &str, symbol_names: impl IntoIterator<Item = &'a str>) -> std::collections::HashSet<String> {
+    let mut tokens: std::collections::HashSet<String> = words_of(path).into_iter().collect();
+    for name in symbol_names {
+        tokens.extend(words_of(name));
+    }
+    tokens
+}
+
+/// The snippets whose matching area holds a file with `tokens` (H7b): at
+/// least 2 of a snippet's match words, and at least half of them, are among
+/// the tokens (exact words: `claims` isn't `claim`). Best first: the share
+/// matched, then the count, then the name. A needs-review snippet, or one
+/// saved without match words, never matches.
+pub fn matching<'a>(snippets: &'a [Stored], tokens: &std::collections::HashSet<String>) -> Vec<(&'a Stored, f64)> {
+    let mut found: Vec<(&Stored, usize, f64)> = snippets
+        .iter()
+        .filter(|s| s.prominence.recallable() && !s.snippet.match_words.is_empty())
+        .filter_map(|s| {
+            let words = &s.snippet.match_words;
+            let hits = words.iter().filter(|w| tokens.contains(w.as_str())).count();
+            (hits >= 2 && 2 * hits >= words.len()).then(|| (s, hits, hits as f64 / words.len() as f64))
+        })
+        .collect();
+    found.sort_by(|a, b| b.2.total_cmp(&a.2).then(b.1.cmp(&a.1)).then(a.0.snippet.name.cmp(&b.0.snippet.name)));
+    found.into_iter().map(|(s, _, score)| (s, score)).collect()
+}
+
+/// The line a file cue shows for a matching snippet, within `room`
+/// characters: the description is cut to fit, and `None` when even the
+/// name doesn't.
+pub fn cue_line(s: &Stored, room: usize) -> Option<String> {
+    let line = |description: &str| format!("- [personal snippet] {}: {} (fetch_content path \"personal\" id {})", s.snippet.name, description, s.id);
+    let full = line(&s.snippet.description);
+    if full.chars().count() <= room {
+        return Some(full);
+    }
+    let fixed = line("").chars().count() + 1;
+    let keep = room.checked_sub(fixed)?;
+    (keep >= 10).then(|| line(&format!("{}…", s.snippet.description.chars().take(keep).collect::<String>())))
+}
+
 /// One line per live snippet: name, version, description, check state and
 /// lineage.
 pub fn list_text(snippets: &[Stored]) -> String {
@@ -459,6 +557,7 @@ mod tests {
                 SnippetFile { path: "references/claim.sql".to_string(), content: "-- a fence inside: ```\nSELECT 1;\n".to_string(), exec: false },
             ],
             lineage: Lineage { version: 2, repo: "o--job-hunter--t".to_string(), commit: "abc123".to_string(), project_type: "Rust, Node.js".to_string(), path: "backend/src/db.rs".to_string(), symbol: "apply_to_application".to_string() },
+            match_words: vec!["claim".into(), "queued".into(), "status".into()],
         }
     }
 
@@ -485,8 +584,11 @@ mod tests {
 
     #[test]
     fn unknown_lineage_keys_are_ignored() {
-        let l = parse_lineage("version=3 match=\"*.rs\" repo=\"r\" commit=\"c\"");
+        let (l, words) = parse_lineage("version=3 glob=\"*.rs\" repo=\"r\" commit=\"c\" match=\"claim,status,row\"");
         assert_eq!((l.version, l.repo.as_str(), l.commit.as_str()), (3, "r", "c"));
+        assert_eq!(words, ["claim", "status", "row"]);
+        // A marker from before match words had none.
+        assert!(parse_lineage("version=1 repo=\"r\"").1.is_empty());
     }
 
     #[test]
@@ -514,6 +616,13 @@ mod tests {
             ("must be executable", Box::new(|s: &mut Snippet| s.files[0].exec = false)),
             ("isn't text", Box::new(|s: &mut Snippet| s.files[1].content = "a\0b".into())),
             ("files hold over", Box::new(|s: &mut Snippet| s.files[1].content = "x".repeat(MAX_FILES_BYTES + 1))),
+            ("give 3-8, not 2", Box::new(|s: &mut Snippet| s.match_words.truncate(2))),
+            ("give 3-8, not 0", Box::new(|s: &mut Snippet| s.match_words.clear())),
+            ("give 3-8, not 9", Box::new(|s: &mut Snippet| s.match_words = (0..9).map(|i| format!("word{i}")).collect())),
+            ("3+ lowercase", Box::new(|s: &mut Snippet| s.match_words[0] = "Claim".into())),
+            ("3+ lowercase", Box::new(|s: &mut Snippet| s.match_words[0] = "ab".into())),
+            ("in nearly every path", Box::new(|s: &mut Snippet| s.match_words[0] = "src".into())),
+            ("appears twice", Box::new(|s: &mut Snippet| s.match_words[1] = "claim".into())),
         ];
         for (expected, mutate) in cases {
             let mut s = snippet();
@@ -671,6 +780,56 @@ mod tests {
         assert!(call_tool(AccessMode::Advisor, "record_snippet_check", &serde_json::json!({ "path": path, "name": "x", "passed": true })).unwrap().is_error);
         let listed = call_tool(AccessMode::Advisor, "list_snippets", &serde_json::json!({ "path": path })).unwrap();
         assert!(listed.is_error && format!("{listed:?}").contains("hosted server"), "{listed:?}");
+    }
+
+    fn stored(name: &str, words: &[&str]) -> Stored {
+        let mut s = snippet();
+        s.name = name.into();
+        s.match_words = words.iter().map(|w| w.to_string()).collect();
+        Stored { id: 7, snippet: s, prominence: agentops_graph::NodeProminence::Full, curation_reason: None }
+    }
+
+    #[test]
+    fn file_words_split_paths_snake_and_camel_case() {
+        assert_eq!(words_of("agentops-graph-pg/src/lib.rs"), ["agentops", "graph", "pg", "src", "lib", "rs"]);
+        assert_eq!(words_of("claim_hook_reply claimHookReply HTTPServer v2Api"), ["claim", "hook", "reply", "claim", "hook", "reply", "http", "server", "v2", "api"]);
+        let tokens = file_tokens("src/jobs.rs", ["claim_next_job", "JobStatus"]);
+        assert!(["src", "jobs", "rs", "claim", "next", "job", "status"].iter().all(|w| tokens.contains(*w)), "{tokens:?}");
+    }
+
+    #[test]
+    fn a_file_matches_with_at_least_two_words_and_at_least_half() {
+        let tokens = file_tokens("src/jobs.rs", ["claim_next_job", "update_status"]);
+        let snippets = vec![
+            stored("half", &["claim", "status", "queued", "worker"]),
+            stored("below-half", &["claim", "status", "queued", "worker", "atomic"]),
+            stored("one-word", &["claim", "queued", "worker"]),
+            stored("all", &["claim", "status", "job"]),
+            stored("none", &[]),
+        ];
+        let found: Vec<(&str, f64)> = matching(&snippets, &tokens).into_iter().map(|(s, score)| (s.snippet.name.as_str(), score)).collect();
+        assert_eq!(found, vec![("all", 1.0), ("half", 0.5)]);
+        // Exact words only.
+        assert!(matching(&snippets[3..4], &file_tokens("src/x.rs", ["claims_statuses_jobs"])).is_empty());
+        let mut review = stored("all", &["claim", "status", "job"]);
+        review.prominence = agentops_graph::NodeProminence::NeedsReview;
+        assert!(matching(std::slice::from_ref(&review), &tokens).is_empty(), "a needs-review snippet never matches");
+    }
+
+    #[test]
+    fn the_cue_line_fits_its_room() {
+        let s = stored("sql-atomic-claim", &["claim", "status", "queued"]);
+        let full = cue_line(&s, 800).unwrap();
+        assert!(full.starts_with("- [personal snippet] sql-atomic-claim: Claim a queued row") && full.ends_with("(fetch_content path \"personal\" id 7)"), "{full}");
+        let cut = cue_line(&s, 100).unwrap();
+        assert!(cut.chars().count() <= 100 && cut.contains('…'), "{cut}");
+        assert_eq!(cue_line(&s, 40), None);
+    }
+
+    #[test]
+    fn save_snippet_requires_match_words() {
+        let def = crate::tools::list_tools(crate::tools::AccessMode::Full).into_iter().find(|t| t.name == "save_snippet").unwrap();
+        assert!(def.input_schema["required"].as_array().unwrap().iter().any(|v| v == "match_words"));
     }
 
     #[test]

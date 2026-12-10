@@ -266,6 +266,18 @@ fn post_tool_use(store: &dyn GraphStore, repo: &str, personal: Option<&str>, pay
             }
         }
     }
+    // H7b: a matching snippet from the user's personal memories gets its
+    // own slot after the repo's memory (hosted Postgres only).
+    if let (Some(personal), Some((FILE_READ | "file_modified", _)), Some(path)) = (personal, &recorded, rel_path(raw)) {
+        let used = injected.as_ref().map_or(crate::work_recall::WORK_RECALL_HEADER.chars().count(), |c: &String| c.chars().count()) + 1;
+        match crate::work_recall::snippet_cue(store, repo, personal, session_id, agent_id(raw), path, crate::budget::WORK_RECALL_BUDGET.saturating_sub(used)) {
+            Ok(Some(line)) => injected = Some(format!("{}\n{line}", injected.unwrap_or_else(|| crate::work_recall::WORK_RECALL_HEADER.to_string()))),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = store.record_session_event_in(repo, session_id, &payload.tool_name, &format!("snippet recall failed: {e:#}"), None, WORK_RECALL_ERROR, agent_id(raw));
+            }
+        }
+    }
     let output = injected.map(|context| hook_output("PostToolUse", Some(&context), None));
 
     let text = render_tool_response(&payload.tool_response);
@@ -1718,6 +1730,22 @@ mod tests {
 
     fn personal_prompt(store: &dyn GraphStore, repo: &str, text: &str, mode: &str) -> String {
         context(handle_with_personal(store, repo, Some(ME), "userpromptsubmit", &json!({ "prompt": text, "session_id": "s", "permission_mode": mode }), None).unwrap())
+    }
+
+    #[test]
+    fn a_file_read_offers_a_matching_snippet_from_personal_memories_and_nothing_else() {
+        let (_dir, store, repo) = store();
+        let id = crate::work_recall::tests::snippet_note(store.as_ref(), ME);
+        crate::work_recall::tests::job_symbol(store.as_ref(), &repo);
+        let read = |file: &str, personal: Option<&str>| {
+            context(handle_with_personal(store.as_ref(), &repo, personal, "posttooluse", &json!({ "session_id": "s", "tool_name": "Read", "tool_input": { "file_path": format!("/r/{file}") }, "tool_response": "short", REL_PATH_FIELD: file }), None).unwrap())
+        };
+        assert_eq!(read("src/jobs.rs", None), "", "no personal memories (local mode): nothing");
+        let shown = read("src/jobs.rs", Some(ME));
+        assert!(shown.starts_with(crate::work_recall::WORK_RECALL_HEADER) && shown.contains(&format!("- [personal snippet] sql-claim: Claim one queued row for exactly one worker (fetch_content path \"personal\" id {id})")), "{shown}");
+        assert!(shown.chars().count() <= crate::budget::WORK_RECALL_BUDGET);
+        assert_eq!(read("src/jobs.rs", Some(ME)), "", "a re-read shows it no more");
+        assert_eq!(read("src/ui.rs", Some(ME)), "", "an unrelated file never shows it");
     }
 
     #[test]

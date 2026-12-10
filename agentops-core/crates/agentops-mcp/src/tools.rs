@@ -170,9 +170,10 @@ fn tool_specs() -> Vec<ToolSpec> {
                         "description": { "type": "string", "description": "One line: what it does and when to use it. No < or >." },
                         "body": { "type": "string", "description": "The SKILL.md body (no frontmatter) with the five sections." },
                         "files": { "type": "array", "items": { "type": "object", "properties": { "path": { "type": "string" }, "content": { "type": "string" }, "exec": { "type": "boolean" } }, "required": ["path", "content"] }, "description": "Supporting files under scripts/, templates/, references/ or assets/; scripts/check (exec: true) is required." },
+                        "match_words": { "type": "array", "items": { "type": "string" }, "description": "3-8 lowercase words from the snippet's own subject (not from any one repo's code): a file in another repo whose path and symbol names hold at least 2 of them, and at least half, gets the snippet offered when opened. Agree them with the user." },
                         "session_id": { "type": "string" },
                     },
-                    "required": ["path", "file", "symbol", "name", "description", "body", "files"],
+                    "required": ["path", "file", "symbol", "name", "description", "body", "files", "match_words"],
                 })
             },
             handler: tool_save_snippet,
@@ -878,7 +879,8 @@ fn tool_save_snippet(args: &Value) -> anyhow::Result<String> {
     let required = |key: &str| get_str(args, key).ok_or_else(|| anyhow::anyhow!("missing required '{key}'"));
     let lineage = crate::snippet::lineage_for(store.as_ref(), &repo, Path::new(required("path")?), required("symbol")?, required("file")?)?;
     let files: Vec<SnippetFile> = serde_json::from_value(args.get("files").cloned().unwrap_or(Value::Array(Vec::new()))).map_err(|e| anyhow::anyhow!("files: {e}"))?;
-    let snippet = Snippet { name: required("name")?.to_string(), description: required("description")?.to_string(), body: required("body")?.to_string(), files, lineage };
+    let match_words: Vec<String> = serde_json::from_value(args.get("match_words").cloned().ok_or_else(|| anyhow::anyhow!("missing required 'match_words'"))?).map_err(|e| anyhow::anyhow!("match_words: {e}"))?;
+    let snippet = Snippet { name: required("name")?.to_string(), description: required("description")?.to_string(), body: required("body")?.to_string(), files, lineage, match_words };
     let (id, saved) = crate::snippet::save(Path::new(personal), Path::new(notes), snippet, true)?;
     let l = &saved.lineage;
     let structured = json!({ "node_id": id, "name": saved.name, "version": l.version, "repo": l.repo, "commit": l.commit, "project_type": l.project_type });

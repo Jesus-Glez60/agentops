@@ -2723,7 +2723,7 @@ mod tests {
         let body = "## What it does\nClaims a row.\n\n## Inputs\nA table.\n\n## Minimal example\n```sql\nUPDATE t SET s = 'running' WHERE id = ? AND s = 'queued';\n```\n\n## Variants\nRETURNING.\n\n## When not to use it\nMulti-row claims.";
         let args = json!({
             "path": "src-repo", "file": "src/db.rs", "symbol": "claim", "name": "atomic-claim", "description": "Claim one queued row atomically", "body": body,
-            "files": [{ "path": "scripts/check", "content": "#!/bin/sh\ntrue\n", "exec": true }],
+            "files": [{ "path": "scripts/check", "content": "#!/bin/sh\ntrue\n", "exec": true }], "match_words": ["claim", "queued", "status"],
             // Server-set only: a caller's choice of where to write is dropped.
             "personal_path": elsewhere.path(), "personal_notes_path": elsewhere.path(),
         });
