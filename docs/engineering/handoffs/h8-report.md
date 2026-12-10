@@ -54,6 +54,33 @@ On job-hunter, a guest connect, it found the hooks in `.claude/settings.local.js
 | A live run on this repo, recorded | Met. Above |
 | Shared gates | `agentops-cli`: 171 passed, 0 failed, on the server. Only the CLI changed, so the eval and latency gates have nothing new to measure; the whole-workspace run comes before merge |
 
+## c. Verify gate on Stop (2026-12-10, `f083b0f`)
+
+`agentops connect --verify-gate` installs an opt-in Stop hook for Claude Code and Codex. When a turn edited a file under the repo and no check ran after the last such edit, the gate turns the stop back once, naming the repo's check command. [ADR 0058](../adr/0058-stop-may-turn-back-once.md) records why the hook may block. The behaviour is in `13-agent-integration.md` (the `Stop` row).
+
+What changed:
+- **Classifier.** `work_recall::is_verify_command` recognises tests, builds, type checks and linters. It shares its command parsing with `command_class` through `command_segments`, but it is not a cue class: a test run recalls nothing. The plan's "Verify class" would have made every `cargo test` a command cue.
+- **Recording.** A matching Bash call records `verify_ran` from PostToolUse and from PostToolUseFailure, so a failed check counts. The client now forwards these calls; before, `is_relevant` dropped short Bash calls.
+- **Only repo files count.** This session's own plan and scratch files were recorded as edits, by absolute path. So on a stop the client sends the repo root, as found and canonical, and the gate counts only edits under it.
+- **The command named.** First a memory tagged `verify-command` (its first code span). The plan's next step, the stack's default from `build_test_commands`, became the repo's last recorded check: the server has no checkout to detect a stack from. Last comes a plain "run the repo's tests and build".
+- **At most once per turn.** The gate stops on `stop_hook_active` and also on a `verify_nudged` row, because the Codex live check was skipped (the author's call) and Codex's flag hasn't been seen live.
+- **Opt-in.** `--verify-gate` on `connect` and the guest connect. Connecting again without it removes only our Stop handler, and the doctor expects the gate when it is installed. `CLI_PROTOCOL` is 7.
+
+| Check | Evidence |
+| --- | --- |
+| An edit without a check gets one nudge naming the command | `the_verify_gate_turns_a_stop_back_once_after_an_unchecked_edit`, which checks the plain fallback, the repo's last check (`cargo test -p app`) and a tagged memory (`agentops-test-remote --rust`) |
+| An edit then a check gets none | The same test. A failed check counts too (PostToolUseFailure) |
+| A second stop in the same turn is never blocked | The same test: `verify_nudged`, and `stop_hook_active` |
+| The setting is off by default | Not installed without the flag; connecting without it removes only ours (`an_installed_verify_gate_is_expected_not_extra_and_removing_it_keeps_user_stop_hooks`) |
+| One live session recorded | **Met, Claude Code.** `f083b0f` was deployed at 20:08 UTC, with the local CLI rebuilt. The Stop hook was added only to the untracked `settings.local.json`, then restored byte for byte. A headless session (110f8c4c) wrote `.context/h8c-live.txt` and was told to run nothing. Its stop was turned back once ("Stop hook feedback: Files in this repo changed…"). The agent said why the checks didn't apply, and its next stop went through. The server's feed shows one `Write` and one `verify_nudged` row. **Codex: unverified live** |
+| Also tested | Edits outside the repo (a plan file), a turn without edits, and a stop with no root are silent. A Bash-only edit isn't seen (the documented gap). The client forwards a short `cargo test`. Codex's `turn.stop` name reaches the gate. No hook loads the embedding model (`every_store_hook_runs_without_loading_the_embedding_model`) |
+| Shared gates | Rust workspace 1,550 passed, 0 failed. Snapshot v2 at `f083b0f`: 3 identical runs, work 4/20, snippet cases 0/2 with 0/2 false positives, prompt 14/20 (MRR 0.422; p50 94 ms, p95 120 ms). All equal the baseline |
+
+Known gaps:
+- **Bash edits.** Edits made through Bash scripts (sed, codegen) leave no `file_modified` row, so the gate stays silent.
+- **Codex edits.** Codex edits files through `apply_patch`. Whether those become `file_modified` rows is unverified, so on Codex the gate may never fire.
+- **Non-code files.** The live run showed that any file under the repo counts, even a gitignored text file the checks never read (gotcha 673804). The cost is one extra round; a client-side `git check-ignore` filter is the fix if it proves noisy.
+
 ## d. `search_sessions` (2026-12-10, `4738b49`)
 
 `search_sessions` is one read-only MCP tool (Advisor) over a repo's recorded session events: prompts, tool activity, decisions and errors. It is full-text and makes no LLM call. The arguments choose the mode:
