@@ -111,6 +111,14 @@ fn dispatch(event: &str, payload: &Value, agent: &str) -> Result<Option<Value>> 
     if let Some(rel) = touched_rel_path(&payload, Path::new(cwd), repo_path) {
         payload[hooks::REL_PATH_FIELD] = Value::String(rel);
     }
+    // The verify gate counts only edits under the repo (H8c). Edits are
+    // stored by the path the host gave, so both forms are sent: the root
+    // as found and canonical (macOS's /tmp is /private/tmp).
+    if event == "stop" {
+        let canonical = std::fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+        payload[hooks::REPO_ROOT_FIELD] = Value::String(repo_path.display().to_string());
+        payload[hooks::REPO_ROOT_CANONICAL_FIELD] = Value::String(canonical.display().to_string());
+    }
     // An agent that handed itself off through the MCP tool gets what the
     // CLI path leaves: the pending receipt its receiver presents and its
     // cancel reads, and its place on the handed-off list. Parsed here, as

@@ -85,6 +85,8 @@ pub(crate) struct GuestOptions<'a> {
     pub with_hooks: bool,
     pub compress_commands: bool,
     pub no_work_recall: bool,
+    /// The verify gate's Stop hook (H8c).
+    pub verify_gate: bool,
     /// Where the user-level MCP entry goes; the real home outside tests.
     pub home: &'a Path,
 }
@@ -124,6 +126,10 @@ pub(crate) fn connect_guest(path: &Path, server_url: &str, api_key: &str, opts: 
         let hooks = path.join(crate::CODEX_HOOKS_PATH);
         crate::install_codex_hooks_at(&hooks, opts.agents, opts.compress_commands)?;
         writes.in_repo.push(hooks);
+    }
+    if opts.with_hooks {
+        let codex_agents: Vec<String> = opts.agents.iter().filter(|a| *a != "codex" || codex_hooks).cloned().collect();
+        crate::set_verify_gates(&path.join(".claude").join("settings.local.json"), &path.join(crate::CODEX_HOOKS_PATH), &codex_agents, opts.verify_gate)?;
     }
     crate::write_user_level_mcp_entries_in(opts.home, opts.agents, None, Some((server_url, api_key)));
     writes.outside_repo.extend(opts.agents.iter().filter_map(|a| crate::user_level_mcp_config_path_in(opts.home, a)));
@@ -170,7 +176,7 @@ mod tests {
     }
 
     fn opts<'a>(agents: &'a [String], home: &'a Path) -> GuestOptions<'a> {
-        GuestOptions { agents, with_hooks: true, compress_commands: false, no_work_recall: false, home }
+        GuestOptions { agents, with_hooks: true, compress_commands: false, no_work_recall: false, verify_gate: false, home }
     }
 
     #[test]

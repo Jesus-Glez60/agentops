@@ -41,7 +41,7 @@ use crate::budget::{cap, DEFAULT_CHAR_BUDGET};
 
 /// The `--event` names whose handling needs a store. Anything else is
 /// client-only or unknown.
-pub const STORE_EVENTS: &[&str] = &["posttooluse", "posttoolusefailure", "userpromptsubmit", "sessionstart", "pretooluse", "subagentstart"];
+pub const STORE_EVENTS: &[&str] = &["posttooluse", "posttoolusefailure", "userpromptsubmit", "sessionstart", "pretooluse", "subagentstart", "stop"];
 
 /// Host-neutral event names (H3) and the internal names they stand for.
 /// Claude Code's hook names are the internal ones, so they map to
@@ -55,6 +55,7 @@ const NEUTRAL_EVENTS: &[(&str, &str)] = &[
     ("tool.after", "posttooluse"),
     ("tool.failed", "posttoolusefailure"),
     ("session.close", "sessionend"),
+    ("turn.stop", "stop"),
 ];
 
 /// The internal name for a hook event, whether it was given its
@@ -104,6 +105,7 @@ pub fn handle_with_personal(store: &dyn GraphStore, repo: &str, personal: Option
         "sessionstart" => session_start(store, repo, personal, payload),
         "pretooluse" => pre_tool_use(store, repo, payload, command_cues_enabled()),
         "subagentstart" => subagent_start(store, repo, personal, payload, embedder),
+        "stop" => stop(store, repo, payload),
         other => anyhow::bail!("unknown hook event '{other}'"),
     }
 }
@@ -360,6 +362,9 @@ fn classify_post_tool_use(tool_name: &str, tool_input: &Value, rel_path: Option<
             let command = tool_input.get("command").and_then(|v| v.as_str())?;
             if is_git_op(command) {
                 return Some(("git_op", agentops_security::redact(command).text));
+            }
+            if agentops_retrieval::work_recall::is_verify_command(command) {
+                return Some((VERIFY_RAN, agentops_security::redact(command).text));
             }
             agentops_retrieval::work_recall::bash_read_path(command)?;
             Some((FILE_READ, rel_path?.to_string()))
@@ -641,12 +646,90 @@ fn post_tool_use_failure(store: &dyn GraphStore, repo: &str, payload: &Value, em
     let capped = cap(&description, DEFAULT_CHAR_BUDGET, 0);
     let redacted = agentops_security::redact(&capped.text);
     store.record_session_event_in(repo, session_id, &payload.tool_name, &redacted.text, None, "error", agent_id(raw))?;
+    // A failed test run is still a check that ran (H8c): the gate asks
+    // whether the checks ran, not whether they passed.
+    if let Some(command) = (payload.tool_name == "Bash").then(|| raw.get("tool_input").and_then(|i| i.get("command")).and_then(Value::as_str)).flatten() {
+        if agentops_retrieval::work_recall::is_verify_command(command) {
+            store.record_session_event_in(repo, session_id, &payload.tool_name, &agentops_security::redact(command).text, None, VERIFY_RAN, agent_id(raw))?;
+        }
+    }
     // The error is a work cue, unless the user interrupted the call.
     if raw.get("is_interrupt").and_then(|v| v.as_bool()).unwrap_or(false) {
         return Ok(None);
     }
     let injected = work_cue(store, repo, raw, &agentops_retrieval::work_recall::WorkCue::Error { text: redacted.text }, embedder)?;
     Ok(injected.map(|context| hook_output("PostToolUseFailure", Some(&context), None)))
+}
+
+// ---------------------------------------------------------------------
+// Stop: the verify gate (H8c)
+// ---------------------------------------------------------------------
+
+/// `event_kind` of a Bash call that ran the repo's checks (description:
+/// the command), passed or failed: `work_recall::is_verify_command`.
+pub const VERIFY_RAN: &str = "verify_ran";
+/// `event_kind` of a stop the verify gate turned back (description: the
+/// command it named). One per turn at most.
+pub const VERIFY_NUDGED: &str = "verify_nudged";
+/// The payload field `agentops hook-capture` sets on a stop to the repo's
+/// root, so the gate counts only edits inside the repo: a plan file or a
+/// scratch file is recorded as an edit too, by its absolute path.
+pub const REPO_ROOT_FIELD: &str = "agentops_repo_root";
+pub const REPO_ROOT_CANONICAL_FIELD: &str = "agentops_repo_root_canonical";
+/// The tag of a memory that names a repo's check command, in its first
+/// `code span` (or first line).
+pub const VERIFY_COMMAND_TAG: &str = "verify-command";
+
+/// The opt-in verify gate on `Stop` (H8c, `connect --verify-gate`). When
+/// this turn edited a file in the repo and no check ran after the last such
+/// edit, the stop is turned back once with the repo's check command. Never
+/// twice in a turn: the host's `stop_hook_active`, and a `verify_nudged`
+/// row as well, since Codex's flag hasn't been seen live. Silent when the
+/// turn edited nothing, or the client sent no repo root. A turn starts at
+/// its prompt (`user_intent`, or `recall_skipped` for a short one).
+fn stop(store: &dyn GraphStore, repo: &str, payload: &Value) -> Result<Option<Value>> {
+    if payload.get("stop_hook_active").and_then(Value::as_bool) == Some(true) {
+        return Ok(None);
+    }
+    let roots: Vec<String> = [REPO_ROOT_FIELD, REPO_ROOT_CANONICAL_FIELD].iter().filter_map(|f| payload.get(*f).and_then(Value::as_str)).filter(|r| !r.is_empty()).map(|r| format!("{}/", r.trim_end_matches('/'))).collect();
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    let session_id = session_id(payload);
+    let events = store.session_events(repo, session_id)?;
+    let turn_start = events.iter().rposition(|e| e.agent_id.is_none() && (e.event_kind == "user_intent" || e.event_kind == RECALL_SKIPPED)).map_or(0, |i| i + 1);
+    let turn = &events[turn_start..];
+    let Some(last_edit) = turn.iter().rposition(|e| e.event_kind == "file_modified" && roots.iter().any(|r| e.description.starts_with(r.as_str()))) else { return Ok(None) };
+    if turn[last_edit..].iter().any(|e| e.event_kind == VERIFY_RAN) || turn.iter().any(|e| e.event_kind == VERIFY_NUDGED) {
+        return Ok(None);
+    }
+    let command = verify_command(store, repo)?;
+    let reason = match &command {
+        Some(c) => format!("Files in this repo changed after the last check, and no test or build has run since. Run `{c}` (this repo's check command, from AgentOps) and fix what fails before finishing, or say why it doesn't apply."),
+        None => "Files in this repo changed after the last check, and no test or build has run since. Run the repo's tests and build and fix what fails before finishing, or say why it doesn't apply.".to_string(),
+    };
+    store.record_session_event(repo, session_id, "Stop", command.as_deref().unwrap_or("run the checks"), None, VERIFY_NUDGED)?;
+    Ok(Some(serde_json::json!({ "decision": "block", "reason": reason })))
+}
+
+/// The repo's check command: a memory tagged `verify-command` (its first
+/// code span, else its first line), else the last check any session here
+/// ran. Read only when the gate is about to turn a stop back.
+fn verify_command(store: &dyn GraphStore, repo: &str) -> Result<Option<String>> {
+    for kind in [agentops_graph::NodeKind::Decision, agentops_graph::NodeKind::Gotcha, agentops_graph::NodeKind::Note] {
+        for node in store.nodes_by_kind(repo, kind)? {
+            let Some(content) = node.content.as_deref() else { continue };
+            if !node.prominence.recallable() || !agentops_notes::tags_of(content).iter().any(|t| t == VERIFY_COMMAND_TAG) {
+                continue;
+            }
+            let span = content.split('`').nth(1).filter(|s| !s.trim().is_empty() && !s.contains('\n'));
+            let line = content.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("<!--"));
+            if let Some(command) = span.or(line) {
+                return Ok(Some(command.trim().to_string()));
+            }
+        }
+    }
+    Ok(store.session_events_for_repo(repo, Some(VERIFY_RAN))?.pop().map(|e| e.description))
 }
 
 // ---------------------------------------------------------------------
@@ -1505,6 +1588,74 @@ mod tests {
         let events = store.session_events(&repo, "sess-6").unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_kind, "error");
+    }
+
+    /// H8c: the verify gate turns a stop back once when the turn edited a
+    /// file in the repo and no check ran after the last such edit.
+    #[test]
+    fn the_verify_gate_turns_a_stop_back_once_after_an_unchecked_edit() {
+        let (_dir, store, repo) = store();
+        let s = store.as_ref();
+        let prompt = |sid: &str| handle(s, &repo, "userpromptsubmit", &json!({ "prompt": "fix the login bug in the session handler", "session_id": sid })).unwrap();
+        let edit = |sid: &str, path: &str| handle(s, &repo, "posttooluse", &json!({ "tool_name": "Edit", "tool_input": { "file_path": path }, "session_id": sid })).unwrap();
+        let bash = |sid: &str, command: &str| handle(s, &repo, "posttooluse", &json!({ "tool_name": "Bash", "tool_input": { "command": command }, "tool_response": "ok", "session_id": sid })).unwrap();
+        let stop = |sid: &str, extra: Value| {
+            let mut payload = json!({ "session_id": sid, REPO_ROOT_FIELD: "/work/app", REPO_ROOT_CANONICAL_FIELD: "/private/work/app" });
+            payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            handle(s, &repo, "stop", &payload).unwrap()
+        };
+
+        prompt("s1");
+        edit("s1", "/work/app/src/login.rs");
+        let out = stop("s1", json!({})).expect("an unchecked edit is turned back");
+        assert_eq!(out["decision"], "block");
+        assert!(out["reason"].as_str().unwrap().contains("Run the repo's tests and build"), "no command known yet: {out}");
+        assert_eq!(stop("s1", json!({})), None, "never twice in a turn");
+        assert_eq!(stop("s1", json!({ "stop_hook_active": true })), None);
+
+        // Edit then check: nothing. The check is recorded and remembered.
+        prompt("s2");
+        edit("s2", "/work/app/src/login.rs");
+        bash("s2", "cargo test -p app");
+        assert_eq!(stop("s2", json!({})), None);
+        assert!(is_relevant("posttooluse", &json!({ "tool_name": "Bash", "tool_input": { "command": "cargo test" }, "tool_response": "ok" })), "the client forwards a short check");
+
+        // A check, then another edit: the last edit is unchecked; the repo's
+        // last check is the command named.
+        prompt("s3");
+        bash("s3", "cargo test -p app");
+        edit("s3", "/private/work/app/src/db.rs");
+        let out = stop("s3", json!({})).unwrap();
+        assert!(out["reason"].as_str().unwrap().contains("`cargo test -p app`"), "{out}");
+
+        // A failed check still counts.
+        prompt("s4");
+        edit("s4", "/work/app/src/login.rs");
+        handle(s, &repo, "posttoolusefailure", &json!({ "tool_name": "Bash", "tool_input": { "command": "cargo test" }, "error": "1 test failed", "session_id": "s4" })).unwrap();
+        assert_eq!(stop("s4", json!({})), None);
+
+        // Nothing in the repo edited (a plan file, a scratch file), no edit
+        // at all, or no root from the client: silent.
+        prompt("s5");
+        edit("s5", "/Users/me/.claude/plans/plan.md");
+        assert_eq!(stop("s5", json!({})), None);
+        prompt("s6");
+        assert_eq!(stop("s6", json!({})), None);
+        prompt("s7");
+        edit("s7", "/work/app/src/login.rs");
+        assert_eq!(handle(s, &repo, "stop", &json!({ "session_id": "s7" })).unwrap(), None);
+        // A Bash-only edit isn't seen: the documented gap.
+        prompt("s8");
+        bash("s8", "sed -i '' s/a/b/ /work/app/src/login.rs");
+        assert_eq!(stop("s8", json!({})), None);
+
+        // A memory tagged verify-command wins over the last check, and Codex's
+        // neutral event name reaches the same gate.
+        agentops_graph::upsert_node(s, agentops_graph::NewNode { kind: agentops_graph::NodeKind::Decision, repo: repo.clone(), path: Some("vault:checks.md".into()), name: Some("How to run the checks".into()), container: None, start_line: None, end_line: None, content: Some("Run `agentops-test-remote --rust` on the server.\n<!-- agentops:tags verify-command -->".into()) }).unwrap();
+        prompt("s9");
+        edit("s9", "/work/app/src/login.rs");
+        let out = handle(s, &repo, "turn.stop", &json!({ "session_id": "s9", REPO_ROOT_FIELD: "/work/app", "turn_id": "t1" })).unwrap().unwrap();
+        assert!(out["reason"].as_str().unwrap().contains("`agentops-test-remote --rust`"), "{out}");
     }
 
     #[test]

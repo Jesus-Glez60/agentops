@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::{hook_command, CLAUDE_HOOKS, CODEX_HOOKS, CODEX_HOOKS_PATH};
+use crate::{hook_command, CLAUDE_HOOKS, CLAUDE_VERIFY_GATE, CODEX_HOOKS, CODEX_HOOKS_PATH, CODEX_VERIFY_GATE};
 
 /// What is wrong with one event's hook.
 #[derive(Debug, PartialEq)]
@@ -72,6 +72,13 @@ pub(crate) fn check(root: &Value, table: &[(&str, &str, Option<u64>)], codex: bo
         }
     }
     let compress = installed.iter().flat_map(|(_, cmds)| cmds).any(|c| c.contains(" --compress"));
+    // The verify gate is opt-in (H8c): expected when ours is on Stop.
+    let gate = if codex { CODEX_VERIFY_GATE } else { CLAUDE_VERIFY_GATE };
+    let mut table = table.to_vec();
+    if installed.iter().any(|(e, _)| e == gate.0) {
+        table.push(gate);
+    }
+    let table = &table[..];
     for (event, flag, timeout) in table {
         if findings.iter().any(|f| matches!(f, Finding::Legacy { event: e } if e == event)) {
             continue;
@@ -154,10 +161,13 @@ pub(crate) fn hooks(path: &Path) -> Result<()> {
     let mut problems = 0;
     let mut compress = false;
     let mut work_recall_off = false;
+    let mut verify_gate = false;
+    let gate_installed = |root: &Value| root.get("hooks").and_then(|h| h.get("Stop")).is_some_and(|s| s.to_string().contains("agentops hook-capture"));
     match &claude {
         Some((file, root)) => {
             agents.push("claude");
             compress |= root.to_string().contains(" --compress");
+            verify_gate |= gate_installed(root);
             work_recall_off = root.get("env").and_then(|e| e.get(agentops_mcp::hooks::WORK_RECALL_ENV)).and_then(Value::as_str) == Some("off");
             problems += report("claude", file, &check(root, CLAUDE_HOOKS, false));
         }
@@ -167,6 +177,7 @@ pub(crate) fn hooks(path: &Path) -> Result<()> {
         Some(root) => {
             agents.push("codex");
             compress |= root.to_string().contains(" --compress");
+            verify_gate |= gate_installed(root);
             problems += report("codex", &codex_path, &check(root, CODEX_HOOKS, true));
             let config = dirs::home_dir().map(|h| h.join(".codex").join("config.toml"));
             let trust = match config.as_deref().map(std::fs::read_to_string) {
@@ -196,6 +207,9 @@ pub(crate) fn hooks(path: &Path) -> Result<()> {
     }
     if work_recall_off {
         line.push_str(" --no-work-recall");
+    }
+    if verify_gate {
+        line.push_str(" --verify-gate");
     }
     println!("\nTo reinstall them: {line}");
     anyhow::bail!("{problems} hook problem(s) found")
@@ -235,6 +249,25 @@ mod tests {
             assert_eq!(check(&installed(false, compress), CLAUDE_HOOKS, false), vec![], "claude, compress {compress}");
             assert_eq!(check(&installed(true, compress), CODEX_HOOKS, true), vec![], "codex, compress {compress}");
         }
+    }
+
+    #[test]
+    fn an_installed_verify_gate_is_expected_not_extra_and_removing_it_keeps_user_stop_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        crate::install_claude_hooks_at(&file, &["claude".to_string()], false, false).unwrap();
+        let mut root: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        root["hooks"]["Stop"] = json!([{ "hooks": [{ "type": "command", "command": "say done" }] }]);
+        std::fs::write(&file, root.to_string()).unwrap();
+        let codex_file = dir.path().join("hooks.json");
+        crate::set_verify_gates(&file, &codex_file, &["claude".to_string()], true).unwrap();
+        let read = || -> Value { serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap() };
+        assert_eq!(check(&read(), CLAUDE_HOOKS, false), vec![], "{}", read());
+        assert!(!codex_file.exists(), "codex isn't connected");
+        crate::set_verify_gates(&file, &codex_file, &["claude".to_string()], false).unwrap();
+        let stop = read()["hooks"]["Stop"].clone();
+        assert_eq!(stop, json!([{ "hooks": [{ "type": "command", "command": "say done" }] }]), "only ours is removed");
+        assert_eq!(check(&read(), CLAUDE_HOOKS, false), vec![]);
     }
 
     #[test]

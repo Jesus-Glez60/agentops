@@ -650,6 +650,12 @@ enum Command {
         /// no tracked file (see `guest_connect`).
         #[arg(long)]
         full: bool,
+        /// Also install the verify gate (H8c): a Stop hook that, when the
+        /// turn edited files in this repo and no test or build ran after
+        /// the last edit, sends the agent back once with the repo's check
+        /// command. Off by default; connecting again without it removes it.
+        #[arg(long, conflicts_with = "no_hooks")]
+        verify_gate: bool,
     },
     /// Turns Claude Code's own auto-memory (MEMORY.md) off for this repo,
     /// in its untracked `.claude/settings.local.json`, or with --user for
@@ -1124,11 +1130,11 @@ fn main() -> Result<()> {
             }
         },
         Command::Init { yes, path } => init(yes, &path),
-        Command::Connect { path, agents, global, access_mode, yes, remote, api_key, device_login, with_hooks: _, no_hooks, compress_commands, no_work_recall, full } => {
+        Command::Connect { path, agents, global, access_mode, yes, remote, api_key, device_login, with_hooks: _, no_hooks, compress_commands, no_work_recall, full, verify_gate } => {
             if global {
                 connect_global(agents, access_mode, yes, remote, api_key, device_login)
             } else {
-                connect(&path, agents, access_mode, yes, remote, api_key, device_login, !no_hooks, compress_commands, no_work_recall, full)
+                connect(&path, agents, access_mode, yes, remote, api_key, device_login, !no_hooks, compress_commands, no_work_recall, full, verify_gate)
             }
         }
         Command::MemoryOff { path, user } => {
@@ -1646,7 +1652,7 @@ fn select_agents(mut agents: Vec<String>, yes: bool) -> Result<Vec<String>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn connect(path: &Path, agents: Vec<String>, access_mode: AccessModeArg, yes: bool, remote: Option<String>, api_key: Option<String>, device_login: bool, with_hooks: bool, compress_commands: bool, no_work_recall: bool, full: bool) -> Result<()> {
+fn connect(path: &Path, agents: Vec<String>, access_mode: AccessModeArg, yes: bool, remote: Option<String>, api_key: Option<String>, device_login: bool, with_hooks: bool, compress_commands: bool, no_work_recall: bool, full: bool, verify_gate: bool) -> Result<()> {
     // Whether to use local/stdio vs. remote/HTTP is not inferable from
     // anything about this invocation on its own (a solo dev can self-host
     // on their own separate personal server too) -- ask directly rather
@@ -1678,11 +1684,12 @@ fn connect(path: &Path, agents: Vec<String>, access_mode: AccessModeArg, yes: bo
             return Ok(());
         }
         if !full && !guest_connect::is_agentops_checkout(path) {
-            return connect_guest_cmd(path, &server_url, api_key, &agents, yes, device_login, with_hooks, compress_commands, no_work_recall);
+            return connect_guest_cmd(path, &server_url, api_key, &agents, yes, device_login, with_hooks, compress_commands, no_work_recall, verify_gate);
         }
         if with_hooks {
             maybe_install_claude_hooks(path, &agents, compress_commands, no_work_recall)?;
             maybe_install_codex_hooks(path, &agents, compress_commands)?;
+            set_verify_gates(&path.join(".claude").join("settings.json"), &path.join(CODEX_HOOKS_PATH), &agents, verify_gate)?;
         }
         return connect_remote(path, &server_url, api_key, &agents, yes, device_login);
     }
@@ -1723,6 +1730,7 @@ fn connect(path: &Path, agents: Vec<String>, access_mode: AccessModeArg, yes: bo
     if with_hooks {
         maybe_install_claude_hooks(path, &agents, compress_commands, no_work_recall)?;
         maybe_install_codex_hooks(path, &agents, compress_commands)?;
+        set_verify_gates(&path.join(".claude").join("settings.json"), &path.join(CODEX_HOOKS_PATH), &agents, verify_gate)?;
     }
 
     println!("\nConnected: {}", agents.join(", "));
@@ -1801,6 +1809,56 @@ pub(crate) const CODEX_HOOKS: &[(&str, &str, Option<u64>)] = &[
     ("SessionEnd", "session.close", Some(3)),
     ("SubagentStart", "subagentstart", Some(10)),
 ];
+
+/// The verify gate's hook (H8c), installed only with `connect
+/// --verify-gate`: (event, `--event` flag, timeout in seconds) for Claude
+/// Code and for Codex. 10 s, like the prompt hook: a stop must never feel
+/// stuck, and on timeout the agent just stops.
+pub(crate) const CLAUDE_VERIFY_GATE: (&str, &str, Option<u64>) = ("Stop", "stop", Some(10));
+pub(crate) const CODEX_VERIFY_GATE: (&str, &str, Option<u64>) = ("Stop", "turn.stop", Some(10));
+
+/// Installs (`on`) or removes the verify gate in a Claude Code settings
+/// file and a Codex hooks file, for the agents connected. Removing touches
+/// only our Stop handler, and only a file that exists.
+fn set_verify_gates(claude_file: &Path, codex_file: &Path, agents: &[String], on: bool) -> Result<()> {
+    for (agent, file, (event, flag, timeout), codex) in [("claude", claude_file, CLAUDE_VERIFY_GATE, false), ("codex", codex_file, CODEX_VERIFY_GATE, true)] {
+        if !agents.iter().any(|a| a == agent) {
+            continue;
+        }
+        if on {
+            write_claude_hook(file, event, &hook_command(event, flag, codex, false), timeout)?;
+            println!("  {agent}: installed the verify gate (Stop) at {}", file.display());
+        } else if file.exists() {
+            update_settings_json(file, |root| remove_claude_hook(root, event))?;
+        }
+    }
+    Ok(())
+}
+
+/// Drops every AgentOps handler from `event`'s matcher groups, keeping the
+/// user's, and the event itself once it has no group left.
+fn remove_claude_hook(root_obj: &mut serde_json::Map<String, serde_json::Value>, event_name: &str) {
+    let Some(hooks) = root_obj.get_mut("hooks").and_then(|h| h.as_object_mut()) else { return };
+    let ours = |h: &serde_json::Value| h.get("command").and_then(|c| c.as_str()).is_some_and(|c| c.starts_with("agentops hook-capture"));
+    let Some(event) = hooks.get_mut(event_name) else { return };
+    match event {
+        serde_json::Value::Array(groups) => {
+            for group in groups.iter_mut() {
+                if let Some(handlers) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+                    handlers.retain(|h| !ours(h));
+                }
+            }
+            groups.retain(|g| g.get("hooks").and_then(|h| h.as_array()).is_none_or(|h| !h.is_empty()));
+            if groups.is_empty() {
+                hooks.remove(event_name);
+            }
+        }
+        legacy if ours(legacy) => {
+            hooks.remove(event_name);
+        }
+        _ => {}
+    }
+}
 
 /// The command one hook runs. `--compress` is only meaningful for
 /// `--event pretooluse` (see `hook_capture::process_pre_tool_use`), so only
@@ -2327,10 +2385,10 @@ fn resolve_api_key_for_remote(server_url: &str, api_key: Option<String>, yes: bo
 
 /// `connect --remote` in a repo other than AgentOps (see `guest_connect`).
 #[allow(clippy::too_many_arguments)]
-fn connect_guest_cmd(path: &Path, server_url: &str, api_key: Option<String>, agents: &[String], yes: bool, device_login: bool, with_hooks: bool, compress_commands: bool, no_work_recall: bool) -> Result<()> {
+fn connect_guest_cmd(path: &Path, server_url: &str, api_key: Option<String>, agents: &[String], yes: bool, device_login: bool, with_hooks: bool, compress_commands: bool, no_work_recall: bool, verify_gate: bool) -> Result<()> {
     let api_key = resolve_api_key_for_remote(server_url, api_key, yes, device_login)?;
     let home = dirs::home_dir().context("no home directory for the user-level MCP entry")?;
-    let opts = guest_connect::GuestOptions { agents, with_hooks, compress_commands, no_work_recall, home: &home };
+    let opts = guest_connect::GuestOptions { agents, with_hooks, compress_commands, no_work_recall, verify_gate, home: &home };
     let (connection_id, writes) = guest_connect::connect_guest(path, server_url, &api_key, &opts, || resolve_connection_id(path, server_url, &api_key, yes, true), |id| marker_connection_exists(server_url, &api_key, id))?;
     println!("\nConnected to {server_url} (repo: {connection_id}) as a guest: no tracked file was changed.");
     if !writes.excluded.is_empty() {

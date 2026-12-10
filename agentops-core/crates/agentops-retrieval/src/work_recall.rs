@@ -124,7 +124,22 @@ fn command_words(segment: &str) -> Vec<String> {
 /// `nice` and `timeout N` are skipped; `cd`, `echo` and `printf` never
 /// classify, so a command quoted in an echo doesn't either.
 pub fn command_class(command: &str) -> Option<(CommandClass, Vec<String>)> {
-    for segment in command.split("&&").flat_map(|s| s.split("||")).flat_map(|s| s.split(';')).flat_map(|s| s.split('|')) {
+    for lower in command_segments(command) {
+        if let Some(class) = classify_words(&lower) {
+            let program = lower.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string());
+            let sub = lower.iter().skip(1).find(|w| !w.starts_with('-')).cloned();
+            return Some((class, program.into_iter().chain(sub).collect()));
+        }
+    }
+    None
+}
+
+/// The lowercase words of each `&&`, `||`, `;` or `|` segment of
+/// `command`, with leading `VAR=value`, `sudo`, `env`, `nice`, `command`,
+/// `exec` and `timeout N` skipped. `command_class` and `is_verify_command`
+/// read commands the same way.
+fn command_segments(command: &str) -> impl Iterator<Item = Vec<String>> + '_ {
+    command.split("&&").flat_map(|s| s.split("||")).flat_map(|s| s.split(';')).flat_map(|s| s.split('|')).map(|segment| {
         let mut words = command_words(segment.trim());
         loop {
             match words.first().map(String::as_str) {
@@ -140,14 +155,31 @@ pub fn command_class(command: &str) -> Option<(CommandClass, Vec<String>)> {
                 _ => break,
             }
         }
-        let lower: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
-        if let Some(class) = classify_words(&lower) {
-            let program = lower.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string());
-            let sub = lower.iter().skip(1).find(|w| !w.starts_with('-')).cloned();
-            return Some((class, program.into_iter().chain(sub).collect()));
+        words.iter().map(|w| w.to_lowercase()).collect()
+    })
+}
+
+/// Whether any segment of `command` runs a repo's checks: its tests, a
+/// build, a type check or a linter (H8c's verify gate). Not a cue class:
+/// a test run recalls nothing, it only tells the gate the checks ran.
+/// `agentops-test-remote` is this repo's own runner (pin 104418).
+pub fn is_verify_command(command: &str) -> bool {
+    command_segments(command).any(|w| {
+        let program = w.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_default();
+        let first = w.iter().skip(1).find(|a| !a.starts_with('-')).map(String::as_str).unwrap_or("");
+        let second = w.iter().skip(1).filter(|a| !a.starts_with('-')).nth(1).map(String::as_str).unwrap_or("");
+        match program.as_str() {
+            "cargo" => matches!(first, "test" | "build" | "check" | "clippy" | "nextest"),
+            "npm" | "pnpm" | "yarn" | "bun" => matches!(first, "test" | "build" | "lint" | "typecheck" | "check") || (first == "run" && matches!(second, "test" | "build" | "lint" | "typecheck" | "check")),
+            "go" => matches!(first, "test" | "build" | "vet"),
+            "make" | "just" => matches!(first, "test" | "check" | "build" | "lint" | "ci"),
+            "python" | "python3" => w.windows(2).any(|p| p[0] == "-m" && matches!(p[1].as_str(), "pytest" | "unittest")),
+            "pytest" | "tox" | "nox" | "jest" | "vitest" | "mocha" | "tsc" | "eslint" | "ruff" | "mypy" | "rspec" | "phpunit" | "agentops-test-remote" | "agentops-ci" => true,
+            "mvn" | "gradle" | "gradlew" => matches!(first, "test" | "verify" | "build" | "check"),
+            "dotnet" | "swift" => matches!(first, "test" | "build"),
+            _ => false,
         }
-    }
-    None
+    })
 }
 
 fn classify_words(w: &[String]) -> Option<CommandClass> {
@@ -771,5 +803,17 @@ mod tests {
         let got = resolve_cue(&store, "r", &WorkCue::File { path: "src/a.rs".into() }, CueSources::AffectsOnly, None).unwrap();
         assert_eq!(got.iter().map(|c| c.pointer.node_id).collect::<Vec<_>>(), vec![both, one]);
         assert_eq!(got[0].pointer.reason, "affects `f`, `g`");
+    }
+
+    #[test]
+    fn verify_commands_are_test_build_and_lint_runs_in_any_segment() {
+        for c in ["cargo test -p agentops-mcp", "cd crates && cargo clippy --all-targets", "npm run test", "pnpm build", "python3 -m pytest -q", "RUST_LOG=info timeout 600 cargo nextest run", "agentops-test-remote --rust -p agentops-cli", "make test", "go vet ./...", "npx vitest run", "./gradlew build"] {
+            let c = if c == "npx vitest run" { "vitest run" } else { c };
+            assert!(is_verify_command(c), "{c}");
+        }
+        for c in ["cargo run", "cargo fmt", "npm install", "git status", "echo cargo test", "python3 script.py", "ls tests", "cat Makefile"] {
+            assert!(!is_verify_command(c), "{c}");
+        }
+        assert_eq!(command_class("cargo test"), None, "a test run is not a command cue");
     }
 }

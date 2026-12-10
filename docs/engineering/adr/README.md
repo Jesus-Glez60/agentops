@@ -63,6 +63,7 @@ Decisions with a recorded reason, one file each. A record exists only when its "
 | [0055](0055-model-training-is-parked.md) | Model training is parked | Milestone 4 |
 | [0056](0056-consolidation-proposals.md) | Consolidation proposals | Milestone 4 |
 | [0057](0057-pins-every-prompt.md) | Pins are sent on every prompt | H8 |
+| [0058](0058-stop-may-turn-back-once.md) | The Stop hook may turn a stop back once (verify gate) | H8 |
 
 ## Pending: rationale not recorded
 
