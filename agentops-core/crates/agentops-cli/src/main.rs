@@ -430,6 +430,10 @@ enum Command {
         /// cues skip memories scoped to other hosts (milestone 4).
         #[arg(long)]
         client_host: Option<String>,
+        /// The personal repo (e.g. personal--u1) whose snippets the cases
+        /// marked `personal` are scored on; local graph only.
+        #[arg(long)]
+        personal_repo: Option<String>,
     },
     /// Dense-vector search over embedded symbols/gotchas/decisions/notes —
     /// requires having scanned/added notes with --with-embeddings first.
@@ -1015,7 +1019,7 @@ fn main() -> Result<()> {
         Command::Note { path, kind, tags, with_embeddings, title, text } => note(&path, kind, &tags, with_embeddings, &title, &text),
         Command::LinkSimilar { path, prune } => link_similar(&path, prune),
         Command::RecallEval { path, remote, embed, cases, mode, repeat } => recall_eval::run(&path, remote, embed, cases.as_deref(), mode, repeat),
-        Command::WorkRecallEval { path, remote, embed, cases, baseline, repeat, sizing, replay, min_score, sources, sample, client_host } => work_recall_eval::run(&path, work_recall_eval::Options { remote, embed, cases: cases.as_deref(), baseline, repeat, sizing, replay: &replay, min_score, sources: sources.as_deref(), sample, client_host: client_host.as_deref() }),
+        Command::WorkRecallEval { path, remote, embed, cases, baseline, repeat, sizing, replay, min_score, sources, sample, client_host, personal_repo } => work_recall_eval::run(&path, work_recall_eval::Options { remote, embed, cases: cases.as_deref(), baseline, repeat, sizing, replay: &replay, min_score, sources: sources.as_deref(), sample, client_host: client_host.as_deref(), personal_repo: personal_repo.as_deref() }),
         Command::Consolidate { path, session, all, dry_run, generate } => consolidate_cmd::run(&path, session.as_deref(), all, dry_run, &generate),
         Command::Handoff { path, to, session, from, reason, cancel } => handoff_cmd::run(&path, to.as_deref(), session.as_deref(), from.as_deref(), reason.as_deref(), cancel),
         Command::Route { path, task, agent, max_turns, switch_threshold, on_reset, permission_mode, sandbox, codex_model, turn_timeout, max_wait, handoff_at } => {

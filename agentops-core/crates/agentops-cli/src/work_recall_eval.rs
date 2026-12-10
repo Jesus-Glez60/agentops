@@ -265,7 +265,32 @@ fn sizing(path: &Path, root: &Path) -> Result<()> {
 struct Case {
     id: String,
     cue: WorkCue,
+    #[serde(default)]
     targets: Vec<i64>,
+    /// A snippet case (H7b): scored on the file cue's snippet slot, whose
+    /// targets are snippet notes in `--personal-repo`. Local only.
+    #[serde(default)]
+    personal: bool,
+    /// A snippet case that must offer no snippet at all.
+    #[serde(default)]
+    expect_none: bool,
+}
+
+/// One snippet case's outcome: what the slot's matching offered, best first.
+#[derive(Debug, Serialize)]
+struct SnippetResult {
+    case_id: String,
+    matched: Vec<i64>,
+    first_hit_rank: Option<usize>,
+    hit: bool,
+    expect_none: bool,
+    false_positive: bool,
+}
+
+impl SnippetResult {
+    fn ok(&self) -> bool {
+        if self.expect_none { !self.false_positive } else { self.hit }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -682,6 +707,43 @@ pub(crate) struct Options<'a> {
     /// With replay: run as if from this host, so error cues skip memories
     /// scoped to others (milestone 4).
     pub(crate) client_host: Option<&'a str>,
+    /// The personal repo whose snippets the snippet cases are scored on.
+    pub(crate) personal_repo: Option<&'a str>,
+}
+
+/// Scores the snippet cases on the same matching the file cue's snippet
+/// slot runs (`agentops_mcp::snippet::matching`), against the snippets in
+/// `personal`: a target hits at rank 1 (the slot shows one); an
+/// `expect_none` case is a false positive if anything matches.
+fn evaluate_snippets(backend: &Backend, personal: &str, cases: &[&Case]) -> Result<Vec<SnippetResult>> {
+    let Backend::Local { store, repo, .. } = backend else { bail!("snippet cases run on a local graph only") };
+    let snippets = agentops_mcp::snippet::live_snippets(store.as_ref(), personal)?;
+    let mut results = Vec::new();
+    for case in cases {
+        let WorkCue::File { path } = &case.cue else { bail!("snippet case {}: only file cues have a snippet slot", case.id) };
+        if case.expect_none != case.targets.is_empty() {
+            bail!("snippet case {}: give targets, or expect_none with none", case.id);
+        }
+        for &target in &case.targets {
+            anyhow::ensure!(snippets.iter().any(|s| s.id == target), "snippet case {}: {target} isn't a live snippet in {personal}", case.id);
+        }
+        let symbols = store.nodes_in_file(repo, path)?;
+        let tokens = agentops_mcp::snippet::file_tokens(path, symbols.iter().filter(|n| n.kind == agentops_graph::NodeKind::Symbol).filter_map(|n| n.name.as_deref()));
+        let matched: Vec<i64> = agentops_mcp::snippet::matching(&snippets, &tokens).into_iter().map(|(s, _)| s.id).collect();
+        let rank = matched.iter().position(|id| case.targets.contains(id)).map(|i| i + 1);
+        results.push(SnippetResult { case_id: case.id.clone(), first_hit_rank: rank, hit: rank == Some(1), expect_none: case.expect_none, false_positive: case.expect_none && !matched.is_empty(), matched });
+    }
+    Ok(results)
+}
+
+fn render_snippets(results: &[SnippetResult]) -> String {
+    let mut out = format!("\nsnippet cases\n{:<6} {:<8} {:<20} {:<4}\n", "case", "expects", "matched", "ok");
+    for r in results {
+        out.push_str(&format!("{:<6} {:<8} {:<20} {:<4}\n", r.case_id, if r.expect_none { "none" } else { "target" }, format!("{:?}", r.matched), if r.ok() { "yes" } else { "no" }));
+    }
+    let (wanted, none) = results.iter().partition::<Vec<&SnippetResult>, _>(|r| !r.expect_none);
+    out.push_str(&format!("snippet hits {}/{}, false positives {}/{}\n", wanted.iter().filter(|r| r.hit).count(), wanted.len(), none.iter().filter(|r| r.false_positive).count(), none.len()));
+    out
 }
 
 pub(crate) fn run(path: &Path, options: Options) -> Result<()> {
@@ -697,7 +759,10 @@ pub(crate) fn run(path: &Path, options: Options) -> Result<()> {
         return replay(path, &root, options.replay, options.remote, options.min_score, sources, options.sample, options.client_host);
     }
     let cases_file = options.cases.map(Path::to_path_buf).unwrap_or_else(|| path.join(".context").join("work-recall-eval.jsonl"));
-    let cases = read_cases(&cases_file)?;
+    let all = read_cases(&cases_file)?;
+    let (snippet_cases, cases): (Vec<Case>, Vec<Case>) = all.into_iter().partition(|c| c.personal);
+    anyhow::ensure!(snippet_cases.is_empty() || (options.personal_repo.is_some() && !options.remote), "{} snippet case(s) need --personal-repo and a local graph", snippet_cases.len());
+    anyhow::ensure!(!cases.is_empty(), "{} has no repo cases", cases_file.display());
     anyhow::ensure!(!(options.remote && options.embed), "--embed is for a local graph; the server already embeds");
     let backend = if options.remote {
         Backend::Remote(read_remote_marker(path).with_context(|| format!("--remote needs a server connection; {} has no .context/agentops-remote.json", path.display()))?)
@@ -712,12 +777,58 @@ pub(crate) fn run(path: &Path, options: Options) -> Result<()> {
         None => "work-time recall",
     };
     print!("{}", render(&results, &summary, &format!("{label} (sources: {})", options.sources.unwrap_or("all"))));
-    write_result(path, "cases", &json!({ "remote": options.remote, "baseline": options.baseline, "sources": sources, "cases": results, "summary": summary }))
+    let snippet_results = match options.personal_repo {
+        Some(personal) if !snippet_cases.is_empty() => {
+            let results = evaluate_snippets(&backend, personal, &snippet_cases.iter().collect::<Vec<_>>())?;
+            print!("{}", render_snippets(&results));
+            results
+        }
+        _ => Vec::new(),
+    };
+    write_result(path, "cases", &json!({ "remote": options.remote, "baseline": options.baseline, "sources": sources, "cases": results, "summary": summary, "snippet_cases": snippet_results }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snippet_cases_score_the_slots_matching_and_count_false_positives() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = crate::recall_eval::local_backend(dir.path(), false).unwrap();
+        let Backend::Local { store, repo, .. } = &backend else { unreachable!() };
+        let s = agentops_mcp::snippet::Snippet { name: "sql-claim".into(), description: "Claim one queued row".into(), body: "x".into(), files: Vec::new(), lineage: Default::default(), match_words: vec!["claim".into(), "status".into(), "queued".into()] };
+        let id = agentops_graph::upsert_node(store.as_ref(), agentops_graph::NewNode { kind: agentops_graph::NodeKind::Note, repo: "personal--u1".into(), path: Some("vault:sql-claim.md".into()), name: Some(s.title()), container: None, start_line: None, end_line: None, content: Some(s.to_note_body()) }).unwrap();
+        for (path, name) in [("src/jobs.rs", "claim_next_job_status"), ("src/ui.rs", "render_button")] {
+            agentops_graph::upsert_node(store.as_ref(), agentops_graph::NewNode { kind: agentops_graph::NodeKind::Symbol, repo: repo.clone(), path: Some(path.into()), name: Some(name.into()), container: None, start_line: Some(1), end_line: Some(2), content: None }).unwrap();
+        }
+        let case = |line: &str| serde_json::from_str::<Case>(line).unwrap();
+        let cases = [
+            case(&format!(r#"{{"id": "s01", "cue": {{"kind": "file", "path": "src/jobs.rs"}}, "targets": [{id}], "personal": true}}"#)),
+            case(r#"{"id": "n01", "cue": {"kind": "file", "path": "src/ui.rs"}, "personal": true, "expect_none": true}"#),
+            case(r#"{"id": "n02", "cue": {"kind": "file", "path": "src/jobs.rs"}, "personal": true, "expect_none": true}"#),
+        ];
+        let results = evaluate_snippets(&backend, "personal--u1", &cases.iter().collect::<Vec<_>>()).unwrap();
+        let summary: Vec<(&str, bool, bool)> = results.iter().map(|r| (r.case_id.as_str(), r.ok(), r.false_positive)).collect();
+        assert_eq!(summary, vec![("s01", true, false), ("n01", true, false), ("n02", false, true)]);
+        assert!(render_snippets(&results).contains("snippet hits 1/1, false positives 1/2"));
+
+        let bad = case(r#"{"id": "x", "cue": {"kind": "file", "path": "src/ui.rs"}, "personal": true}"#);
+        assert!(format!("{:#}", evaluate_snippets(&backend, "personal--u1", &[&bad]).unwrap_err()).contains("expect_none"));
+        let missing = case(r#"{"id": "y", "cue": {"kind": "file", "path": "src/ui.rs"}, "targets": [999999], "personal": true}"#);
+        assert!(format!("{:#}", evaluate_snippets(&backend, "personal--u1", &[&missing]).unwrap_err()).contains("isn't a live snippet"));
+    }
+
+    #[test]
+    fn snippet_cases_without_a_personal_repo_fail_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".context")).unwrap();
+        let file = dir.path().join(".context").join("work-recall-eval.jsonl");
+        std::fs::write(&file, "{\"id\": \"e1\", \"cue\": {\"kind\": \"error\", \"text\": \"x\"}, \"targets\": [1]}\n{\"id\": \"s1\", \"cue\": {\"kind\": \"file\", \"path\": \"a.rs\"}, \"targets\": [2], \"personal\": true}\n").unwrap();
+        let options = Options { remote: false, embed: false, cases: Some(&file), baseline: None, repeat: 1, sizing: false, replay: &[], min_score: None, sources: None, sample: None, client_host: None, personal_repo: None };
+        let err = run(dir.path(), options).unwrap_err();
+        assert!(format!("{err:#}").contains("need --personal-repo"), "{err:#}");
+    }
 
     #[test]
     fn only_labelled_rows_count_as_labelled() {

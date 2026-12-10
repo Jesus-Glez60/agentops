@@ -6,7 +6,7 @@
 # result.
 #
 #   scripts/eval-snapshot.sh --snapshot FILE --repo-key KEY --cases DIR \
-#       --src DIR --out DIR [--runs 3]
+#       --src DIR --out DIR [--runs 3] [--personal-repo KEY]
 #
 #   --snapshot  pg_dump -Fc of one repo's graph (ids as in production)
 #   --repo-key  the repo key stored in the snapshot (the --path directory is
@@ -14,6 +14,9 @@
 #   --cases     directory holding work-recall-eval.jsonl and recall-eval.jsonl
 #   --src       source tree to build the CLI from (e.g. `git archive` of a commit)
 #   --out       where each run's results go (one directory per run)
+#   --personal-repo  the personal repo (e.g. personal--u1) the snapshot also
+#               holds snippets for; the work eval's snippet cases (H7b) are
+#               scored on it, apart from the repo cases
 #
 # Environment: EVAL_PG_PASSWORD (required) is the scratch database's
 # password. EVAL_PG_IMAGE, EVAL_RUST_IMAGE, EVAL_FASTEMBED_VOLUME and
@@ -31,6 +34,7 @@ while (( $# )); do
     --src) src=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
     --runs) runs=$2; shift 2 ;;
+    --personal-repo) personal_repo=$2; shift 2 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -74,9 +78,10 @@ psql_q -c "create database snap" >/dev/null
 docker exec -i "$pg" pg_restore -U postgres -d snap --no-owner --exit-on-error < "$snapshot"
 
 # 3. The snapshot holds the repo the cases ask about, and every target.
-repos=$(psql_q -d snap -c "select string_agg(distinct repo, ',') from nodes")
-[[ $repos == "$repo_key" ]] || { log "snapshot repos are '$repos', not --repo-key"; exit 1; }
-targets=$(jq -r '.targets[]' "$cases/work-recall-eval.jsonl" "$cases/recall-eval.jsonl" | sort -un | paste -sd, -)
+repos=$(psql_q -d snap -c "select string_agg(distinct repo, ',' order by repo) from nodes")
+expected=$(printf '%s\n' "$repo_key" ${personal_repo:+"$personal_repo"} | sort | paste -sd, -)
+[[ $repos == "$expected" ]] || { log "snapshot repos are '$repos', not '$expected'"; exit 1; }
+targets=$(jq -r '.targets[]?' "$cases/work-recall-eval.jsonl" "$cases/recall-eval.jsonl" | sort -un | paste -sd, -)
 missing=$(psql_q -d snap -c "select string_agg(t::text, ',') from unnest('{$targets}'::bigint[]) t where t not in (select id from nodes)")
 [[ -z $missing ]] || { log "targets missing from the snapshot: $missing"; exit 1; }
 log "snapshot: $(psql_q -d snap -c 'select count(*) from nodes') nodes; all $(tr ',' '\n' <<<"$targets" | wc -l) targets present"
@@ -90,7 +95,7 @@ run_eval() { # db, run dir, eval subcommand
     -e AGENTOPS_DATABASE_URL="postgres://postgres:$EVAL_PG_PASSWORD@$pg:5432/$db" \
     -e FASTEMBED_CACHE_DIR=/fastembed -e HF_HOME=/fastembed/hf \
     -v "$fastembed":/fastembed -v "$target":/target:ro -v "$dir":/run-dir -w "/run-dir/$repo_key" \
-    "$rust_image" /target/release/agentops "$cmd" --path . --embed --repeat 1 \
+    "$rust_image" /target/release/agentops "$cmd" --path . --embed --repeat 1 ${personal_repo:+$( [[ $cmd == work-recall-eval ]] && echo --personal-repo "$personal_repo")} \
     >"$dir/$cmd.out" 2>"$dir/$cmd.err"
   if grep -q "dense recall" "$dir/$cmd.err"; then
     log "run $(basename "$dir"): $cmd fell back to keywords:"; grep "dense recall" "$dir/$cmd.err" >&2; exit 1
@@ -107,12 +112,13 @@ for i in $(seq 1 "$runs"); do
   psql_q -c "drop database run$i" >/dev/null
   # Results are keyed by case; an eval writes one file per run.
   jq -c '[.cases[] | {case_id, first_hit_rank, hit}]' "$dir/$repo_key"/.context/work-recall-eval/cases-*.json >"$dir/work.json"
+  jq -c '[(.snippet_cases // [])[] | {case_id, matched, hit, expect_none, false_positive}]' "$dir/$repo_key"/.context/work-recall-eval/cases-*.json >"$dir/snippets.json"
   jq -c '[.cases[] | {case_id, first_hit_rank, hit_type, deep_rank}]' "$dir/$repo_key"/.context/recall-eval/*.json >"$dir/prompt.json"
 done
 [[ $(date -u +%F) == "$day" ]] || { log "the UTC date changed during the runs; class rules depend on it, so rerun"; exit 1; }
 
 # 5. Every run must agree, case by case.
-for kind in work prompt; do
+for kind in work prompt snippets; do
   for i in $(seq 2 "$runs"); do
     cmp -s "$out/run-1/$kind.json" "$out/run-$i/$kind.json" || { log "$kind eval: run $i differs from run 1"; diff <(jq . "$out/run-1/$kind.json") <(jq . "$out/run-$i/$kind.json") >&2 || true; exit 1; }
   done
@@ -120,4 +126,5 @@ done
 work_hits=$(jq '[.[] | select(.hit)] | length' "$out/run-1/work.json")
 work_total=$(jq 'length' "$out/run-1/work.json")
 prompt_line=$(grep -iE "hit rate|mrr" "$out/run-1/recall-eval.out" | head -2 | paste -sd' ' -)
-echo "snapshot $(sha256sum "$snapshot" | cut -c1-12) · $runs identical runs · work $work_hits/$work_total · prompt: $prompt_line"
+snippet_line=$(jq -r 'if length == 0 then "" else " · snippet cases \([.[] | select(.expect_none | not) | select(.hit)] | length)/\([.[] | select(.expect_none | not)] | length), false positives \([.[] | select(.false_positive)] | length)/\([.[] | select(.expect_none)] | length)" end' "$out/run-1/snippets.json")
+echo "snapshot $(sha256sum "$snapshot" | cut -c1-12) · $runs identical runs · work $work_hits/$work_total$snippet_line · prompt: $prompt_line"
