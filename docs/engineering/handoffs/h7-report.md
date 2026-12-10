@@ -206,3 +206,9 @@ The measurement was a throwaway example built at `0b6260b`, run twice on snapsho
 - Keyword prompt seeds.
 
 **Next idea (not done):** a signal inside the code itself (statement shape, such as an `UPDATE … WHERE status` with a row-count check), or letting the user attach a snippet to files. Either needs its own plan.
+
+### The project type (gotcha 641710), `9bf772c`
+- **Snippet lineage** takes the stack of the nearest directory up from the source file: job-hunter's `backend/src/main.rs` → "Rust".
+- **`review_repo`'s header** lists each top-level subfolder's stack when the root has no manifest: sorted; hidden folders, docs, examples, node_modules, target and vendor skipped.
+- **Unchanged:** `detect_stack` and AGENTS.md generation.
+- **Gates at `9bf772c`:** the full Rust suite (1,527 passed, 0 failed); snapshot v2 with work 4/20 and prompt 14/20, identical to the baseline case by case; snippet cases 0/2 with 0/2 false positives, as at `c5e237b`.
