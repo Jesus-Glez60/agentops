@@ -321,7 +321,7 @@ fn process_pre_tool_use(input: &str, compress: bool, agent: &str) -> Result<Opti
     let payload: PreToolUsePayload = serde_json::from_value(value.clone()).context("parsing PreToolUse payload")?;
     // A user-level hook (`connect --global --compress-commands`) leaves an
     // unconnected folder's commands alone, as `dispatch` does its context.
-    let connected = value.get("cwd").and_then(Value::as_str).is_some_and(|cwd| is_connected(&hook_repo_root(Path::new(cwd), std::env::var("CLAUDE_PROJECT_DIR").ok().as_deref())));
+    let connected = compress && value.get("cwd").and_then(Value::as_str).is_some_and(|cwd| is_connected(&hook_repo_root(Path::new(cwd), std::env::var("CLAUDE_PROJECT_DIR").ok().as_deref())));
     let rewrite = if compress && connected { detect_command_rewrite(&payload.tool_name, &payload.tool_input) } else { None };
     let warning = match dispatch("pretooluse", &value, agent) {
         Ok(output) => output,

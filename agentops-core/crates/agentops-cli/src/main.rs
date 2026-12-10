@@ -2349,10 +2349,11 @@ fn install_global_pack(home: &Path, rendered: &Path, hooks: Option<(bool, bool)>
         println!("  hooks  -> {}: {}", settings.display(), CLAUDE_HOOKS.iter().map(|(name, _, _)| *name).collect::<Vec<_>>().join(", "));
         println!("    They do nothing in a folder that isn't connected to AgentOps.");
     }
-    // `distribute_via_ruler` has already written it (gotcha 689979).
-    println!("  mcp    -> {} (already written)", home.join(".claude.json").display());
+    // `distribute_via_ruler` has already tried to write it (gotcha 689979);
+    // a failed write printed its own WARNING above.
+    println!("  mcp    -> {} (already updated above, unless a WARNING says otherwise)", home.join(".claude.json").display());
     if !confirm("Install these?") {
-        println!("Skills, agents and hooks were not installed; the MCP entry in {} was already updated.", home.join(".claude.json").display());
+        println!("Skills, agents and hooks were not installed; the MCP entry in {} was already updated above, unless a WARNING says otherwise.", home.join(".claude.json").display());
         return Ok(false);
     }
 
