@@ -167,3 +167,13 @@ The council found that the snippet's own vocabulary (claim, queued, status, work
 - The rule is safe: no false positive on the hub or the unrelated file.
 - But it doesn't recall the snippet where it applies. The Done-when row "a file cue in the matching area surfaces the snippet in another repo" is **not met**.
 - Tuning the words or the threshold to make `s01` pass would fit the eval to this case (430970), so it wasn't done.
+
+## 3. H7c: does meaning find the matching files?
+**Frozen before any score (2026-12-10):** `.context/snippet-match-labels.json`, sha256 `263deff2e933e2076eab69f575d52e33330c79577afed5540743a12156783897`.
+- **Snippet:** 641709.
+- **Positives:** agentops-graph-pg `lib.rs`, agentops-graph `sqlite.rs`, agentops-teams `lib.rs`.
+- **Negatives:** every other agentops file with a symbol. Files that call or describe claims, and the trait file, are reported but still count as negatives.
+- **The rule:** every positive above every negative by at least 0.02 cosine; ties fail.
+- **The score:** the BGE cosine between the snippet's description, match words and body (up to "## Variants") and the file's path words plus symbol names, sorted.
+- **What a pass means:** a held-out check with a second snippet, not code. A fail closes H7.
+- **Not measurable:** stored symbol vectors, because nothing writes them to the graph store. Only file names embedded at measure time are scored.
