@@ -210,7 +210,7 @@ Conventions for every doc:
 **Summary:** How AgentOps plugs into coding tools: registration, instructions, hooks and usage tracking. For anyone supporting a new editor or agent.
 
 - `## Supported tools`: Claude Code, Cursor, Codex, Gemini CLI, Windsurf; why Cline, Zed and Copilot are excluded. Source: `connect` in `agentops-cli/src/main.rs`; decisions T1.
-- `## connect`: local vs `--remote`, `--global`, `--device-login`, `--access-mode`, `.context/agentops-remote.json`. Source: `Connect` args in `main.rs`, `connect_global`.
+- `## connect`: local vs `--remote`, `--global` (user-level skills, subagents and hooks; preview then confirm before any write; `--uninstall`), guest connect, `--device-login`, `--access-mode`, `.context/agentops-remote.json`; hooks act only in a connected folder (`hook_capture::is_connected`). Source: `Connect` args in `main.rs`, `connect_global`, `GlobalPack`, `guest_connect.rs`; gotchas 689949, 689979, 695377; decision 689981.
 - `## Ruler and instruction files`: `agentops-ruler-bridge`, prompt pack under `agentops-core/prompts/`, mirrors. Source: that crate; gotchas 54073, 54113, 54118, 54122.
 - `## AGENTS.md generation`: `init_agents_md`, full overwrite, untracked. Source: `agentops-agents-md`, `agentops-mcp/src/init.rs`; gotcha 54112.
 - `## Hooks`: `hook-capture` (PostToolUse), `compress-output` (PreToolUse, PIPESTATUS), schema pitfalls. Source: `agentops-cli/src/hook_capture.rs`, `compress_output.rs`; gotchas 53900, 53971, 53972, 54240.

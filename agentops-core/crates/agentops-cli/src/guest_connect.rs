@@ -124,8 +124,13 @@ pub(crate) fn connect_guest(path: &Path, server_url: &str, api_key: &str, opts: 
     // tracked one is excluded from git like the paths above (H3).
     if codex_hooks {
         let hooks = path.join(crate::CODEX_HOOKS_PATH);
-        crate::install_codex_hooks_at(&hooks, opts.agents, opts.compress_commands)?;
-        writes.in_repo.push(hooks);
+        let codex_home = crate::codex_home(opts.home);
+        if crate::codex_user_hooks_installed(&codex_home) {
+            crate::drop_repo_codex_hooks(&hooks, opts.agents, &codex_home)?;
+        } else {
+            crate::install_codex_hooks_at(&hooks, opts.agents, opts.compress_commands)?;
+            writes.in_repo.push(hooks);
+        }
     }
     if opts.with_hooks {
         let codex_agents: Vec<String> = opts.agents.iter().filter(|a| *a != "codex" || codex_hooks).cloned().collect();

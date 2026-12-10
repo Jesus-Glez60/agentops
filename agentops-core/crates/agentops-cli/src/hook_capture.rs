@@ -237,12 +237,15 @@ pub(crate) fn hook_repo_root(cwd: &Path, project_dir: Option<&str>) -> PathBuf {
     cwd.ancestors().find(|p| p.join(".git").exists()).unwrap_or(cwd).to_path_buf()
 }
 
-/// Whether the repo at `root` is connected to AgentOps: a remote marker, the
-/// shared Postgres store, or a local graph `agentops install` made. Hooks
-/// installed in `~/.claude/settings.json` (`connect --global`) fire in every
-/// folder; anywhere else they do nothing, rather than open a graph there.
+/// Whether the repo at `root` is connected to AgentOps: a remote marker, a
+/// local graph `agentops install` made, or -- with the shared Postgres store
+/// -- a git checkout. Hooks installed in `~/.claude/settings.json`
+/// (`connect --global`) fire in every folder; anywhere else they do
+/// nothing, rather than open a graph there. The Postgres case can't ask the
+/// store which repos it holds on every hook, so it settles for a checkout:
+/// `~`, `/tmp` and other plain folders stay out.
 pub(crate) fn is_connected(root: &Path) -> bool {
-    read_remote_marker(root).is_some() || std::env::var_os("AGENTOPS_DATABASE_URL").is_some() || agentops_mcp::graph_db_path(root).exists()
+    read_remote_marker(root).is_some() || agentops_mcp::graph_db_path(root).exists() || (std::env::var_os("AGENTOPS_DATABASE_URL").is_some() && root.join(".git").exists())
 }
 
 /// `POST {server_url}/repos/{connection_id}/hooks/{event}`, the same Bearer
@@ -500,9 +503,11 @@ mod tests {
         p.to_string()
     }
 
-    /// A repo `agentops install` has run in: its local graph exists.
+    /// A repo `agentops install` has run in: its local graph exists (or,
+    /// with the shared Postgres store, it's a git checkout).
     fn local_repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
         agentops_mcp::open_store(dir.path()).unwrap();
         dir
     }
@@ -511,11 +516,8 @@ mod tests {
     /// marker and no graph gets no context and no `.context/`, from any event.
     #[test]
     fn an_unconnected_folder_is_left_untouched_by_every_hook() {
-        // With the shared Postgres store every folder counts as connected
-        // (a known limit: a shell that exports it gets hooks everywhere).
-        if std::env::var_os("AGENTOPS_DATABASE_URL").is_some() {
-            return;
-        }
+        // Not a git checkout, so unconnected with or without the shared
+        // Postgres store's AGENTOPS_DATABASE_URL.
         let dir = tempfile::tempdir().unwrap();
         assert!(process("userpromptsubmit", false, &payload(dir.path(), json!({ "prompt": "fix the login bug" }))).unwrap().is_none());
         assert!(process("sessionstart", false, &payload(dir.path(), json!({ "source": "startup" }))).unwrap().is_none());
@@ -661,7 +663,7 @@ mod tests {
         let dir = local_repo();
         let sub = dir.path().join("crates").join("cli");
         std::fs::create_dir_all(&sub).unwrap();
-        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
         assert_eq!(hook_repo_root(&sub, None), dir.path(), "nearest ancestor with .git");
         assert_eq!(hook_repo_root(&sub, Some("/elsewhere/root")), Path::new("/elsewhere/root"), "CLAUDE_PROJECT_DIR wins");
         assert_eq!(hook_repo_root(&sub, Some("")), dir.path());
