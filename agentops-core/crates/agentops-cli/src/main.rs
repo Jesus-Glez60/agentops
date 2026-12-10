@@ -2610,14 +2610,18 @@ fn agent_manifest_names(agents_dir: &Path) -> Vec<String> {
     read_agent_manifest(agents_dir).into_iter().map(|e| e.name).collect()
 }
 
-/// `<name>.bak`, or `<name>.bak.N` for the first N that's free: a backup
-/// never overwrites an earlier one.
-fn free_backup_path(dir: &Path, name: &str) -> PathBuf {
-    let first = dir.join(format!("{name}.bak"));
+/// `first` if nothing is there yet, else `nth(n)` for the first n from 1
+/// that's free: a new file or directory never lands on an earlier one.
+pub(crate) fn first_free_path(first: PathBuf, nth: impl Fn(usize) -> PathBuf) -> PathBuf {
     if !first.exists() {
         return first;
     }
-    (1..).map(|n| dir.join(format!("{name}.bak.{n}"))).find(|p| !p.exists()).expect("an unused backup name")
+    (1..).map(nth).find(|p| !p.exists()).expect("an unused path")
+}
+
+/// `<name>.bak`, or `<name>.bak.N` for the first N that's free.
+fn free_backup_path(dir: &Path, name: &str) -> PathBuf {
+    first_free_path(dir.join(format!("{name}.bak")), |n| dir.join(format!("{name}.bak.{n}")))
 }
 
 /// Copies each `*.md` in `rendered_agents_dir` into `global_agents_dir` and

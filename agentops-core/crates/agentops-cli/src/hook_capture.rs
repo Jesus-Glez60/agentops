@@ -239,19 +239,22 @@ pub(crate) fn hook_repo_root(cwd: &Path, project_dir: Option<&str>) -> PathBuf {
 
 /// Whether the repo at `root` is connected to AgentOps: a remote marker, a
 /// local graph `agentops install` made, or -- with the shared Postgres store
-/// -- a git checkout. Hooks installed in `~/.claude/settings.json`
-/// (`connect --global`) fire in every folder; anywhere else they do
-/// nothing, rather than open a graph there. The Postgres case can't ask the
-/// store which repos it holds on every hook, so it settles for a checkout:
-/// `~`, `/tmp` and other plain folders stay out.
+/// -- a git checkout other than the home directory. Hooks installed in
+/// `~/.claude/settings.json` (`connect --global`) fire in every folder;
+/// anywhere else they do nothing, rather than open a graph there. The
+/// Postgres case can't ask the store which repos it holds on every hook, so
+/// it settles for a checkout: `/tmp` and other plain folders stay out, and
+/// so does a home directory kept under git for its dotfiles.
 pub(crate) fn is_connected(root: &Path) -> bool {
-    is_connected_with(root, std::env::var_os("AGENTOPS_DATABASE_URL").is_some())
+    is_connected_with(root, std::env::var_os("AGENTOPS_DATABASE_URL").is_some(), dirs::home_dir().as_deref())
 }
 
-/// `is_connected`, with whether the shared Postgres store is configured
-/// passed in (tests can't set the env var safely while others run).
-fn is_connected_with(root: &Path, shared_store: bool) -> bool {
-    read_remote_marker(root).is_some() || agentops_mcp::graph_db_path(root).exists() || (shared_store && root.join(".git").exists())
+/// `is_connected`, with whether the shared Postgres store is configured and
+/// the home directory passed in (tests can't set the env var safely while
+/// others run).
+fn is_connected_with(root: &Path, shared_store: bool, home: Option<&Path>) -> bool {
+    let is_home = || home.is_some_and(|h| std::fs::canonicalize(h).ok() == std::fs::canonicalize(root).ok());
+    read_remote_marker(root).is_some() || agentops_mcp::graph_db_path(root).exists() || (shared_store && root.join(".git").exists() && !is_home())
 }
 
 /// `POST {server_url}/repos/{connection_id}/hooks/{event}`, the same Bearer
@@ -538,11 +541,12 @@ mod tests {
     #[test]
     fn with_the_shared_store_only_a_git_checkout_counts_as_connected() {
         let plain = tempfile::tempdir().unwrap();
-        assert!(!is_connected_with(plain.path(), true), "~, /tmp: not a checkout");
+        assert!(!is_connected_with(plain.path(), true, None), "/tmp: not a checkout");
         let checkout = tempfile::tempdir().unwrap();
         std::fs::create_dir(checkout.path().join(".git")).unwrap();
-        assert!(is_connected_with(checkout.path(), true));
-        assert!(!is_connected_with(checkout.path(), false), "without the store a checkout alone isn't enough");
+        assert!(is_connected_with(checkout.path(), true, None));
+        assert!(!is_connected_with(checkout.path(), false, None), "without the store a checkout alone isn't enough");
+        assert!(!is_connected_with(checkout.path(), true, Some(checkout.path())), "a home directory under git for its dotfiles");
     }
 
     #[test]

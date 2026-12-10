@@ -861,10 +861,7 @@ pub(crate) fn run(project: &Path, memory_dir: Option<&Path>, apply: bool, report
 
 /// `path`, or `path-2`, `path-3`... if it already exists.
 fn unique_dir(path: &Path) -> PathBuf {
-    if !path.exists() {
-        return path.to_path_buf();
-    }
-    (2..).map(|n| PathBuf::from(format!("{}-{n}", path.display()))).find(|p| !p.exists()).unwrap()
+    crate::first_free_path(path.to_path_buf(), |n| PathBuf::from(format!("{}-{}", path.display(), n + 1)))
 }
 
 #[cfg(test)]
