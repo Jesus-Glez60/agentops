@@ -15,13 +15,14 @@ import { BASE_PATH } from "@/lib/base-path";
 // has `basePath` already stripped, and `NextResponse.redirect(new URL(...))`
 // does NOT re-add it -- a bare `new URL("/login", request.url)` here 307s to
 // the un-prefixed `/login`, which 404s once everything lives under
-// `/suite`. Both the redirect target and the `from` param must be built
-// with BASE_PATH by hand.
+// `/suite`. The redirect target must be built with BASE_PATH by hand. The
+// `from` param must not: the login form hands it to `router.push`, which
+// adds basePath itself (a prefixed `from` landed on `/suite/suite/...`).
 export function proxy(request: NextRequest) {
   const hasSession = request.cookies.has(SESSION_COOKIE);
   if (!hasSession) {
     const loginUrl = new URL(`${BASE_PATH}/login`, request.url);
-    loginUrl.searchParams.set("from", BASE_PATH + request.nextUrl.pathname + request.nextUrl.search);
+    loginUrl.searchParams.set("from", request.nextUrl.pathname + request.nextUrl.search);
     return NextResponse.redirect(loginUrl);
   }
   return NextResponse.next();

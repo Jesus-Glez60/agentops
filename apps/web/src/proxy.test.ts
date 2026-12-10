@@ -23,16 +23,16 @@ describe("proxy", () => {
   // notes (proxy-ts-matcher-must-allowlist-every-pre-auth-route.md /
   // next-js-basepath-doesn-t-cover-raw-fetch-calls...md): `request.nextUrl`
   // has basePath already stripped, and NextResponse.redirect(new URL(...))
-  // does NOT re-add it, so both the redirect target and the `from` param
-  // must be built with BASE_PATH by hand or this silently 404s live while
-  // still passing build/tsc/tests.
+  // does NOT re-add it, so the redirect target must be built with BASE_PATH
+  // by hand or this silently 404s live while still passing build/tsc/tests.
+  // `from` stays app-relative: `router.push` adds basePath to it after login.
   it("redirects to the BASE_PATH-prefixed login page when there's no session cookie", () => {
     const response = proxy(requestTo("/repositories?tab=connect"));
 
     expect(response.status).toBe(307);
     const location = new URL(response.headers.get("location")!);
     expect(location.pathname).toBe(`${BASE_PATH}/login`);
-    expect(location.searchParams.get("from")).toBe(`${BASE_PATH}/repositories?tab=connect`);
+    expect(location.searchParams.get("from")).toBe("/repositories?tab=connect");
   });
 
   it("redirects to the BASE_PATH-prefixed login page for the site root", () => {
@@ -40,6 +40,6 @@ describe("proxy", () => {
 
     const location = new URL(response.headers.get("location")!);
     expect(location.pathname).toBe(`${BASE_PATH}/login`);
-    expect(location.searchParams.get("from")).toBe(`${BASE_PATH}/`);
+    expect(location.searchParams.get("from")).toBe("/");
   });
 });
