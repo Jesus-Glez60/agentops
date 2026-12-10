@@ -86,6 +86,21 @@ Milestone 5 item 2 (`agentops-cli/src/guest_connect.rs`). In any other repo, a c
 
 `AGENTS.md`/`CLAUDE.md`, `.gitignore` and Ruler are never touched. `agentops memory-off` sets `autoMemoryEnabled: false` in `settings.local.json`, or with `--user` in `~/.claude/settings.json`. Settings files that aren't valid JSON are left alone and the command fails, instead of being replaced.
 
+### Checking installed hooks
+
+H8b (`agentops-cli/src/doctor_cmd.rs`). `agentops doctor hooks [--path <repo>]` compares the AgentOps hooks in a repo with what this CLI installs. The tables are `CLAUDE_HOOKS` and `CODEX_HOOKS` in `main.rs`, and `hook_command` builds each command, so `connect` and the doctor can't drift apart.
+- **Where it looks.** Claude Code's `.claude/settings.json`, or `settings.local.json` after a guest connect (whichever holds AgentOps hooks), and Codex's `.codex/hooks.json`.
+- **What it reports, per event:**
+  - **missing:** no AgentOps hook;
+  - **stale:** a different command or timeout, or more than one AgentOps hook;
+  - **extra:** an AgentOps hook on an event this CLI doesn't install;
+  - **old format:** a bare `{"command": ..}` object, which the host never runs (gotcha 54240).
+
+  A user's own hooks are ignored. `--compress` and the work-recall switch are read from the installed files, so a deliberate choice isn't reported as stale.
+- **Codex trust.** Read from `[projects."<path>"].trust_level` in `~/.codex/config.toml`. Whether the hooks were reviewed in Codex's `/hooks` isn't stored in a file, so the doctor says to check it there.
+- **Protocol.** It prints the local `CLI_PROTOCOL`. The server already warns at session start when the CLI is behind it.
+- **It writes nothing.** When something is wrong, it prints the `agentops connect` line that reinstalls the hooks (with `--remote`, `--compress-commands` and `--no-work-recall` as installed) and exits non-zero.
+
 ### connect.sh
 
 `GET /connect.sh` on the server returns a shell script for one-command setup: `curl -fsSL <server>/connect.sh | sh` (`agentops-core/crates/agentops-server/src/connect_sh.rs`).

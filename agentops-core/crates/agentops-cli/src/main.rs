@@ -14,6 +14,7 @@ mod classify_memories;
 mod classify_scope;
 mod compress_output;
 mod consolidate_cmd;
+mod doctor_cmd;
 mod handoff_cmd;
 mod librarian;
 mod import_memory;
@@ -540,6 +541,11 @@ enum Command {
         #[command(subcommand)]
         action: SnippetAction,
     },
+    /// Checks this machine's setup for AgentOps (H8b). Changes nothing.
+    Doctor {
+        #[command(subcommand)]
+        action: DoctorAction,
+    },
     /// Interactive first-run setup wizard for a classic (non-Docker,
     /// non-PM2) terminal deployment — collects the same config a Docker
     /// `.env` or the PM2 `/setup` page would, writes `.env` to the current
@@ -846,6 +852,20 @@ enum UsageAction {
 }
 
 #[derive(Subcommand)]
+enum DoctorAction {
+    /// Compares the AgentOps hooks installed in this repo (Claude Code's
+    /// .claude/settings.json or settings.local.json, Codex's
+    /// .codex/hooks.json) with what this CLI would install, and reports
+    /// missing, stale, extra and old-format hooks, plus whether Codex
+    /// trusts the project. Prints the `agentops connect` line that
+    /// reinstalls them; changes nothing itself.
+    Hooks {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum SnippetAction {
     /// Installs snippet <name> as a Claude Code skill in
     /// ~/.claude/skills/<name>/ (every repo loads it). Shows the skill and
@@ -1081,6 +1101,9 @@ fn main() -> Result<()> {
                 handoff: usage_report::parse_tokens(&handoff_tokens)?,
                 json,
             }),
+        },
+        Command::Doctor { action } => match action {
+            DoctorAction::Hooks { path } => doctor_cmd::hooks(&path),
         },
         Command::Snippet { action } => match action {
             SnippetAction::Install { name, path, yes } => snippet_cmd::install(&path, &name, yes),
@@ -1731,25 +1754,8 @@ fn install_claude_hooks_at(settings_path: &Path, agents: &[String], compress_com
     if !agents.iter().any(|a| a == "claude") {
         return Ok(());
     }
-    // (event, --event flag, timeout in seconds). The prompt hook gets 10 s,
-    // below Claude Code's 30 s default: recall must never make a prompt
-    // feel stuck, and on timeout the prompt still goes through.
-    const HOOKS: &[(&str, &str, Option<u64>)] = &[
-        ("PostToolUse", "posttooluse", None),
-        ("PostToolUseFailure", "posttoolusefailure", None),
-        ("UserPromptSubmit", "userpromptsubmit", Some(10)),
-        ("SessionStart", "sessionstart", None),
-        ("PreToolUse", "pretooluse", None),
-        ("SessionEnd", "sessionend", None),
-        ("SubagentStart", "subagentstart", Some(10)),
-    ];
-    for (event_name, event_flag, timeout) in HOOKS {
-        // `--compress` is only meaningful for `--event pretooluse` (see
-        // `hook_capture::process_pre_tool_use`), but baking it only into
-        // that one command line is simplest and keeps every other event's
-        // command exactly as before -- no shared flag/env var needed.
-        let extra_flag = if compress_commands && *event_name == "PreToolUse" { " --compress" } else { "" };
-        write_claude_hook(settings_path, event_name, &format!("agentops hook-capture --event {event_flag}{extra_flag}"), *timeout)?;
+    for (event_name, event_flag, timeout) in CLAUDE_HOOKS {
+        write_claude_hook(settings_path, event_name, &hook_command(event_name, event_flag, false, compress_commands), *timeout)?;
     }
     set_claude_env(settings_path, agentops_mcp::hooks::WORK_RECALL_ENV, no_work_recall.then_some("off"))?;
     let compress_note = match (compress_commands, no_work_recall) {
@@ -1763,6 +1769,41 @@ fn install_claude_hooks_at(settings_path: &Path, agents: &[String], compress_com
         settings_path.display()
     );
     Ok(())
+}
+
+/// Claude Code's AgentOps hooks: (event, `--event` flag, timeout in
+/// seconds). The prompt hook gets 10 s, below Claude Code's 30 s default:
+/// recall must never make a prompt feel stuck, and on timeout the prompt
+/// still goes through. `agentops doctor hooks` checks installs against it.
+pub(crate) const CLAUDE_HOOKS: &[(&str, &str, Option<u64>)] = &[
+    ("PostToolUse", "posttooluse", None),
+    ("PostToolUseFailure", "posttoolusefailure", None),
+    ("UserPromptSubmit", "userpromptsubmit", Some(10)),
+    ("SessionStart", "sessionstart", None),
+    ("PreToolUse", "pretooluse", None),
+    ("SessionEnd", "sessionend", None),
+    ("SubagentStart", "subagentstart", Some(10)),
+];
+
+/// Codex's AgentOps hooks, as `CLAUDE_HOOKS`. Codex waits up to 600 s by
+/// default; the prompt and subagent hooks get 10 s, as in Claude Code.
+/// SessionEnd defaults to 1 s and allows 3: its work is spawned detached.
+pub(crate) const CODEX_HOOKS: &[(&str, &str, Option<u64>)] = &[
+    ("SessionStart", "session.open", None),
+    ("UserPromptSubmit", "prompt.submit", Some(10)),
+    ("PreToolUse", "tool.before", None),
+    ("PostToolUse", "tool.after", None),
+    ("SessionEnd", "session.close", Some(3)),
+    ("SubagentStart", "subagentstart", Some(10)),
+];
+
+/// The command one hook runs. `--compress` is only meaningful for
+/// `--event pretooluse` (see `hook_capture::process_pre_tool_use`), so only
+/// that command line carries it; every other event's command stays the same.
+pub(crate) fn hook_command(event_name: &str, event_flag: &str, codex: bool, compress_commands: bool) -> String {
+    let agent = if codex { " --agent codex" } else { "" };
+    let compress = if compress_commands && event_name == "PreToolUse" { " --compress" } else { "" };
+    format!("agentops hook-capture --event {event_flag}{agent}{compress}")
 }
 
 /// Where a repo keeps its Codex hooks (H3). Codex loads it only once the
@@ -1783,23 +1824,11 @@ pub(crate) fn install_codex_hooks_at(hooks_path: &Path, agents: &[String], compr
     if !agents.iter().any(|a| a == "codex") {
         return Ok(());
     }
-    // (event, --event flag, timeout in seconds). Codex waits up to 600 s by
-    // default; the prompt and subagent hooks get 10 s, as in Claude Code.
-    // SessionEnd defaults to 1 s and allows 3: its work is spawned detached.
-    const HOOKS: &[(&str, &str, Option<u64>)] = &[
-        ("SessionStart", "session.open", None),
-        ("UserPromptSubmit", "prompt.submit", Some(10)),
-        ("PreToolUse", "tool.before", None),
-        ("PostToolUse", "tool.after", None),
-        ("SessionEnd", "session.close", Some(3)),
-        ("SubagentStart", "subagentstart", Some(10)),
-    ];
     if let Some(parent) = hooks_path.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    for (event_name, event_flag, timeout) in HOOKS {
-        let extra_flag = if compress_commands && *event_name == "PreToolUse" { " --compress" } else { "" };
-        write_claude_hook(hooks_path, event_name, &format!("agentops hook-capture --event {event_flag} --agent codex{extra_flag}"), *timeout)?;
+    for (event_name, event_flag, timeout) in CODEX_HOOKS {
+        write_claude_hook(hooks_path, event_name, &hook_command(event_name, event_flag, true, compress_commands), *timeout)?;
     }
     println!("  codex: installed the agentops hook suite at {} (SessionStart/UserPromptSubmit/PreToolUse/PostToolUse/SessionEnd/SubagentStart). Codex runs a project's hooks only once the project is trusted and the hooks are reviewed in `/hooks`. The hooks reach the server through this repo's `.context/agentops-remote.json`; Codex's MCP entry still needs `AGENTOPS_API_KEY` exported.", hooks_path.display());
     Ok(())
