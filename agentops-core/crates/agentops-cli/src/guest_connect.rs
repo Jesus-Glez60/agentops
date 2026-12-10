@@ -124,11 +124,7 @@ pub(crate) fn connect_guest(path: &Path, server_url: &str, api_key: &str, opts: 
     // tracked one is excluded from git like the paths above (H3).
     if codex_hooks {
         let hooks = path.join(crate::CODEX_HOOKS_PATH);
-        let codex_home = crate::codex_home(opts.home);
-        if crate::codex_user_hooks_installed(&codex_home) {
-            crate::drop_repo_codex_hooks(&hooks, opts.agents, &codex_home)?;
-        } else {
-            crate::install_codex_hooks_at(&hooks, opts.agents, opts.compress_commands)?;
+        if crate::install_repo_codex_hooks(&hooks, opts.agents, opts.compress_commands, opts.home)? {
             writes.in_repo.push(hooks);
         }
     }
@@ -224,6 +220,23 @@ mod tests {
         let exclude = std::fs::read_to_string(dir.path().join(".git").join("info").join("exclude")).unwrap();
         assert_eq!(exclude.lines().filter(|l| *l == ".context/").count(), 1, "{exclude}");
         assert_eq!(status(dir.path()), "");
+    }
+
+    /// With the Codex suite in the user's own hooks.json (`connect --global`),
+    /// a guest connect writes no repo copy: Codex would run both.
+    #[test]
+    fn a_guest_codex_connect_leaves_the_suite_to_the_user_level_file() {
+        if std::env::var_os("CODEX_HOME").is_some() {
+            return;
+        }
+        let dir = repo();
+        let home = tempfile::tempdir().unwrap();
+        let agents = vec!["codex".to_string()];
+        crate::install_codex_hooks_at(&home.path().join(".codex").join("hooks.json"), &agents, false).unwrap();
+        let (_, writes) = connect_guest(dir.path(), "https://srv", "k", &opts(&agents, home.path()), || Ok("conn-1".into()), |_| Ok(true)).unwrap();
+        let repo_hooks = dir.path().join(crate::CODEX_HOOKS_PATH);
+        assert!(!writes.in_repo.contains(&repo_hooks));
+        assert!(!std::fs::read_to_string(&repo_hooks).unwrap_or_default().contains(crate::AGENTOPS_HOOK_COMMAND));
     }
 
     #[test]

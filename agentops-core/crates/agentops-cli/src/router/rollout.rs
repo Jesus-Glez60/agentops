@@ -32,10 +32,7 @@ pub(crate) struct Digest {
 
 /// `$CODEX_HOME/sessions`, else `~/.codex/sessions`.
 pub(crate) fn sessions_root() -> Option<PathBuf> {
-    match std::env::var_os("CODEX_HOME") {
-        Some(home) => Some(PathBuf::from(home).join("sessions")),
-        None => dirs::home_dir().map(|h| h.join(".codex/sessions")),
-    }
+    dirs::home_dir().map(|h| crate::codex_home(&h).join("sessions"))
 }
 
 /// The rollout of `thread_id` under `root` (`YYYY/MM/DD/rollout-…-<thread>.jsonl`).

@@ -38,7 +38,7 @@ impl std::fmt::Display for Finding {
 }
 
 fn is_ours(command: &str) -> bool {
-    command.starts_with("agentops hook-capture")
+    command.starts_with(crate::AGENTOPS_HOOK_COMMAND)
 }
 
 /// One installed AgentOps handler: its command and timeout, shown as the
@@ -145,7 +145,11 @@ pub(crate) fn hooks(path: &Path) -> Result<()> {
     let claude_dir = repo.join(".claude");
     // A guest connect writes the untracked settings.local.json instead
     // (guest_connect); check whichever holds our hooks.
-    let candidates: Vec<PathBuf> = ["settings.json", "settings.local.json"].iter().map(|f| claude_dir.join(f)).collect();
+    // `connect --global` puts the suite in the user's own files instead;
+    // they count here too, after the repo's.
+    let home = dirs::home_dir();
+    let mut candidates: Vec<PathBuf> = ["settings.json", "settings.local.json"].iter().map(|f| claude_dir.join(f)).collect();
+    candidates.extend(home.as_ref().map(|h| h.join(".claude").join("settings.json")));
     let mut claude = None;
     for file in &candidates {
         if let Some(root) = read_json(file)? {
@@ -155,8 +159,20 @@ pub(crate) fn hooks(path: &Path) -> Result<()> {
             }
         }
     }
-    let codex_path = repo.join(CODEX_HOOKS_PATH);
-    let codex = read_json(&codex_path)?.filter(has_ours);
+    let repo_codex_path = repo.join(CODEX_HOOKS_PATH);
+    let repo_codex = read_json(&repo_codex_path)?.filter(has_ours);
+    // With the suite at the user level, a repo's file holds at most the
+    // verify gate (`install_repo_codex_hooks`), so the suite is checked
+    // where it actually is.
+    let user_codex_path = home.as_ref().map(|h| crate::codex_home(h).join("hooks.json"));
+    let user_codex = match &user_codex_path {
+        Some(path) => read_json(path)?.filter(has_ours),
+        None => None,
+    };
+    let (codex_path, codex) = match (user_codex, &user_codex_path) {
+        (Some(root), Some(path)) => (path.clone(), Some(root)),
+        _ => (repo_codex_path.clone(), repo_codex.clone()),
+    };
     let mut agents = Vec::new();
     let mut problems = 0;
     let mut compress = false;
@@ -171,13 +187,13 @@ pub(crate) fn hooks(path: &Path) -> Result<()> {
             work_recall_off = root.get("env").and_then(|e| e.get(agentops_mcp::hooks::WORK_RECALL_ENV)).and_then(Value::as_str) == Some("off");
             problems += report("claude", file, &check(root, CLAUDE_HOOKS, false));
         }
-        None => println!("claude: no AgentOps hooks in {} or settings.local.json", candidates[0].display()),
+        None => println!("claude: no AgentOps hooks in {}, settings.local.json or your user settings", candidates[0].display()),
     }
     match &codex {
         Some(root) => {
             agents.push("codex");
             compress |= root.to_string().contains(" --compress");
-            verify_gate |= gate_installed(root);
+            verify_gate |= gate_installed(root) || repo_codex.as_ref().is_some_and(gate_installed);
             problems += report("codex", &codex_path, &check(root, CODEX_HOOKS, true));
             let config = dirs::home_dir().map(|h| h.join(".codex").join("config.toml"));
             let trust = match config.as_deref().map(std::fs::read_to_string) {
@@ -187,7 +203,7 @@ pub(crate) fn hooks(path: &Path) -> Result<()> {
             println!("  project trust: {trust}");
             println!("  hook review: not readable from a file; check /hooks in Codex");
         }
-        None => println!("codex: no AgentOps hooks in {}", codex_path.display()),
+        None => println!("codex: no AgentOps hooks in {}", repo_codex_path.display()),
     }
     println!("CLI protocol: {} (the server warns at SessionStart when the CLI is behind it)", agentops_mcp::CLI_PROTOCOL);
     if agents.is_empty() {

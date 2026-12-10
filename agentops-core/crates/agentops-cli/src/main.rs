@@ -1141,7 +1141,7 @@ fn main() -> Result<()> {
         Command::Connect { path, agents, global, access_mode, yes, remote, api_key, device_login, with_hooks: _, no_hooks, compress_commands, no_work_recall, full, verify_gate, uninstall } => {
             if uninstall {
                 let home = dirs::home_dir().context("no home directory")?;
-                uninstall_global_pack(&home, &codex_home(&home))
+                uninstall_global_pack(&home, &codex_home(&home), || confirm_or_yes(yes, "Remove these?"))
             } else if global {
                 connect_global(agents, access_mode, yes, remote, api_key, device_login, !no_hooks, compress_commands, no_work_recall)
             } else {
@@ -1854,11 +1854,15 @@ fn set_verify_gates(claude_file: &Path, codex_file: &Path, agents: &[String], on
     Ok(())
 }
 
+/// What every AgentOps hook command starts with (`hook_command`): how a
+/// settings or hooks file's handlers are told apart from the user's own.
+pub(crate) const AGENTOPS_HOOK_COMMAND: &str = "agentops hook-capture";
+
 /// Drops every AgentOps handler from `event`'s matcher groups, keeping the
 /// user's, and the event itself once it has no group left.
 fn remove_claude_hook(root_obj: &mut serde_json::Map<String, serde_json::Value>, event_name: &str) {
     let Some(hooks) = root_obj.get_mut("hooks").and_then(|h| h.as_object_mut()) else { return };
-    let ours = |h: &serde_json::Value| h.get("command").and_then(|c| c.as_str()).is_some_and(|c| c.starts_with("agentops hook-capture"));
+    let ours = |h: &serde_json::Value| h.get("command").and_then(|c| c.as_str()).is_some_and(|c| c.starts_with(AGENTOPS_HOOK_COMMAND));
     let Some(event) = hooks.get_mut(event_name) else { return };
     match event {
         serde_json::Value::Array(groups) => {
@@ -1885,7 +1889,7 @@ fn remove_claude_hook(root_obj: &mut serde_json::Map<String, serde_json::Value>,
 pub(crate) fn hook_command(event_name: &str, event_flag: &str, codex: bool, compress_commands: bool) -> String {
     let agent = if codex { " --agent codex" } else { "" };
     let compress = if compress_commands && event_name == "PreToolUse" { " --compress" } else { "" };
-    format!("agentops hook-capture --event {event_flag}{agent}{compress}")
+    format!("{AGENTOPS_HOOK_COMMAND} --event {event_flag}{agent}{compress}")
 }
 
 /// Where a repo keeps its Codex hooks (H3). Codex loads it only once the
@@ -1893,10 +1897,35 @@ pub(crate) fn hook_command(event_name: &str, event_flag: &str, codex: bool, comp
 pub(crate) const CODEX_HOOKS_PATH: &str = ".codex/hooks.json";
 
 fn maybe_install_codex_hooks(path: &Path, agents: &[String], compress_commands: bool) -> Result<()> {
-    match dirs::home_dir().map(|h| codex_home(&h)).filter(|c| codex_user_hooks_installed(c)) {
-        Some(codex_home) => drop_repo_codex_hooks(&path.join(CODEX_HOOKS_PATH), agents, &codex_home),
-        None => install_codex_hooks_at(&path.join(CODEX_HOOKS_PATH), agents, compress_commands),
+    let home = dirs::home_dir().context("no home directory")?;
+    install_repo_codex_hooks(&path.join(CODEX_HOOKS_PATH), agents, compress_commands, &home).map(|_| ())
+}
+
+/// A repo's Codex hook suite, for `connect` and the guest connect alike:
+/// installed into `hooks_path`, unless `home` has it at the user level
+/// (`connect --global`) -- then a repo copy would make Codex run each hook
+/// twice, so ours is removed from it instead. `true` when it installed.
+pub(crate) fn install_repo_codex_hooks(hooks_path: &Path, agents: &[String], compress_commands: bool, home: &Path) -> Result<bool> {
+    let codex_home = codex_home(home);
+    if codex_user_hooks_installed(&codex_home) {
+        drop_repo_codex_hooks(hooks_path, agents, &codex_home)?;
+        return Ok(false);
     }
+    install_codex_hooks_at(hooks_path, agents, compress_commands)?;
+    Ok(agents.iter().any(|a| a == "codex"))
+}
+
+/// Removes AgentOps's handlers for each of `events` from a Claude Code
+/// settings or Codex hooks file, if it exists; the user's own stay.
+fn remove_agentops_hooks(file: &Path, events: &[(&str, &str, Option<u64>)]) -> Result<()> {
+    if !file.exists() {
+        return Ok(());
+    }
+    update_settings_json(file, |root| {
+        for (event, _, _) in events {
+            remove_claude_hook(root, event);
+        }
+    })
 }
 
 /// With AgentOps's Codex hooks at the user level (`connect --global`), a
@@ -1907,13 +1936,7 @@ pub(crate) fn drop_repo_codex_hooks(hooks_path: &Path, agents: &[String], codex_
     if !agents.iter().any(|a| a == "codex") {
         return Ok(());
     }
-    if hooks_path.exists() {
-        update_settings_json(hooks_path, |root| {
-            for (event, _, _) in CODEX_HOOKS {
-                remove_claude_hook(root, event);
-            }
-        })?;
-    }
+    remove_agentops_hooks(hooks_path, CODEX_HOOKS)?;
     println!("  codex: the hook suite is installed for this user in {}, so {} doesn't get its own copy (Codex would run both).", codex_home.join("hooks.json").display(), hooks_path.display());
     Ok(())
 }
@@ -2310,7 +2333,7 @@ fn connect_global(agents: Vec<String>, access_mode: AccessModeArg, yes: bool, re
     };
 
     let temp = tempfile::tempdir().context("creating a scratch directory to render skills into")?;
-    render_prompt_pack(temp.path(), "", &agents);
+    let rendered = render_prompt_pack(temp.path(), "", &agents);
 
     let home = dirs::home_dir().context("no home directory")?;
     let pack = GlobalPack {
@@ -2321,6 +2344,7 @@ fn connect_global(agents: Vec<String>, access_mode: AccessModeArg, yes: bool, re
         codex: agents.iter().any(|a| a == "codex"),
         hooks: hooks.then_some((compress_commands, no_work_recall)),
     };
+    anyhow::ensure!(rendered || !pack.claude, "the prompt pack couldn't be rendered (see the WARNING above) -- nothing was installed");
     let replaced = pack.preview()?;
     for agent_id in &agents {
         if let Some(loc) = mcp_config_location(agent_id) {
@@ -2330,14 +2354,7 @@ fn connect_global(agents: Vec<String>, access_mode: AccessModeArg, yes: bool, re
     if remote_url.is_some() && api_key.is_none() {
         println!("  (a remote server login mints a personal API key for this device first)");
     }
-    // No terminal (a `!` command in Claude Code, a pipe) can't answer:
-    // say so instead of reading the failed prompt as a "no".
-    let confirmed = yes
-        || dialoguer::Confirm::new().with_prompt("Install these?").default(false).interact().unwrap_or_else(|e| {
-            println!("Couldn't ask ({e}) -- re-run with --yes to install without the prompt.");
-            false
-        });
-    if !confirmed {
+    if !confirm_or_yes(yes, "Install these?") {
         println!("Nothing installed.");
         return Ok(());
     }
@@ -2366,6 +2383,16 @@ fn connect_global(agents: Vec<String>, access_mode: AccessModeArg, yes: bool, re
     Ok(())
 }
 
+/// `yes`, or the person's answer to `prompt` (default No). With no terminal
+/// to ask on (a `!` command in Claude Code, a pipe) it says so instead of
+/// reading the failed prompt as a "no".
+fn confirm_or_yes(yes: bool, prompt: &str) -> bool {
+    yes || dialoguer::Confirm::new().with_prompt(prompt).default(false).interact().unwrap_or_else(|e| {
+        println!("Couldn't ask ({e}) -- re-run with --yes to go ahead without the prompt.");
+        false
+    })
+}
+
 /// Codex's user-level config directory: `$CODEX_HOME`, else `~/.codex`.
 pub(crate) fn codex_home(home: &Path) -> PathBuf {
     std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex"))
@@ -2376,7 +2403,20 @@ pub(crate) fn codex_home(home: &Path) -> PathBuf {
 /// the project file runs twice -- so a repo connect skips its own copy
 /// when this is true.
 pub(crate) fn codex_user_hooks_installed(codex_home: &Path) -> bool {
-    std::fs::read_to_string(codex_home.join("hooks.json")).is_ok_and(|s| s.contains("agentops hook-capture"))
+    std::fs::read_to_string(codex_home.join("hooks.json")).is_ok_and(|s| s.contains(AGENTOPS_HOOK_COMMAND))
+}
+
+/// Errors unless `path` is missing or holds a JSON object -- the check
+/// `update_settings_json` makes, done up front so a preview never promises
+/// hooks that a malformed file would then refuse half-way through.
+fn ensure_settings_writable(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&raw).with_context(|| format!("{} isn't valid JSON -- fix it, or pass --no-hooks; nothing was installed", path.display()))?;
+    anyhow::ensure!(value.is_object(), "{} isn't a JSON object -- fix it, or pass --no-hooks; nothing was installed", path.display());
+    Ok(())
 }
 
 /// The prompt pack `render_prompt_pack` rendered into `rendered`, to be
@@ -2409,15 +2449,24 @@ impl GlobalPack<'_> {
         self.rendered.join(".claude").join("agents")
     }
 
-    /// Prints what `apply` will write and returns the agent files that
+    /// Prints everything `apply` will do and returns the agent files that
     /// exist but aren't AgentOps's: `apply` keeps each as a backup. Writes
-    /// nothing.
+    /// nothing, and fails here rather than in `apply` on a hook file it
+    /// couldn't update.
     fn preview(&self) -> Result<Vec<String>> {
         let names = |dir: &Path| -> Vec<String> {
             let mut names: Vec<String> = std::fs::read_dir(dir).map(|it| it.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
             names.sort();
             names
         };
+        if self.hooks.is_some() {
+            if self.claude {
+                ensure_settings_writable(&self.home.join(".claude").join("settings.json"))?;
+            }
+            if self.codex {
+                ensure_settings_writable(&self.codex_home.join("hooks.json"))?;
+            }
+        }
         let mut replaced = Vec::new();
         println!("\nWill write for every repo on this machine:");
         if self.claude {
@@ -2425,9 +2474,12 @@ impl GlobalPack<'_> {
             let skills = names(&rendered_skills);
             anyhow::ensure!(!skills.is_empty(), "the Ruler render produced no skills in {} -- nothing was installed (see the `ruler apply` output above)", rendered_skills.display());
             let agent_files = names(&self.rendered_agents());
-            let owned = read_agent_manifest(&self.agents_dir());
+            let owned = agent_manifest_names(&self.agents_dir());
             replaced = agent_files.iter().filter(|f| self.agents_dir().join(f).exists() && !owned.contains(*f)).cloned().collect();
             println!("  skills -> {}: {}", self.skills_dir().display(), skills.join(", "));
+            for s in skills.iter().filter(|s| self.skills_dir().join(s).exists() && !self.skills_dir().join(s).join(GLOBAL_SKILL_MARKER).exists()) {
+                println!("    {s} exists and isn't AgentOps's: it will be left as it is (and not installed)");
+            }
             println!("  agents -> {}: {}", self.agents_dir().display(), agent_files.join(", "));
             for f in &replaced {
                 println!("    {f} exists and isn't AgentOps's: it will be kept as {}", free_backup_path(&self.agents_dir(), f).display());
@@ -2435,11 +2487,13 @@ impl GlobalPack<'_> {
             if self.hooks.is_some() {
                 println!("  hooks  -> {}: {}", self.home.join(".claude").join("settings.json").display(), CLAUDE_HOOKS.iter().map(|(name, _, _)| *name).collect::<Vec<_>>().join(", "));
             }
+        } else {
+            println!("  (no skills or agents: Claude Code's ~/.claude/ is the only global location AgentOps knows for them)");
         }
         if self.codex && self.hooks.is_some() {
             println!("  hooks  -> {}: {}", self.codex_home.join("hooks.json").display(), CODEX_HOOKS.iter().map(|(name, _, _)| *name).collect::<Vec<_>>().join(", "));
         }
-        if self.hooks.is_some() {
+        if self.hooks.is_some() && (self.claude || self.codex) {
             println!("    They do nothing in a folder that isn't connected to AgentOps.");
         }
         Ok(replaced)
@@ -2471,51 +2525,89 @@ impl GlobalPack<'_> {
 
 /// `agentops connect --global --uninstall`: removes what `GlobalPack::apply`
 /// installed -- skills carrying `GLOBAL_SKILL_MARKER`, the agents in the
-/// manifest (restoring the backup of a user's own agent it replaced), and
-/// AgentOps's handlers from the user-level Claude Code and Codex hook
-/// files. The user-level MCP entry stays: a repo connected with `--remote`
-/// reaches the server through it.
-fn uninstall_global_pack(home: &Path, codex_home: &Path) -> Result<()> {
+/// manifest (restoring the exact backup it made of a user's own agent),
+/// and AgentOps's handlers from the user-level Claude Code and Codex hook
+/// files -- after listing it and asking `confirm`. The user-level MCP entry
+/// stays: a repo connected with `--remote` reaches the server through it.
+fn uninstall_global_pack(home: &Path, codex_home: &Path, confirm: impl FnOnce() -> bool) -> Result<()> {
     let skills_dir = home.join(".claude").join("skills");
-    let mut skills = 0;
-    for entry in std::fs::read_dir(&skills_dir).into_iter().flatten().flatten() {
-        if entry.path().join(GLOBAL_SKILL_MARKER).exists() {
-            std::fs::remove_dir_all(entry.path()).with_context(|| format!("removing {}", entry.path().display()))?;
-            skills += 1;
-        }
-    }
+    let skills: Vec<PathBuf> = std::fs::read_dir(&skills_dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join(GLOBAL_SKILL_MARKER).exists()).collect();
     let agents_dir = home.join(".claude").join("agents");
     let owned = read_agent_manifest(&agents_dir);
-    for name in &owned {
-        let path = agents_dir.join(name);
+    let hook_files: Vec<(PathBuf, &[(&str, &str, Option<u64>)])> = [(home.join(".claude").join("settings.json"), CLAUDE_HOOKS), (codex_home.join("hooks.json"), CODEX_HOOKS)]
+        .into_iter()
+        .filter(|(f, _)| std::fs::read_to_string(f).is_ok_and(|s| s.contains(AGENTOPS_HOOK_COMMAND)))
+        .collect();
+    if skills.is_empty() && owned.is_empty() && hook_files.is_empty() {
+        println!("Nothing of AgentOps's is installed for this user.");
+        return Ok(());
+    }
+    println!("Will remove:");
+    for s in &skills {
+        println!("  skill  {}", s.display());
+    }
+    for entry in &owned {
+        match entry.backup.as_deref() {
+            Some(backup) => println!("  agent  {} (your previous one comes back from {backup})", agents_dir.join(&entry.name).display()),
+            None => println!("  agent  {}", agents_dir.join(&entry.name).display()),
+        }
+    }
+    for (file, _) in &hook_files {
+        println!("  hooks  AgentOps's entries in {}", file.display());
+    }
+    println!("The MCP entry stays: repos connected with --remote reach the server through it.");
+    if !confirm() {
+        println!("Nothing removed.");
+        return Ok(());
+    }
+    for s in &skills {
+        std::fs::remove_dir_all(s).with_context(|| format!("removing {}", s.display()))?;
+    }
+    for entry in &owned {
+        let path = agents_dir.join(&entry.name);
         if path.exists() {
             std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
         }
-        let backup = agents_dir.join(format!("{name}.bak"));
-        if backup.exists() {
+        if let Some(backup) = entry.backup.as_deref().map(|b| agents_dir.join(b)).filter(|b| b.exists()) {
             std::fs::rename(&backup, &path).with_context(|| format!("restoring {}", backup.display()))?;
-            println!("Restored your previous {name}");
+            println!("Restored your previous {}", entry.name);
         }
     }
     let _ = std::fs::remove_file(agents_dir.join(GLOBAL_AGENT_MANIFEST));
-    for (file, events) in [(home.join(".claude").join("settings.json"), CLAUDE_HOOKS), (codex_home.join("hooks.json"), CODEX_HOOKS)] {
-        if file.exists() {
-            update_settings_json(&file, |root| {
-                for (event, _, _) in events {
-                    remove_claude_hook(root, event);
-                }
-            })?;
-        }
+    for (file, events) in &hook_files {
+        remove_agentops_hooks(file, events)?;
     }
-    println!("Removed {skills} skill(s), {} agent(s) and the AgentOps hooks in {} and {}.", owned.len(), home.join(".claude").join("settings.json").display(), codex_home.join("hooks.json").display());
-    println!("The MCP entry stays: repos connected with --remote reach the server through it.");
+    println!("Removed {} skill(s), {} agent(s) and AgentOps's user-level hooks.", skills.len(), owned.len());
+    if hook_files.iter().any(|(f, _)| f.starts_with(codex_home)) {
+        println!("Repos connected for Codex while these hooks were installed have no hooks of their own: run `agentops connect --agents codex` in each to put them back.");
+    }
     Ok(())
 }
 
-/// Which files in `~/.claude/agents/` AgentOps installed
-/// (`GLOBAL_AGENT_MANIFEST`).
-fn read_agent_manifest(agents_dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(agents_dir.join(GLOBAL_AGENT_MANIFEST)).unwrap_or_default().lines().map(str::to_string).collect()
+/// One line of `GLOBAL_AGENT_MANIFEST`: an agent file AgentOps installed,
+/// and the file it moved the user's own agent of that name to, if any.
+struct AgentManifestEntry {
+    name: String,
+    backup: Option<String>,
+}
+
+/// The agents AgentOps installed in `agents_dir`. A line is `name<TAB>backup`
+/// (backup empty when nothing was replaced). A line without a tab is from
+/// an install that only ever backed up to `<name>.bak`.
+fn read_agent_manifest(agents_dir: &Path) -> Vec<AgentManifestEntry> {
+    std::fs::read_to_string(agents_dir.join(GLOBAL_AGENT_MANIFEST))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|line| match line.split_once('\t') {
+            Some((name, backup)) => AgentManifestEntry { name: name.to_string(), backup: (!backup.is_empty()).then(|| backup.to_string()) },
+            None => AgentManifestEntry { name: line.to_string(), backup: Some(format!("{line}.bak")).filter(|b| agents_dir.join(b).exists()) },
+        })
+        .collect()
+}
+
+fn agent_manifest_names(agents_dir: &Path) -> Vec<String> {
+    read_agent_manifest(agents_dir).into_iter().map(|e| e.name).collect()
 }
 
 /// `<name>.bak`, or `<name>.bak.N` for the first N that's free: a backup
@@ -2529,9 +2621,9 @@ fn free_backup_path(dir: &Path, name: &str) -> PathBuf {
 }
 
 /// Copies each `*.md` in `rendered_agents_dir` into `global_agents_dir` and
-/// records it in the manifest. Each of `replaced` (a user's own agent under
-/// the same name, as `GlobalPack::preview` found) is moved to a free backup
-/// name first, never deleted.
+/// records it, with any backup, in the manifest. Each of `replaced` (a
+/// user's own agent under the same name, as `GlobalPack::preview` found)
+/// is moved to a free backup name first, never deleted.
 fn merge_global_agents(rendered_agents_dir: &Path, global_agents_dir: &Path, replaced: &[String]) -> Result<usize> {
     if !rendered_agents_dir.is_dir() {
         return Ok(0);
@@ -2546,18 +2638,23 @@ fn merge_global_agents(rendered_agents_dir: &Path, global_agents_dir: &Path, rep
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         let dest = global_agents_dir.join(&name);
+        let mut backup = None;
         if replaced.contains(&name) && dest.exists() {
-            let backup = free_backup_path(global_agents_dir, &name);
-            std::fs::rename(&dest, &backup).with_context(|| format!("backing up {} to {}", dest.display(), backup.display()))?;
-            println!("Kept your previous {name} as {}", backup.display());
+            let path = free_backup_path(global_agents_dir, &name);
+            std::fs::rename(&dest, &path).with_context(|| format!("backing up {} to {}", dest.display(), path.display()))?;
+            println!("Kept your previous {name} as {}", path.display());
+            backup = path.file_name().map(|f| f.to_string_lossy().into_owned());
         }
         std::fs::copy(entry.path(), &dest).with_context(|| format!("copying to {}", dest.display()))?;
-        if !owned.contains(&name) {
-            owned.push(name);
+        match owned.iter_mut().find(|e| e.name == name) {
+            // The first backup is the user's own agent; keep pointing at it.
+            Some(existing) => existing.backup = existing.backup.take().or(backup),
+            None => owned.push(AgentManifestEntry { name, backup }),
         }
         count += 1;
     }
-    std::fs::write(global_agents_dir.join(GLOBAL_AGENT_MANIFEST), owned.join("\n") + "\n").context("writing the agent ownership manifest")?;
+    let lines: String = owned.iter().map(|e| format!("{}\t{}\n", e.name, e.backup.as_deref().unwrap_or(""))).collect();
+    std::fs::write(global_agents_dir.join(GLOBAL_AGENT_MANIFEST), lines).context("writing the agent ownership manifest")?;
     Ok(count)
 }
 
@@ -2651,7 +2748,7 @@ fn connect_guest_cmd(path: &Path, server_url: &str, api_key: Option<String>, age
     // A guest connect writes no prompt pack, so the plan flow its hooks
     // inject needs the user-level one.
     let claude = home.join(".claude");
-    let has_global_pack = claude.join("skills").join("plan").join(GLOBAL_SKILL_MARKER).exists() && read_agent_manifest(&claude.join("agents")).iter().any(|a| a == "plan-council-member.md");
+    let has_global_pack = claude.join("skills").join("plan").join(GLOBAL_SKILL_MARKER).exists() && agent_manifest_names(&claude.join("agents")).iter().any(|a| a == "plan-council-member.md");
     if agents.iter().any(|a| a == "claude") && !has_global_pack {
         println!("\nSkills and agents aren't installed for this user, so plan mode's plan/audit-plan flow can't run here — run `agentops connect --global` once.");
     }
@@ -3751,6 +3848,38 @@ mod tests {
         assert!(!std::fs::read_to_string(&repo_hooks).unwrap().contains("agentops hook-capture"), "Codex would run both copies");
     }
 
+    /// A `.bak` that was already there isn't the user's agent: the install
+    /// backed theirs up to `.bak.1`, and uninstall restores that one.
+    #[test]
+    fn uninstall_restores_exactly_the_backup_the_install_made() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join(".claude").join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("vault-archivist.md"), "theirs").unwrap();
+        std::fs::write(agents.join("vault-archivist.md.bak"), "an older file of theirs").unwrap();
+        let codex = home.path().join(".codex");
+        install(&pack(home.path(), &codex, rendered_pack().path(), None));
+        assert_eq!(std::fs::read_to_string(agents.join("vault-archivist.md.bak.1")).unwrap(), "theirs");
+
+        uninstall_global_pack(home.path(), &codex, || true).unwrap();
+        assert_eq!(std::fs::read_to_string(agents.join("vault-archivist.md")).unwrap(), "theirs");
+        assert_eq!(std::fs::read_to_string(agents.join("vault-archivist.md.bak")).unwrap(), "an older file of theirs", "untouched");
+    }
+
+    /// A settings file the hooks can't be merged into stops the install at
+    /// the preview, before anything (the MCP entry included) is written.
+    #[test]
+    fn a_malformed_settings_file_fails_the_preview_not_the_apply() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        std::fs::write(home.path().join(".claude").join("settings.json"), "{ not json").unwrap();
+        let codex = home.path().join(".codex");
+        let rendered = rendered_pack();
+        assert!(pack(home.path(), &codex, rendered.path(), Some((false, false))).preview().is_err());
+        assert!(pack(home.path(), &codex, rendered.path(), None).preview().is_ok(), "--no-hooks doesn't need it");
+        assert!(!home.path().join(".claude").join("skills").exists());
+    }
+
     #[test]
     fn uninstall_removes_only_agentops_files_and_hooks_and_restores_the_users_agent() {
         let home = tempfile::tempdir().unwrap();
@@ -3764,7 +3893,9 @@ mod tests {
         let rendered = rendered_pack();
         install(&GlobalPack { codex: true, ..pack(home.path(), &codex, rendered.path(), Some((false, false))) });
 
-        uninstall_global_pack(home.path(), &codex).unwrap();
+        uninstall_global_pack(home.path(), &codex, || false).unwrap();
+        assert!(claude.join("skills").join("plan").exists(), "declined: nothing removed");
+        uninstall_global_pack(home.path(), &codex, || true).unwrap();
         assert!(!claude.join("skills").join("plan").exists());
         assert!(claude.join("skills").join("mine").exists(), "the user's skill stays");
         assert_eq!(std::fs::read_to_string(claude.join("agents").join("vault-archivist.md")).unwrap(), "theirs", "restored");

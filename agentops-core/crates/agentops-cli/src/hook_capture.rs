@@ -245,7 +245,13 @@ pub(crate) fn hook_repo_root(cwd: &Path, project_dir: Option<&str>) -> PathBuf {
 /// store which repos it holds on every hook, so it settles for a checkout:
 /// `~`, `/tmp` and other plain folders stay out.
 pub(crate) fn is_connected(root: &Path) -> bool {
-    read_remote_marker(root).is_some() || agentops_mcp::graph_db_path(root).exists() || (std::env::var_os("AGENTOPS_DATABASE_URL").is_some() && root.join(".git").exists())
+    is_connected_with(root, std::env::var_os("AGENTOPS_DATABASE_URL").is_some())
+}
+
+/// `is_connected`, with whether the shared Postgres store is configured
+/// passed in (tests can't set the env var safely while others run).
+fn is_connected_with(root: &Path, shared_store: bool) -> bool {
+    read_remote_marker(root).is_some() || agentops_mcp::graph_db_path(root).exists() || (shared_store && root.join(".git").exists())
 }
 
 /// `POST {server_url}/repos/{connection_id}/hooks/{event}`, the same Bearer
@@ -527,6 +533,16 @@ mod tests {
         assert!(process("posttooluse", false, &payload(dir.path(), json!({ "tool_name": "mcp__agentops__hand_off_session", "tool_input": {}, "tool_response": response }))).unwrap().is_none());
         process_session_end(&payload(dir.path(), json!({ "transcript_path": "/nowhere.jsonl", "reason": "other" })), hooks::CLAUDE_CODE_AGENT).unwrap();
         assert!(!dir.path().join(".context").exists());
+    }
+
+    #[test]
+    fn with_the_shared_store_only_a_git_checkout_counts_as_connected() {
+        let plain = tempfile::tempdir().unwrap();
+        assert!(!is_connected_with(plain.path(), true), "~, /tmp: not a checkout");
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::create_dir(checkout.path().join(".git")).unwrap();
+        assert!(is_connected_with(checkout.path(), true));
+        assert!(!is_connected_with(checkout.path(), false), "without the store a checkout alone isn't enough");
     }
 
     #[test]
