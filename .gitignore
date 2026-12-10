@@ -74,6 +74,9 @@ repo-map.md
 /.cursor/mcp.json.bak
 /.codex/
 /.gemini/
+# Ruler's skills output for agents that read `.agents/skills/` (written by
+# a `connect`, not part of its managed block below).
+/.agents/
 .claude/settings.local.json
 
 
