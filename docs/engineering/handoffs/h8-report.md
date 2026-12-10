@@ -141,3 +141,12 @@ What changed, against the plan:
 | Also tested | Work-time recall skips an archived snippet and offers it again after a check (`an_archived_snippet_is_not_offered_until_it_is_used_again`). A check, even a failed one, and an install are recorded (`a_check_and_an_install_are_recorded_as_use`). `snippet_use` round-trips on SQLite and on real Postgres (`snippet_use_stamps_each_kind_and_keeps_the_rest[_on_postgres]`). `migrate-graph` copies it as it was (`migrate_graph_copies_class_scope_claims_proposals_and_verdicts_and_skips_unmapped_ids`). A teammate's install records nothing (the hosted test) |
 | Shared gates | Rust workspace 1,547 passed, 0 failed. Snapshot v2 at `8afdb47`: 3 identical runs, work 4/20, snippet cases 0/2 with 0/2 false positives, prompt 14/20 (MRR 0.422; p50 95 ms, p95 114 ms). All equal the baseline |
 | Known gap | `migrate-graph` re-stamps session events with the migration time, so after a migration a snippet's last follow reads as that day. Save, install and check dates are kept |
+
+## H8 as a whole
+
+| Check | Evidence |
+| --- | --- |
+| Each item's own checks hold, or the item is dropped with a recorded reason | **a:** dropped, ADR 0057. **b, c, d, e:** met, with the exceptions in their tables: b's old-protocol test wasn't built (the server's session-start warning already covers it), and c is unverified live on Codex |
+| Shared gates hold after each item | b: the CLI crate only, 171/0. c, d, e: the whole workspace and 3 identical snapshot runs each, all equal to the H7 baseline (work 4/20, prompt 14/20, MRR 0.422) |
+
+Shipped to production, in order: H8d (`9a4d9c9`, 18:16 UTC), H8e (`b09ce09`, 18:46), H8c (`f083b0f`, 20:08), all on 2026-12-10. H8a and H8b went out with the first push. `CLI_PROTOCOL` went 5 → 7.
