@@ -2293,7 +2293,7 @@ fn connect_global(agents: Vec<String>, access_mode: AccessModeArg, yes: bool, re
         // No terminal (a `!` command in Claude Code, a pipe) can't answer:
         // say so instead of reading the failed prompt as a "no".
         let confirm = |prompt: &str| {
-            yes || dialoguer::Confirm::new().with_prompt(prompt).default(true).interact().unwrap_or_else(|e| {
+            yes || dialoguer::Confirm::new().with_prompt(prompt).default(false).interact().unwrap_or_else(|e| {
                 println!("Couldn't ask ({e}) -- re-run with --yes to install without the prompt.");
                 false
             })
@@ -2349,8 +2349,10 @@ fn install_global_pack(home: &Path, rendered: &Path, hooks: Option<(bool, bool)>
         println!("  hooks  -> {}: {}", settings.display(), CLAUDE_HOOKS.iter().map(|(name, _, _)| *name).collect::<Vec<_>>().join(", "));
         println!("    They do nothing in a folder that isn't connected to AgentOps.");
     }
+    // `distribute_via_ruler` has already written it (gotcha 689979).
+    println!("  mcp    -> {} (already written)", home.join(".claude.json").display());
     if !confirm("Install these?") {
-        println!("Nothing installed.");
+        println!("Skills, agents and hooks were not installed; the MCP entry in {} was already updated.", home.join(".claude.json").display());
         return Ok(false);
     }
 
@@ -2496,9 +2498,10 @@ fn connect_guest_cmd(path: &Path, server_url: &str, api_key: Option<String>, age
     }
     // A guest connect writes no prompt pack, so the plan flow its hooks
     // inject needs the user-level one.
-    let has_global_pack = home.join(".claude").join("skills").join("plan").join(GLOBAL_SKILL_MARKER).exists();
+    let claude = home.join(".claude");
+    let has_global_pack = claude.join("skills").join("plan").join(GLOBAL_SKILL_MARKER).exists() && read_agent_manifest(&claude.join("agents")).iter().any(|a| a == "plan-council-member.md");
     if agents.iter().any(|a| a == "claude") && !has_global_pack {
-        println!("\nSkills and agents aren't installed for this user — run `agentops connect --global` once.");
+        println!("\nSkills and agents aren't installed for this user, so plan mode's plan/audit-plan flow can't run here — run `agentops connect --global` once.");
     }
     Ok(())
 }

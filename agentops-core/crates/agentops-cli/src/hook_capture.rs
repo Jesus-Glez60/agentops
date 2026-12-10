@@ -319,7 +319,10 @@ struct PreToolUsePayload {
 fn process_pre_tool_use(input: &str, compress: bool, agent: &str) -> Result<Option<Value>> {
     let value: Value = serde_json::from_str(input).context("parsing PreToolUse payload")?;
     let payload: PreToolUsePayload = serde_json::from_value(value.clone()).context("parsing PreToolUse payload")?;
-    let rewrite = if compress { detect_command_rewrite(&payload.tool_name, &payload.tool_input) } else { None };
+    // A user-level hook (`connect --global --compress-commands`) leaves an
+    // unconnected folder's commands alone, as `dispatch` does its context.
+    let connected = value.get("cwd").and_then(Value::as_str).is_some_and(|cwd| is_connected(&hook_repo_root(Path::new(cwd), std::env::var("CLAUDE_PROJECT_DIR").ok().as_deref())));
+    let rewrite = if compress && connected { detect_command_rewrite(&payload.tool_name, &payload.tool_input) } else { None };
     let warning = match dispatch("pretooluse", &value, agent) {
         Ok(output) => output,
         Err(e) => {
@@ -508,6 +511,8 @@ mod tests {
     /// marker and no graph gets no context and no `.context/`, from any event.
     #[test]
     fn an_unconnected_folder_is_left_untouched_by_every_hook() {
+        // With the shared Postgres store every folder counts as connected
+        // (a known limit: a shell that exports it gets hooks everywhere).
         if std::env::var_os("AGENTOPS_DATABASE_URL").is_some() {
             return;
         }
@@ -515,6 +520,7 @@ mod tests {
         assert!(process("userpromptsubmit", false, &payload(dir.path(), json!({ "prompt": "fix the login bug" }))).unwrap().is_none());
         assert!(process("sessionstart", false, &payload(dir.path(), json!({ "source": "startup" }))).unwrap().is_none());
         assert!(process("pretooluse", false, &payload(dir.path(), json!({ "tool_name": "Edit", "tool_input": { "file_path": "a.rs" } }))).unwrap().is_none());
+        assert!(process("pretooluse", true, &payload(dir.path(), json!({ "tool_name": "Bash", "tool_input": { "command": "cargo test" } }))).unwrap().is_none(), "no compression rewrite either");
         let response = json!([{ "type": "text", "text": "{\"receipt_id\": 7, \"truncated" }]);
         assert!(process("posttooluse", false, &payload(dir.path(), json!({ "tool_name": "mcp__agentops__hand_off_session", "tool_input": {}, "tool_response": response }))).unwrap().is_none());
         process_session_end(&payload(dir.path(), json!({ "transcript_path": "/nowhere.jsonl", "reason": "other" })), hooks::CLAUDE_CODE_AGENT).unwrap();
@@ -839,7 +845,7 @@ mod tests {
 
     #[test]
     fn pre_tool_use_rewrites_a_test_command_only_when_compress_is_enabled() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = local_repo();
         let path = dir.path().to_string_lossy().to_string();
         let payload = serde_json::json!({ "tool_name": "Bash", "tool_input": {"command": "cargo test"}, "session_id": "sess-12", "cwd": path }).to_string();
 
