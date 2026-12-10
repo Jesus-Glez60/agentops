@@ -106,6 +106,9 @@ fn dispatch(event: &str, payload: &Value, agent: &str) -> Result<Option<Value>> 
     };
     let root = hook_repo_root(Path::new(cwd), std::env::var("CLAUDE_PROJECT_DIR").ok().as_deref());
     let repo_path = root.as_path();
+    if !is_connected(repo_path) {
+        return Ok(None);
+    }
     let mut payload = payload.clone();
     // Worked out here because the server never sees the repo root.
     if let Some(rel) = touched_rel_path(&payload, Path::new(cwd), repo_path) {
@@ -232,6 +235,14 @@ pub(crate) fn hook_repo_root(cwd: &Path, project_dir: Option<&str>) -> PathBuf {
         return PathBuf::from(dir);
     }
     cwd.ancestors().find(|p| p.join(".git").exists()).unwrap_or(cwd).to_path_buf()
+}
+
+/// Whether the repo at `root` is connected to AgentOps: a remote marker, the
+/// shared Postgres store, or a local graph `agentops install` made. Hooks
+/// installed in `~/.claude/settings.json` (`connect --global`) fire in every
+/// folder; anywhere else they do nothing, rather than open a graph there.
+pub(crate) fn is_connected(root: &Path) -> bool {
+    read_remote_marker(root).is_some() || std::env::var_os("AGENTOPS_DATABASE_URL").is_some() || agentops_mcp::graph_db_path(root).exists()
 }
 
 /// `POST {server_url}/repos/{connection_id}/hooks/{event}`, the same Bearer
@@ -438,6 +449,9 @@ struct SessionEndPayload {
 fn process_session_end(input: &str, agent: &str) -> Result<()> {
     let payload: SessionEndPayload = serde_json::from_str(input).context("parsing SessionEnd payload")?;
     let cwd = hook_repo_root(Path::new(payload.cwd.as_deref().unwrap_or(".")), std::env::var("CLAUDE_PROJECT_DIR").ok().as_deref());
+    if !is_connected(&cwd) {
+        return Ok(());
+    }
     let context_dir = cwd.join(".context");
     std::fs::create_dir_all(&context_dir)?;
     if agent != hooks::CODEX_AGENT {
@@ -483,9 +497,33 @@ mod tests {
         p.to_string()
     }
 
+    /// A repo `agentops install` has run in: its local graph exists.
+    fn local_repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        agentops_mcp::open_store(dir.path()).unwrap();
+        dir
+    }
+
+    /// Hooks from `~/.claude/settings.json` fire in every folder: one with no
+    /// marker and no graph gets no context and no `.context/`, from any event.
+    #[test]
+    fn an_unconnected_folder_is_left_untouched_by_every_hook() {
+        if std::env::var_os("AGENTOPS_DATABASE_URL").is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert!(process("userpromptsubmit", false, &payload(dir.path(), json!({ "prompt": "fix the login bug" }))).unwrap().is_none());
+        assert!(process("sessionstart", false, &payload(dir.path(), json!({ "source": "startup" }))).unwrap().is_none());
+        assert!(process("pretooluse", false, &payload(dir.path(), json!({ "tool_name": "Edit", "tool_input": { "file_path": "a.rs" } }))).unwrap().is_none());
+        let response = json!([{ "type": "text", "text": "{\"receipt_id\": 7, \"truncated" }]);
+        assert!(process("posttooluse", false, &payload(dir.path(), json!({ "tool_name": "mcp__agentops__hand_off_session", "tool_input": {}, "tool_response": response }))).unwrap().is_none());
+        process_session_end(&payload(dir.path(), json!({ "transcript_path": "/nowhere.jsonl", "reason": "other" })), hooks::CLAUDE_CODE_AGENT).unwrap();
+        assert!(!dir.path().join(".context").exists());
+    }
+
     #[test]
     fn a_handed_off_sessions_ordinary_edit_reaches_the_server_and_is_denied() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = local_repo();
         process("userpromptsubmit", false, &payload(dir.path(), json!({ "prompt": "migrate the ledger to Postgres" }))).unwrap();
         let edit = |session: &str| payload(dir.path(), json!({ "session_id": session, "tool_name": "Edit", "tool_input": { "file_path": "src/a.rs", "old_string": "a", "new_string": "b" } }));
         assert!(process("pretooluse", false, &edit("sess-1")).unwrap().is_none(), "before the handoff an edit passes untouched");
@@ -507,7 +545,7 @@ mod tests {
     /// so: a session listed without its receipt couldn't be cancelled.
     #[test]
     fn an_unreadable_hand_off_reply_keeps_nothing_and_warns() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = local_repo();
         let response = json!([{ "type": "text", "text": "{\"receipt_id\": 7, \"truncated" }]);
         let warned = process("posttooluse", false, &payload(dir.path(), json!({ "tool_name": "mcp__agentops__hand_off_session", "tool_input": {}, "tool_response": response }))).unwrap().unwrap();
         assert!(warned["systemMessage"].as_str().is_some_and(|m| m.contains("couldn't read the hand_off_session reply") && m.contains("sess-1")), "{warned}");
@@ -521,7 +559,7 @@ mod tests {
     /// overwrite that receipt.
     #[test]
     fn a_session_handed_off_by_the_mcp_tool_is_listed_denied_and_its_receipt_taken_here() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = local_repo();
         process("userpromptsubmit", false, &payload(dir.path(), json!({ "prompt": "migrate the ledger to Postgres" }))).unwrap();
         let store = agentops_mcp::open_store(dir.path()).unwrap();
         let done = agentops_mcp::handoff::hand_off(store.as_ref(), &agentops_mcp::repo_name(dir.path()), "sess-1", "claude-code", "codex", None, None).unwrap();
@@ -556,7 +594,7 @@ mod tests {
 
     #[test]
     fn a_pending_receipt_is_taken_only_by_the_agent_it_names_and_then_removed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = local_repo();
         process("userpromptsubmit", false, &payload(dir.path(), json!({ "prompt": "migrate the ledger to Postgres" }))).unwrap();
         crate::handoff_cmd::run(dir.path(), Some("codex"), None, None, None, false).unwrap();
         let pending = crate::handoff_cmd::read_pending(dir.path()).unwrap();
@@ -580,7 +618,7 @@ mod tests {
 
     #[test]
     fn a_local_repo_records_through_the_shared_hooks_module() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = local_repo();
         process("userpromptsubmit", false, &payload(dir.path(), json!({ "prompt": "fix the login bug" }))).unwrap();
         let store = agentops_mcp::open_store(dir.path()).unwrap();
         let events = store.session_events(&agentops_mcp::repo_name(dir.path()), "sess-1").unwrap();
@@ -590,7 +628,7 @@ mod tests {
 
     #[test]
     fn a_codex_session_end_skips_the_claude_transcript_usage_sync() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = local_repo();
         // No transcript and no session: a Claude Code end would fail here,
         // and nothing is spawned either way.
         let input = json!({ "cwd": dir.path().to_string_lossy(), "hook_event_name": "SessionEnd", "reason": "other" }).to_string();
@@ -601,7 +639,7 @@ mod tests {
 
     #[test]
     fn a_host_neutral_event_name_runs_its_claude_code_handler() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = local_repo();
         process("prompt.submit", false, &payload(dir.path(), json!({ "prompt": "fix the login bug" }))).unwrap();
         let store = agentops_mcp::open_store(dir.path()).unwrap();
         let events = store.session_events(&agentops_mcp::repo_name(dir.path()), "sess-1").unwrap();
@@ -614,7 +652,7 @@ mod tests {
 
     #[test]
     fn a_hook_from_a_subdirectory_belongs_to_the_session_root_not_the_shells_cwd() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = local_repo();
         let sub = dir.path().join("crates").join("cli");
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();
@@ -649,7 +687,7 @@ mod tests {
 
     #[test]
     fn a_local_read_is_recorded_by_its_repo_relative_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = local_repo();
         std::fs::write(dir.path().join("a.rs"), "fn a() {}").unwrap();
         let path = dir.path().join("a.rs").to_string_lossy().into_owned();
         process("posttooluse", false, &payload(dir.path(), json!({ "tool_name": "Read", "tool_input": {"file_path": path}, "tool_response": "fn a() {}" }))).unwrap();

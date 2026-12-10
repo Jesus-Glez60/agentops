@@ -573,8 +573,11 @@ enum Command {
         /// skips the interactive multi-select prompt.
         #[arg(short = 'a', long, value_delimiter = ',')]
         agents: Vec<String>,
-        /// Install skills + register the MCP server globally (user-level,
-        /// e.g. ~/.claude/skills/) instead of into --path. No repo gets
+        /// Install skills, subagents and the hook suite + register the MCP
+        /// server globally (user-level: ~/.claude/skills/, ~/.claude/agents/,
+        /// ~/.claude/settings.json) instead of into --path, so every repo
+        /// gets them. The hooks do nothing in a folder that isn't connected
+        /// (no remote marker, no local graph). No repo gets
         /// scanned or registered by this alone -- do that afterward,
         /// per-project, via register_repo/scan_repo (an agent can do this
         /// itself once skills/MCP are available everywhere). --path is
@@ -1132,7 +1135,7 @@ fn main() -> Result<()> {
         Command::Init { yes, path } => init(yes, &path),
         Command::Connect { path, agents, global, access_mode, yes, remote, api_key, device_login, with_hooks: _, no_hooks, compress_commands, no_work_recall, full, verify_gate } => {
             if global {
-                connect_global(agents, access_mode, yes, remote, api_key, device_login)
+                connect_global(agents, access_mode, yes, remote, api_key, device_login, !no_hooks, compress_commands, no_work_recall)
             } else {
                 connect(&path, agents, access_mode, yes, remote, api_key, device_login, !no_hooks, compress_commands, no_work_recall, full, verify_gate)
             }
@@ -2222,9 +2225,10 @@ fn device_flow_login(server_url: &str) -> Result<String> {
 /// AgentOps's own.
 const GLOBAL_SKILL_MARKER: &str = ".agentops-managed";
 
-/// `agentops connect --global` -- installs skills and registers the MCP
-/// server at the user level (e.g. `~/.claude/skills/`, `~/.claude.json`'s
-/// top-level `mcpServers`) instead of into a specific `--path`. No repo
+/// `agentops connect --global` -- installs skills, subagents and hooks and
+/// registers the MCP server at the user level (`install_global_pack`,
+/// `~/.claude.json`'s top-level `mcpServers`) instead of into a specific
+/// `--path`. No repo
 /// gets scanned or registered by this alone; that's a separate, per-project
 /// step (`register_repo`/`scan_repo`, which an agent can now do itself from
 /// any directory once this has run once).
@@ -2240,7 +2244,8 @@ const GLOBAL_SKILL_MARKER: &str = ".agentops-managed";
 /// sequencing), purely so `distribute_via_ruler`'s internal
 /// `write_user_level_mcp_entries` call picks the remote entry instead of
 /// the local/stdio one -- the tempdir itself is discarded right after.
-fn connect_global(agents: Vec<String>, access_mode: AccessModeArg, yes: bool, remote: Option<String>, api_key: Option<String>, device_login: bool) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn connect_global(agents: Vec<String>, access_mode: AccessModeArg, yes: bool, remote: Option<String>, api_key: Option<String>, device_login: bool, hooks: bool, compress_commands: bool, no_work_recall: bool) -> Result<()> {
     let agents = select_agents(agents, yes)?;
     if agents.is_empty() {
         println!("No agents selected — nothing to do.");
@@ -2283,21 +2288,20 @@ fn connect_global(agents: Vec<String>, access_mode: AccessModeArg, yes: bool, re
         distribute_via_ruler(temp.path(), "", &agents, access_mode_str);
     }
 
-    let mut merged_any = false;
     if agents.iter().any(|a| a == "claude") {
-        if let Some(home) = dirs::home_dir() {
-            let rendered_skills_dir = temp.path().join(".claude").join("skills");
-            let global_skills_dir = home.join(".claude").join("skills");
-            match merge_global_skills(&rendered_skills_dir, &global_skills_dir) {
-                Ok(count) => {
-                    println!("Merged {count} skill(s) into {}", global_skills_dir.display());
-                    merged_any = true;
-                }
-                Err(e) => println!("WARNING: failed to merge skills into {}: {e}", global_skills_dir.display()),
-            }
+        let home = dirs::home_dir().context("no home directory")?;
+        // No terminal (a `!` command in Claude Code, a pipe) can't answer:
+        // say so instead of reading the failed prompt as a "no".
+        let confirm = |prompt: &str| {
+            yes || dialoguer::Confirm::new().with_prompt(prompt).default(true).interact().unwrap_or_else(|e| {
+                println!("Couldn't ask ({e}) -- re-run with --yes to install without the prompt.");
+                false
+            })
+        };
+        if !install_global_pack(&home, temp.path(), hooks.then_some((compress_commands, no_work_recall)), confirm)? {
+            return Ok(());
         }
-    }
-    if !merged_any {
+    } else {
         println!("No global skills directory known for any of: {} (Claude Code's ~/.claude/skills/ is the only one confirmed so far).", agents.join(", "));
     }
 
@@ -2311,6 +2315,96 @@ fn connect_global(agents: Vec<String>, access_mode: AccessModeArg, yes: bool, re
     println!("\nNo repo has been scanned or registered yet -- from any directory, ask an agent to register_repo/scan_repo (or create a new project and do the same) once it's connected.");
 
     Ok(())
+}
+
+/// Installs the prompt pack `distribute_via_ruler` rendered into `rendered`
+/// for Claude Code at the user level under `home`: skills, the subagents
+/// the skills spawn (`plan-council-*`, `vault-archivist`, ...), and, when
+/// `hooks` is `Some((compress_commands, no_work_recall))`, the hook suite in
+/// `~/.claude/settings.json`. A guest connect writes no pack into its repo,
+/// so without this the plan flow its hooks inject names skills and agents
+/// that aren't there. Prints what it will write, then asks `confirm`;
+/// `false` when that was declined and nothing was written.
+fn install_global_pack(home: &Path, rendered: &Path, hooks: Option<(bool, bool)>, confirm: impl Fn(&str) -> bool) -> Result<bool> {
+    let rendered_skills = rendered.join(".claude").join("skills");
+    let rendered_agents = rendered.join(".claude").join("agents");
+    let names = |dir: &Path| -> Vec<String> { std::fs::read_dir(dir).map(|it| it.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default() };
+    let (mut skills, mut agent_files) = (names(&rendered_skills), names(&rendered_agents));
+    anyhow::ensure!(!skills.is_empty(), "the Ruler render produced no skills in {} -- nothing was installed (see the `ruler apply` output above)", rendered_skills.display());
+    skills.sort();
+    agent_files.sort();
+    let skills_dir = home.join(".claude").join("skills");
+    let agents_dir = home.join(".claude").join("agents");
+    let settings = home.join(".claude").join("settings.json");
+    let owned = read_agent_manifest(&agents_dir);
+    let replaced: Vec<&String> = agent_files.iter().filter(|f| agents_dir.join(f).exists() && !owned.contains(*f)).collect();
+
+    println!("\nWill write for Claude Code (every repo on this machine):");
+    println!("  skills -> {}: {}", skills_dir.display(), skills.join(", "));
+    println!("  agents -> {}: {}", agents_dir.display(), agent_files.join(", "));
+    for f in &replaced {
+        println!("    {f} exists and isn't AgentOps's: it will be kept as {f}.bak");
+    }
+    if hooks.is_some() {
+        println!("  hooks  -> {}: {}", settings.display(), CLAUDE_HOOKS.iter().map(|(name, _, _)| *name).collect::<Vec<_>>().join(", "));
+        println!("    They do nothing in a folder that isn't connected to AgentOps.");
+    }
+    if !confirm("Install these?") {
+        println!("Nothing installed.");
+        return Ok(false);
+    }
+
+    let count = merge_global_skills(&rendered_skills, &skills_dir)?;
+    println!("Merged {count} skill(s) into {}", skills_dir.display());
+    let count = merge_global_agents(&rendered_agents, &agents_dir)?;
+    println!("Merged {count} agent(s) into {}", agents_dir.display());
+    if let Some((compress_commands, no_work_recall)) = hooks {
+        install_claude_hooks_at(&settings, &["claude".to_string()], compress_commands, no_work_recall)?;
+        if compress_commands {
+            println!("  Note: a repo connected without --compress-commands has a different PreToolUse hook, so both run there.");
+        }
+        println!("  Re-run `agentops connect --global` after upgrading the CLI to refresh these.");
+    }
+    Ok(true)
+}
+
+/// Which files in `~/.claude/agents/` AgentOps installed: one name per line
+/// in `GLOBAL_SKILL_MARKER` there. An agent is one file, so it can't carry
+/// a marker of its own the way a skill directory does.
+fn read_agent_manifest(agents_dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(agents_dir.join(GLOBAL_SKILL_MARKER)).unwrap_or_default().lines().map(str::to_string).collect()
+}
+
+/// Copies each `*.md` in `rendered_agents_dir` into `global_agents_dir` and
+/// records it in the manifest. A same-named file AgentOps didn't write is
+/// a user's own agent: it's moved to `<name>.bak` first, never deleted.
+fn merge_global_agents(rendered_agents_dir: &Path, global_agents_dir: &Path) -> Result<usize> {
+    if !rendered_agents_dir.is_dir() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(global_agents_dir).with_context(|| format!("creating {}", global_agents_dir.display()))?;
+    let mut owned = read_agent_manifest(global_agents_dir);
+    let mut count = 0;
+    for entry in std::fs::read_dir(rendered_agents_dir).context("reading rendered agents directory")? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let dest = global_agents_dir.join(&name);
+        if dest.exists() && !owned.contains(&name) {
+            let backup = global_agents_dir.join(format!("{name}.bak"));
+            std::fs::rename(&dest, &backup).with_context(|| format!("backing up {} to {}", dest.display(), backup.display()))?;
+            println!("Kept your previous {name} as {}", backup.display());
+        }
+        std::fs::copy(entry.path(), &dest).with_context(|| format!("copying to {}", dest.display()))?;
+        if !owned.contains(&name) {
+            owned.push(name);
+        }
+        count += 1;
+    }
+    std::fs::write(global_agents_dir.join(GLOBAL_SKILL_MARKER), owned.join("\n") + "\n").context("writing the agent ownership manifest")?;
+    Ok(count)
 }
 
 /// Copies each top-level skill subdirectory from `rendered_skills_dir`
@@ -2399,6 +2493,12 @@ fn connect_guest_cmd(path: &Path, server_url: &str, api_key: Option<String>, age
     }
     for p in &writes.outside_repo {
         println!("  wrote {} (user-level MCP entry) — restart the tool to pick it up", p.display());
+    }
+    // A guest connect writes no prompt pack, so the plan flow its hooks
+    // inject needs the user-level one.
+    let has_global_pack = home.join(".claude").join("skills").join("plan").join(GLOBAL_SKILL_MARKER).exists();
+    if agents.iter().any(|a| a == "claude") && !has_global_pack {
+        println!("\nSkills and agents aren't installed for this user — run `agentops connect --global` once.");
     }
     Ok(())
 }
@@ -3402,6 +3502,62 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
         assert!(v["env"].get("AGENTOPS_WORK_RECALL").is_none(), "connecting again without the flag turns it back on");
         assert_eq!(v["env"]["KEEP"], "1");
+    }
+
+    /// A rendered pack as `distribute_via_ruler` leaves it in its tempdir.
+    fn rendered_pack() -> tempfile::TempDir {
+        let rendered = tempfile::tempdir().unwrap();
+        let skill = rendered.path().join(".claude").join("skills").join("plan");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "plan v2").unwrap();
+        let agents = rendered.path().join(".claude").join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("vault-archivist.md"), "ours").unwrap();
+        std::fs::write(agents.join("plan-council-chair.md"), "chair").unwrap();
+        rendered
+    }
+
+    #[test]
+    fn install_global_pack_backs_up_a_users_agent_keeps_their_settings_and_reruns_cleanly() {
+        let home = tempfile::tempdir().unwrap();
+        let claude = home.path().join(".claude");
+        std::fs::create_dir_all(claude.join("agents")).unwrap();
+        std::fs::write(claude.join("agents").join("vault-archivist.md"), "theirs").unwrap();
+        std::fs::write(claude.join("settings.json"), r#"{"statusLine":{"type":"command","command":"s.sh"},"permissions":{"allow":["Bash(ls)"]}}"#).unwrap();
+        let rendered = rendered_pack();
+
+        install_global_pack(home.path(), rendered.path(), Some((false, false)), |_| true).unwrap();
+        let agents = claude.join("agents");
+        assert_eq!(std::fs::read_to_string(agents.join("vault-archivist.md")).unwrap(), "ours");
+        assert_eq!(std::fs::read_to_string(agents.join("vault-archivist.md.bak")).unwrap(), "theirs", "the user's own agent is kept");
+        assert_eq!(std::fs::read_to_string(claude.join("skills").join("plan").join("SKILL.md")).unwrap(), "plan v2");
+        let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(claude.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(last_hook_command(&settings, "UserPromptSubmit"), "agentops hook-capture --event userpromptsubmit");
+        assert_eq!(settings["statusLine"]["command"], "s.sh");
+        assert_eq!(settings["permissions"]["allow"][0], "Bash(ls)");
+
+        // A rerun overwrites only its own files: the backup survives.
+        std::fs::write(rendered.path().join(".claude").join("agents").join("vault-archivist.md"), "ours v2").unwrap();
+        install_global_pack(home.path(), rendered.path(), Some((false, false)), |_| true).unwrap();
+        assert_eq!(std::fs::read_to_string(agents.join("vault-archivist.md")).unwrap(), "ours v2");
+        assert_eq!(std::fs::read_to_string(agents.join("vault-archivist.md.bak")).unwrap(), "theirs");
+        assert!(!agents.join("vault-archivist.md.bak.bak").exists());
+        let settings: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(claude.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(settings["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1, "no duplicate hook");
+    }
+
+    #[test]
+    fn install_global_pack_writes_nothing_when_declined_or_without_hooks_or_on_an_empty_render() {
+        let home = tempfile::tempdir().unwrap();
+        install_global_pack(home.path(), rendered_pack().path(), Some((false, false)), |_| false).unwrap();
+        assert!(!home.path().join(".claude").exists(), "declined: nothing written");
+
+        install_global_pack(home.path(), rendered_pack().path(), None, |_| true).unwrap();
+        assert!(home.path().join(".claude").join("agents").join("plan-council-chair.md").exists());
+        assert!(!home.path().join(".claude").join("settings.json").exists(), "--no-hooks");
+
+        let empty = tempfile::tempdir().unwrap();
+        assert!(install_global_pack(home.path(), empty.path(), None, |_| true).is_err(), "a failed render is an error, not \"Merged 0\"");
     }
 
     #[test]
