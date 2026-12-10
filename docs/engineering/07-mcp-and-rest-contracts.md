@@ -125,6 +125,7 @@ Read tools also write, in a small way. Calls such as `get_symbol` and `list_gotc
 | `fetch_content` | Advisor | R | `path*`, `id*`, `offset`, `limit` | A character slice of one node's full content. |
 | `get_session_guide` | Advisor | R | `path*`, `session_id*` | Session-resume summary, at most 2,000 characters. |
 | `get_session` | Advisor | R | `path*`, `session_id*` | The session's recorded events. |
+| `search_sessions` | Advisor | R | `path*`, `query`, `session_id`, `event_id`, `window` (default 5, max 50), `limit` (default 20, max 100) | Full-text search over the repo's session events (H8d). The mode follows the arguments: `query` returns the events holding every word, best match first and ties newest first, each cut to 300 characters; `session_id` + `event_id` returns that event with `window` events either side, whole; `session_id` alone is `get_session`. Eval sessions are left out. |
 | `list_tasks` | Advisor | R | `path*` | Tasks for the repo. |
 | `get_task_activity` | Advisor | R | `path*`, `task_id*` | Events recorded under the task's `session_id`. |
 | `local_semantic_search` | Advisor | R | `path*`, `query*`, `top_k`, `kind`, `mode`, `graph_expand` | Ranked hits, each starting with its node id (`#123`) for `fetch_content`; see [05-retrieval.md](05-retrieval.md). |
@@ -221,6 +222,7 @@ Any core tool that accepts `session_id` records a session event under it (`maybe
 | Tool | Reads |
 | --- | --- |
 | `get_session` | Every event for the session, in order. |
+| `search_sessions` | Events across the repo's sessions by their words, or the events around one hit. Both stores need every word to match (SQLite FTS5 `AND`, Postgres `plainto_tsquery`), unlike node `search_lexical`, where SQLite ORs. Postgres stems English words and SQLite doesn't, so a stemmed form can match on one store only. Scoped by `path`, so on a hosted server it only ever reads the caller's own tenant. |
 | `get_session_guide` | A prioritized summary of the session: active task, files touched, decisions, errors, git operations, stated intent. Falls back to a repo briefing when the session has no events. |
 | `get_task_activity` | Events recorded under the `session_id` stored on a task. |
 | `end_session` | Requires at least one recorded event before it consolidates. |

@@ -260,6 +260,9 @@ The 30 SQLite graph steps, oldest first:
 28. `nodes.written_by_agent`, `written_in_session`, `origin` (H1 provenance; nullable, no default; Postgres: `ADD COLUMN IF NOT EXISTS`)
 29. `hook_replies` (H3: idempotency keys for hook events; Postgres: `CREATE TABLE IF NOT EXISTS`)
 30. `session_handoffs` (H4; Postgres: `CREATE TABLE IF NOT EXISTS`, cleared by `wipe_repo`, copied by `migrate-graph` with ids remapped)
+31. `session_handoffs.trigger` (H5a; NULL reads as manual)
+32. `repo_lifecycle` (H6; no row means active)
+33. `session_events_fts` and its triggers, with a backfill of existing events (H8d, `search_session_events`). Postgres has no column: a GIN expression index on `to_tsvector('english', description)` (`idx_session_events_fts`), so no table rewrite; queries must repeat that expression
 31. `session_handoffs."trigger"` (H5a; nullable; Postgres: in the `CREATE`, plus a `DO` block that adds it only when `information_schema.columns` lacks it, so a replay takes no exclusive lock)
 32. `repo_lifecycle` (H6; Postgres: `CREATE TABLE IF NOT EXISTS`, cleared by `wipe_repo`, copied by `migrate-graph`)
 
