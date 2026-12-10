@@ -457,3 +457,9 @@ CREATE TABLE IF NOT EXISTS repo_lifecycle (
     reason TEXT,
     dismissed_at TIMESTAMPTZ
 );
+
+-- H8d: full-text search over session events (search_session_events). An
+-- expression index, not a generated column like nodes.search_vector:
+-- adding a STORED column would rewrite this large table under an
+-- exclusive lock. Queries must use the same expression to hit it.
+CREATE INDEX IF NOT EXISTS idx_session_events_fts ON session_events USING gin(to_tsvector('english', description));

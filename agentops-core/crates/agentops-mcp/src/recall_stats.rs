@@ -22,8 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hooks::MEMORY_FOLLOWED;
 
-/// Session ids `recall-eval` and `work-recall-eval` record under.
-const EVAL_SESSION_PREFIX: &str = "recall-eval-";
+use agentops_graph::EVAL_SESSION_PREFIX;
 
 /// Path fragments of AgentOps' memory and recall code. A session that read
 /// or edited any of them is meta. They only occur in the AgentOps repo.

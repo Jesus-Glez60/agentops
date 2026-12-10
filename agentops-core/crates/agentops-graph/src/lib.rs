@@ -859,6 +859,11 @@ impl HandoffTrigger {
 /// How long an unbound handoff waits for its incoming session.
 pub const HANDOFF_TTL_HOURS: u32 = 24;
 
+/// Session ids `recall-eval` and `work-recall-eval` record under: not real
+/// work, so usage statistics and session search leave them out (gotcha
+/// 112998).
+pub const EVAL_SESSION_PREFIX: &str = "recall-eval-";
+
 /// Where a repo is in its life (H6). Only `set_repo_lifecycle` changes it,
 /// never a scan. `Sunset` and `Deprecated` are labels; `Archived` freezes
 /// the repo: nothing scans into it. A repo with no row is `Active`.
@@ -1379,6 +1384,13 @@ pub trait GraphStore {
     /// UUID, so counting/joining usage has to start from "every hit in this
     /// repo," not "every hit in one session."
     fn session_events_for_repo(&self, repo: &str, event_kind: Option<&str>) -> Result<Vec<SessionEvent>>;
+    /// Full-text search over `repo`'s session events (H8d, `search_sessions`):
+    /// an event matches when its description holds every word of `query`.
+    /// Both stores AND the words, unlike `search_lexical` (gotcha 79049).
+    /// Best match first, ties newest first; eval sessions
+    /// (`EVAL_SESSION_PREFIX`) are left out. Repo is filtered inside the
+    /// query, before `limit` (gotcha 450208).
+    fn search_session_events(&self, repo: &str, query: &str, limit: usize) -> Result<Vec<SessionEvent>>;
 
     /// Records (or, on a repeat call for the same `(repo, session_id,
     /// model)`, updates) one local coding session's token/cost usage —

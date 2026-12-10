@@ -59,6 +59,12 @@ fn fts5_match_query(query: &str) -> String {
     query.split_whitespace().map(|term| format!("\"{}\"", term.replace('"', "\"\""))).collect::<Vec<_>>().join(" OR ")
 }
 
+/// `fts5_match_query`, but every term must match (H8d's session search):
+/// FTS5 ANDs quoted phrases joined by `AND`.
+fn fts5_all_terms_query(query: &str) -> String {
+    query.split_whitespace().map(|term| format!("\"{}\"", term.replace('"', "\"\""))).collect::<Vec<_>>().join(" AND ")
+}
+
 fn vec_table_migration() -> String {
     format!("CREATE VIRTUAL TABLE IF NOT EXISTS node_vectors USING vec0(node_id INTEGER PRIMARY KEY, embedding FLOAT[{EMBEDDING_DIM}]);")
 }
@@ -486,6 +492,23 @@ const MIGRATIONS_SLICE: &[M<'_>] = &[
             reason TEXT,
             dismissed_at TEXT
         );",
+    ),
+    // H8d: full-text search over session events, kept in sync by triggers
+    // as `nodes_fts` is. The backfill has no "not yet indexed" guard, for
+    // the reason given at `nodes_fts`: user_version runs this step once.
+    M::up(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS session_events_fts USING fts5(description, content='session_events', content_rowid='id');
+        CREATE TRIGGER IF NOT EXISTS session_events_fts_ai AFTER INSERT ON session_events BEGIN
+            INSERT INTO session_events_fts(rowid, description) VALUES (new.id, new.description);
+        END;
+        CREATE TRIGGER IF NOT EXISTS session_events_fts_ad AFTER DELETE ON session_events BEGIN
+            INSERT INTO session_events_fts(session_events_fts, rowid, description) VALUES ('delete', old.id, old.description);
+        END;
+        CREATE TRIGGER IF NOT EXISTS session_events_fts_au AFTER UPDATE ON session_events BEGIN
+            INSERT INTO session_events_fts(session_events_fts, rowid, description) VALUES ('delete', old.id, old.description);
+            INSERT INTO session_events_fts(rowid, description) VALUES (new.id, new.description);
+        END;
+        INSERT INTO session_events_fts(rowid, description) SELECT id, description FROM session_events;",
     ),
 ];
 
@@ -1356,6 +1379,21 @@ impl GraphStore for SqliteGraphStore {
                 rows.map(|r| r.map_err(anyhow::Error::from)).collect()
             }
         }
+    }
+
+    fn search_session_events(&self, repo: &str, query: &str, limit: usize) -> Result<Vec<SessionEvent>> {
+        let match_query = fts5_all_terms_query(query);
+        if match_query.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT session_events.* FROM session_events_fts JOIN session_events ON session_events.id = session_events_fts.rowid \
+             WHERE session_events_fts MATCH ?1 AND session_events.repo = ?2 AND substr(session_events.session_id, 1, ?3) <> ?4 \
+             ORDER BY bm25(session_events_fts), session_events.id DESC LIMIT ?5",
+        )?;
+        let prefix = crate::EVAL_SESSION_PREFIX;
+        let rows = stmt.query_map(rusqlite::params![match_query, repo, prefix.len() as i64, prefix, limit as i64], Self::row_to_session_event)?;
+        rows.map(|r| r.map_err(anyhow::Error::from)).collect()
     }
 
     fn upsert_session_usage(&self, usage: NewSessionUsage) -> Result<i64> {
@@ -2491,6 +2529,46 @@ mod tests {
 
         // Running it again must be a true no-op, not an error or a second backfill.
         migrations().to_latest(&mut store.conn).unwrap();
+    }
+
+    /// H8d: session search ANDs the words, stays in its repo, skips eval
+    /// sessions, ranks the better match first and breaks ties newest first.
+    #[test]
+    fn search_session_events_needs_every_word_and_stays_in_its_repo() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let both = store.record_session_event("repo-a", "s1", "user_prompt", "fix the flaky claim test", None, "user_intent").unwrap();
+        store.record_session_event("repo-a", "s1", "user_prompt", "the claim code is fine", None, "user_intent").unwrap();
+        let later = store.record_session_event("repo-a", "s2", "Bash", "claim test failed: exit 1", None, "error").unwrap();
+        store.record_session_event("repo-b", "s3", "user_prompt", "claim test in another repo", None, "user_intent").unwrap();
+        store.record_session_event("repo-a", "recall-eval-1-e01-0", "user_prompt", "claim test from an eval run", None, "user_intent").unwrap();
+
+        let hits: Vec<i64> = store.search_session_events("repo-a", "claim test", 10).unwrap().iter().map(|e| e.id).collect();
+        assert_eq!(hits.len(), 2, "only events holding both words, in repo-a, outside eval sessions: {hits:?}");
+        assert!(hits.contains(&both) && hits.contains(&later), "{hits:?}");
+        assert_eq!(store.search_session_events("repo-a", "claim test", 1).unwrap().len(), 1, "limit applies");
+        assert!(store.search_session_events("repo-a", "   ", 10).unwrap().is_empty());
+        assert!(store.search_session_events("repo-a", "\"unbalanced (quote", 10).is_ok(), "punctuation can't break the MATCH");
+
+        // Equal text ties on bm25, so the newer event comes first.
+        let old = store.record_session_event("repo-a", "s4", "user_prompt", "rotate the deploy key", None, "user_intent").unwrap();
+        let new = store.record_session_event("repo-a", "s5", "user_prompt", "rotate the deploy key", None, "user_intent").unwrap();
+        let ids: Vec<i64> = store.search_session_events("repo-a", "deploy key", 10).unwrap().iter().map(|e| e.id).collect();
+        assert_eq!(ids, [new, old]);
+    }
+
+    /// An existing database gets the session-event index by migration, and
+    /// the backfill indexes the rows already there.
+    #[test]
+    fn the_session_events_fts_migration_indexes_existing_events() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 32).unwrap();
+        conn.execute("INSERT INTO session_events (repo, session_id, tool_name, description, created_at) VALUES ('repo-a', 's1', 'user_prompt', 'migrate the graph store', '2026-12-01 10:00:00')", []).unwrap();
+        migrations().to_latest(&mut conn).unwrap();
+        let store = SqliteGraphStore { conn };
+        let hits = store.search_session_events("repo-a", "graph store", 10).unwrap();
+        assert_eq!(hits.len(), 1, "the backfill must index pre-existing events: {hits:?}");
+        store.record_session_event("repo-a", "s1", "user_prompt", "a new graph store prompt", None, "user_intent").unwrap();
+        assert_eq!(store.search_session_events("repo-a", "graph store", 10).unwrap().len(), 2, "the trigger indexes new events");
     }
 
     #[test]

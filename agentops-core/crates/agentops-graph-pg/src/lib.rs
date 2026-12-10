@@ -1206,6 +1206,22 @@ impl GraphStore for PostgresGraphStore {
         })
     }
 
+    fn search_session_events(&self, repo: &str, query: &str, limit: usize) -> Result<Vec<SessionEvent>> {
+        if query.trim().is_empty() {
+            return Ok(vec![]);
+        }
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            let sql = format!(
+                "SELECT {SESSION_EVENTS_COLUMNS} FROM session_events \
+                 WHERE repo = $1 AND to_tsvector('english', description) @@ plainto_tsquery('english', $2) AND NOT starts_with(session_id, $3) \
+                 ORDER BY ts_rank(to_tsvector('english', description), plainto_tsquery('english', $2)) DESC, id DESC LIMIT $4"
+            );
+            let rows = client.query(&sql, &[&repo, &query, &agentops_graph::EVAL_SESSION_PREFIX, &(limit as i64)]).await?;
+            Ok(rows.iter().map(row_to_session_event).collect())
+        })
+    }
+
     fn session_events_for_repo(&self, repo: &str, event_kind: Option<&str>) -> Result<Vec<SessionEvent>> {
         self.rt.block_on(async {
             let client = self.pool.get().await?;
@@ -1830,6 +1846,33 @@ mod tests {
         store.delete_nodes(&repo, &all).unwrap();
         assert_eq!(hits, [better, tied].concat(), "the 3rd hit ties with four more: all five come");
         assert_eq!(capped, all[..3 * agentops_graph::LEXICAL_TIES_MAX_FACTOR].to_vec(), "capped, rank then id");
+    }
+
+    /// The Postgres side of H8d's session search: the same AND, repo, eval
+    /// and newest-first-on-ties rules as SQLite.
+    #[test]
+    fn search_session_events_needs_every_word_and_stays_in_its_repo() {
+        let store = require_store!();
+        let repo = format!("pg-repo-h8d-{}", std::process::id());
+        let other = format!("{repo}-other");
+        let both = store.record_session_event(&repo, "s1", "user_prompt", "fix the flaky claim test", None, "user_intent").unwrap();
+        store.record_session_event(&repo, "s1", "user_prompt", "the claim code is fine", None, "user_intent").unwrap();
+        let later = store.record_session_event(&repo, "s2", "Bash", "claim test failed: exit 1", None, "error").unwrap();
+        store.record_session_event(&other, "s3", "user_prompt", "claim test in another repo", None, "user_intent").unwrap();
+        store.record_session_event(&repo, "recall-eval-1-e01-0", "user_prompt", "claim test from an eval run", None, "user_intent").unwrap();
+
+        let hits: Vec<i64> = store.search_session_events(&repo, "claim test", 10).unwrap().iter().map(|e| e.id).collect();
+        assert_eq!(hits.len(), 2, "only events holding both words, in this repo, outside eval sessions: {hits:?}");
+        assert!(hits.contains(&both) && hits.contains(&later), "{hits:?}");
+        assert_eq!(store.search_session_events(&repo, "claim test", 1).unwrap().len(), 1, "limit applies");
+        assert!(store.search_session_events(&repo, "   ", 10).unwrap().is_empty());
+
+        let old = store.record_session_event(&repo, "s4", "user_prompt", "rotate the deploy key", None, "user_intent").unwrap();
+        let new = store.record_session_event(&repo, "s5", "user_prompt", "rotate the deploy key", None, "user_intent").unwrap();
+        let ids: Vec<i64> = store.search_session_events(&repo, "deploy key", 10).unwrap().iter().map(|e| e.id).collect();
+        assert_eq!(ids, [new, old], "ties on ts_rank break newest first");
+        store.wipe_repo(&repo).unwrap();
+        store.wipe_repo(&other).unwrap();
     }
 
     #[test]

@@ -254,6 +254,21 @@ fn tool_specs() -> Vec<ToolSpec> {
             handler: tool_get_session,
         },
         ToolSpec {
+            name: "search_sessions",
+            description: "Searches this repo's past sessions (H8d): prompts, tool activity, decisions and errors the hooks recorded, full-text, no LLM. The mode follows the arguments. With `query`: the events whose text holds every word, best match first (up to `limit`, default 20). With `session_id` and `event_id` (from a hit): that event with the `window` events before and after it (default 5). With `session_id` alone: the whole session, as get_session. Eval sessions are left out. Text is stored redacted.",
+            access: AccessMode::Advisor,
+            annotations: READ_ONLY,
+            input_schema: || json!({ "type": "object", "properties": {
+                "path": { "type": "string" },
+                "query": { "type": "string", "description": "Words that must all appear" },
+                "session_id": { "type": "string", "description": "A session to read, whole or around event_id" },
+                "event_id": { "type": "integer", "description": "An event id from a hit; needs session_id" },
+                "window": { "type": "integer", "description": "Events either side of event_id (default 5, at most 50)" },
+                "limit": { "type": "integer", "description": "Most hits returned (default 20, at most 100)" }
+            }, "required": ["path"] }),
+            handler: tool_search_sessions,
+        },
+        ToolSpec {
             name: "end_session",
             description: "Signals that an agent session is done (Initiative 5, CLS-inspired retrieval plan) and triggers embedding consolidation: trains a small per-repo projection head on top of the frozen base embeddings, using this repo's own plasticity-shaped Affects/References edges as a replay buffer, and promotes it only if it doesn't regress retrieval quality against whatever's currently active. Requires session_id to have been passed to at least one earlier write tool call in this repo (scan_repo/add_note/ingest_notes/explain_symbol) — otherwise there's no recorded activity to confirm consolidation is warranted. No-ops gracefully (never errors) if there isn't enough plasticity signal yet. Real, if modest, CPU cost — call once at the natural end of a work session, not after every tool call.",
             access: AccessMode::Full,
@@ -1231,6 +1246,48 @@ fn tool_get_session(args: &Value) -> anyhow::Result<String> {
     Ok(lines.join("\n"))
 }
 
+/// Longest event text a `search_sessions` hit shows; the window mode
+/// shows the event whole.
+const SESSION_HIT_CHARS: usize = 300;
+
+fn event_line(e: &agentops_graph::SessionEvent, cut: bool) -> String {
+    let text = match e.description.char_indices().nth(SESSION_HIT_CHARS) {
+        Some((i, _)) if cut => format!("{}…", &e.description[..i]),
+        _ => e.description.clone(),
+    };
+    format!("- [{}] event {} · {}: {}", e.created_at, e.id, e.tool_name, text)
+}
+
+/// `search_sessions` (H8d): one tool, three modes chosen by its arguments,
+/// as Hermes's `session_search`. Scoped to the repo `path` resolves to, so
+/// on hosted it never sees another tenant's sessions.
+fn tool_search_sessions(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = repo_context(args)?;
+    let int = |key: &str, default: u64, max: u64| args.get(key).and_then(Value::as_u64).unwrap_or(default).clamp(1, max) as usize;
+    let session_id = get_str(args, "session_id");
+    if let Some(query) = get_str(args, "query").filter(|q| !q.trim().is_empty()) {
+        let hits = store.search_session_events(&repo, query, int("limit", 20, 100))?;
+        if hits.is_empty() {
+            return Ok(format!("No session event in {repo} holds every word of \"{query}\"."));
+        }
+        let mut lines = vec![format!("{} hit(s) for \"{query}\", best first. For the events around one, call again with its session_id and event_id.", hits.len())];
+        for e in &hits {
+            lines.push(format!("session {}", e.session_id));
+            lines.push(event_line(e, true));
+        }
+        return Ok(lines.join("\n"));
+    }
+    let Some(session_id) = session_id else { anyhow::bail!("pass `query`, or `session_id` (with `event_id` for the events around one)") };
+    let Some(event_id) = args.get("event_id").and_then(Value::as_i64) else { return tool_get_session(args) };
+    let events = store.session_events(&repo, session_id)?;
+    let Some(at) = events.iter().position(|e| e.id == event_id) else { anyhow::bail!("event {event_id} isn't in session '{session_id}' in {repo}") };
+    let n = int("window", 5, 50);
+    let (from, to) = (at.saturating_sub(n), (at + n + 1).min(events.len()));
+    let mut lines = vec![format!("Session {session_id}, events {} to {} of {} (event {event_id} marked):", from + 1, to, events.len())];
+    lines.extend(events[from..to].iter().map(|e| if e.id == event_id { format!("{} ◀", event_line(e, false)) } else { event_line(e, false) }));
+    Ok(lines.join("\n"))
+}
+
 /// The prioritized, size-budgeted counterpart to `get_session`'s flat
 /// unbounded dump — same underlying `session_events`, but shaped for
 /// "orient me quickly" rather than "show me everything." Shares its
@@ -2024,6 +2081,40 @@ mod tests {
         assert!(text.contains("scan_repo"), "{text}");
         assert!(text.contains("add_note"), "{text}");
         assert_eq!(text.matches("sess-unrelated").count(), 0, "the other session must not appear: {text}");
+    }
+
+    /// H8d: `search_sessions` picks its mode from its arguments: words find
+    /// hits, an event id returns its neighbours, a session alone reads whole.
+    #[test]
+    fn search_sessions_finds_by_words_shows_a_window_and_reads_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().to_string();
+        let (store, repo) = repo_context(&json!({ "path": path })).unwrap();
+        let ids: Vec<i64> = (0..12).map(|i| store.record_session_event(&repo, "s1", "user_prompt", &format!("step {i} of the rollout"), None, "user_intent").unwrap()).collect();
+        let target = store.record_session_event(&repo, "s1", "user_prompt", "rotate the staging deploy key", None, "user_intent").unwrap();
+        store.record_session_event(&repo, "s2", "user_prompt", "the deploy went fine", None, "user_intent").unwrap();
+        let text = |args: Value| {
+            let r = call_tool(AccessMode::Advisor, "search_sessions", &args).unwrap();
+            (r.is_error, r.content[0].text.clone())
+        };
+
+        let (err, hits) = text(json!({ "path": path, "query": "deploy key" }));
+        assert!(!err, "{hits}");
+        assert!(hits.contains(&format!("event {target}")) && hits.contains("session s1"), "{hits}");
+        assert!(!hits.contains("went fine"), "every word must match: {hits}");
+
+        let (err, window) = text(json!({ "path": path, "session_id": "s1", "event_id": ids[6], "window": 2 }));
+        assert!(!err, "{window}");
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(window.contains(&format!("event {id} ")), (4..=8).contains(&i), "event {i}: {window}");
+        }
+        assert!(window.contains(&format!("event {} · user_prompt: step 6 of the rollout ◀", ids[6])), "{window}");
+
+        let (err, whole) = text(json!({ "path": path, "session_id": "s1" }));
+        assert!(!err && whole.contains("rotate the staging deploy key") && whole.contains("step 0"), "{whole}");
+
+        assert!(text(json!({ "path": path, "session_id": "s2", "event_id": target })).0, "an event from another session is refused");
+        assert!(text(json!({ "path": path })).0, "no query and no session is an error");
     }
 
     #[test]

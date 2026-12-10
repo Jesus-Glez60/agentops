@@ -2648,6 +2648,42 @@ mod tests {
         assert!(!personal(mate.id).exists());
     }
 
+    /// H8d: `search_sessions` is scoped by `path`, so another org's user
+    /// never sees a tenant's sessions, by search or by naming its repo.
+    #[tokio::test]
+    async fn search_sessions_never_shows_another_tenants_sessions() {
+        let (store, secrets) = test_state();
+        let accounts = agentops_accounts::AccountStore::open_in_memory().unwrap();
+        let (owner, owner_token) = signup(&accounts, "owner@example.com");
+        let (stranger, stranger_token) = signup(&accounts, "stranger@elsewhere.com");
+        assert_ne!(owner.tenant, stranger.tenant);
+        let checkouts = tempfile::tempdir().unwrap();
+        for (tenant, repo) in [(&owner.tenant, "own-repo"), (&stranger.tenant, "their-repo")] {
+            let keypair = agentops_repo_access::generate_deploy_keypair_for_repo(secrets.as_ref(), tenant, repo).unwrap();
+            store.create_ssh_connection(tenant, repo, &format!("git@github.com:acme/{repo}.git"), &keypair).unwrap();
+            std::fs::create_dir_all(crate::indexing::checkout_path(checkouts.path(), tenant, repo)).unwrap();
+        }
+        let app = build_router(store, secrets, None, None, None, PathBuf::from("unused-docbrain-dir"), Some(accounts), None, test_indexing_store(), checkouts.path().to_path_buf(), None);
+        let call = |token: &str, name: &str, arguments: Value, n: i64| {
+            let mut req = mcp_request("tools/call", json!({ "name": name, "arguments": arguments }), n);
+            req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+            let app = app.clone();
+            async move { body_json(app.oneshot(req).await.unwrap()).await }
+        };
+        let text = |body: &Value| body["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+
+        let body = call(&owner_token, "add_note", json!({ "path": "own-repo", "title": "Quarterly payroll export quirk", "body": "x", "session_id": "owner-session" }), 1).await;
+        assert_eq!(body["result"]["isError"], false, "{body:?}");
+        let owners = text(&call(&owner_token, "search_sessions", json!({ "path": "own-repo", "query": "payroll export" }), 2).await);
+        assert!(owners.contains("owner-session"), "the owner finds their own session: {owners}");
+
+        let theirs = text(&call(&stranger_token, "search_sessions", json!({ "path": "their-repo", "query": "payroll export" }), 3).await);
+        assert!(!theirs.contains("owner-session"), "{theirs}");
+        let guessed = call(&stranger_token, "search_sessions", json!({ "path": "own-repo", "query": "payroll export" }), 4).await;
+        assert_eq!(guessed["result"]["isError"], true, "{guessed:?}");
+        assert!(!text(&guessed).contains("owner-session"), "{guessed:?}");
+    }
+
     #[tokio::test]
     async fn review_repo_marks_only_what_the_caller_promoted_to_their_own_personal_memories() {
         let (store, secrets) = test_state();
