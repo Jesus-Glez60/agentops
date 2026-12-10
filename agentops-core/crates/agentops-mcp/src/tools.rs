@@ -195,6 +195,14 @@ fn tool_specs() -> Vec<ToolSpec> {
             handler: tool_record_snippet_check,
         },
         ToolSpec {
+            name: "record_snippet_install",
+            description: "Records that `agentops snippet install <name>` ran in the repo `path` (H8e). Installs count as use, and a snippet last installed in a repo that is still active is never marked stale or archived. On the hosted server the snippet is looked up in the caller's personal memories.",
+            access: AccessMode::Full,
+            annotations: WRITE_IDEMPOTENT,
+            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "name": { "type": "string" } }, "required": ["path", "name"] }),
+            handler: tool_record_snippet_install,
+        },
+        ToolSpec {
             name: "set_memory_scope",
             description: "Ties a gotcha/decision/note to the machines it is about (hostnames where Claude Code runs), or clears that with an empty list. An error on another machine won't recall it; prompts and files still do, labelled with its hosts.",
             access: AccessMode::Advisor,
@@ -913,11 +921,17 @@ fn personal_context(args: &Value) -> anyhow::Result<(Box<dyn GraphStore>, String
 fn tool_list_snippets(args: &Value) -> anyhow::Result<String> {
     let (store, repo) = personal_context(args)?;
     let snippets = crate::snippet::live_snippets(store.as_ref(), &repo)?;
-    let Some(name) = get_str(args, "name") else { return Ok(crate::snippet::list_text(&snippets)) };
+    let states = crate::snippet::lifecycles(store.as_ref(), &repo, &snippets)?;
+    let Some(name) = get_str(args, "name") else { return Ok(crate::snippet::list_text(&snippets, &states)) };
     let s = snippets.iter().find(|s| s.snippet.name == name).ok_or_else(|| anyhow::anyhow!("no snippet named {name:?}"))?;
-    let structured = json!({ "node_id": s.id, "needs_review": s.prominence == agentops_graph::NodeProminence::NeedsReview, "curation_reason": s.curation_reason, "snippet": s.snippet });
+    let state = states.get(name).map(|l| match l.state {
+        crate::snippet::UseState::Active => "active",
+        crate::snippet::UseState::Stale => "stale",
+        crate::snippet::UseState::Archived => "archived",
+    });
+    let structured = json!({ "node_id": s.id, "needs_review": s.prominence == agentops_graph::NodeProminence::NeedsReview, "curation_reason": s.curation_reason, "state": state, "snippet": s.snippet });
     let files: Vec<String> = s.snippet.files.iter().map(|f| format!("{}{}", f.path, if f.exec { " (executable)" } else { "" })).collect();
-    Ok(format!("{}\n{}Files: {}\nresult: {structured}", s.snippet.skill_md(), crate::snippet::list_text(std::slice::from_ref(s)), files.join(", ")))
+    Ok(format!("{}\n{}Files: {}\nresult: {structured}", s.snippet.skill_md(), crate::snippet::list_text(std::slice::from_ref(s), &states), files.join(", ")))
 }
 
 fn tool_record_snippet_check(args: &Value) -> anyhow::Result<String> {
@@ -925,6 +939,17 @@ fn tool_record_snippet_check(args: &Value) -> anyhow::Result<String> {
     let name = get_str(args, "name").ok_or_else(|| anyhow::anyhow!("missing required 'name'"))?;
     let passed = args.get("passed").and_then(Value::as_bool).ok_or_else(|| anyhow::anyhow!("missing required 'passed'"))?;
     crate::snippet::record_check(store.as_ref(), &repo, name, passed, get_str(args, "output").unwrap_or(""))
+}
+
+/// `path` is the repo the install ran in; the snippet lives in the
+/// caller's personal memories, whose checkout hosted /mcp passes as
+/// `personal_path` (never the caller), as for `save_snippet`.
+fn tool_record_snippet_install(args: &Value) -> anyhow::Result<String> {
+    let Some(personal) = get_str(args, "personal_path") else { anyhow::bail!("{}", crate::snippet::NEEDS_PERSONAL) };
+    let (_, from_repo) = repo_context(args)?;
+    let name = get_str(args, "name").ok_or_else(|| anyhow::anyhow!("missing required 'name'"))?;
+    let store = crate::store::open_store(Path::new(personal))?;
+    crate::snippet::record_install(store.as_ref(), &crate::scan::repo_name(Path::new(personal)), name, &from_repo)
 }
 
 fn tool_set_repo_lifecycle(args: &Value) -> anyhow::Result<String> {
@@ -2052,7 +2077,7 @@ mod tests {
         }
         absent.sort_unstable();
         optional.sort_unstable();
-        assert_eq!(absent, ["generate_docs", "init_agents_md", "record_snippet_check", "set_memory_class", "set_memory_scope", "set_repo_lifecycle", "update_task_status"]);
+        assert_eq!(absent, ["generate_docs", "init_agents_md", "record_snippet_check", "record_snippet_install", "set_memory_class", "set_memory_scope", "set_repo_lifecycle", "update_task_status"]);
         assert_eq!(optional, ["add_note", "create_task", "explain_symbol", "ingest_notes", "persist_blueprint_doc", "save_snippet", "scan_repo"]);
     }
 

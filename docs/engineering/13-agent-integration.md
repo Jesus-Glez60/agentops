@@ -73,7 +73,7 @@ The marker is how everything else knows the repo is remote: `docs/vault-protocol
 
 ### CLI protocol
 
-`agentops_mcp::CLI_PROTOCOL` is the contract between the laptop CLI and the server. Every remote hook carries it (`cli_protocol`). At session start, a CLI that sends a lower number, or none (counted as 0), gets a top-level `systemMessage` telling the person to reinstall (`hooks::with_protocol_warning`). **Bump it whenever the CLI must change for a server feature to work**: a new hook relevance rule, a payload field the server reads, a command a server feature depends on. Without it a stale CLI silently filters new cues out before the server sees them (gotchas 235644, 331536). Protocol 3 (H3) adds the `agent` field: `hook-capture --agent <name>` (default `claude-code`) names the coding tool, and the PostToolUse stamp records it as a created note's writer when it is `codex`, else `claude-code` (`hooks::stamped_agent`). The client asserts it, so only known names are stored.
+`agentops_mcp::CLI_PROTOCOL` is the contract between the laptop CLI and the server. Every remote hook carries it (`cli_protocol`). At session start, a CLI that sends a lower number, or none (counted as 0), gets a top-level `systemMessage` telling the person to reinstall (`hooks::with_protocol_warning`). **Bump it whenever the CLI must change for a server feature to work**: a new hook relevance rule, a payload field the server reads, a command a server feature depends on. Without it a stale CLI silently filters new cues out before the server sees them (gotchas 235644, 331536). Protocol 3 (H3) adds the `agent` field: `hook-capture --agent <name>` (default `claude-code`) names the coding tool, and the PostToolUse stamp records it as a created note's writer when it is `codex`, else `claude-code` (`hooks::stamped_agent`). The client asserts it, so only known names are stored. Protocol 6 (H8e): `agentops snippet install` records the install on the server.
 
 ### Guest connect (every other repo)
 
@@ -261,7 +261,8 @@ H7a (`agentops-cli/src/snippet_cmd.rs`; the format and tools are in doc 07). A s
   - A skill in `~/.claude/skills/` loads in every repo and can run its scripts, so treat it like installed software.
   - A passing check is the snippet's own test, written with it: a regression signal, not a safety review.
   - Snippets come only from repos the user names. Personal memories surface everywhere, so client code doesn't belong in one.
-- **Recall:** a snippet is a personal note, so prompt seeds can offer it like any personal memory. Work-time file cues don't read personal memories yet (H7b).
+- **Recall:** a snippet is a personal note, so prompt seeds can offer it like any personal memory. Work-time file cues offer only matching snippets (H7b), and never an archived one (H8e).
+- **Install reporting (H8e, protocol 6):** after an install, the CLI calls `record_snippet_install` with the repo's connection, so the install counts as use and names the repo. If that call fails, the install still stands and a warning says it wasn't recorded. `list_snippets` shows each snippet's state (doc 07, "Lifecycle").
 
 ### Importing MEMORY.md
 

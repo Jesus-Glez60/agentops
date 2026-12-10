@@ -2780,6 +2780,17 @@ mod tests {
         let mates = text(&call(&mate_key, "list_snippets", json!({ "path": "personal" }), 4).await);
         assert!(mates.contains("no personal memories yet"), "{mates}");
         assert!(!crate::indexing::checkout_path(checkouts.path(), &crate::personal::personal_tenant(mate.id), "personal").exists());
+
+        // H8e: a save is use; an install from a repo is recorded in the
+        // caller's own personal memories, wherever the caller says they are.
+        assert!(listed.contains("[active: last saved 0 day(s) ago]"), "{listed}");
+        let installed = call(&owner_token, "record_snippet_install", json!({ "path": "src-repo", "name": "atomic-claim", "personal_path": elsewhere.path() }), 5).await;
+        assert_eq!(installed["result"]["isError"], false, "{installed:?}");
+        let listed = text(&call(&owner_token, "list_snippets", json!({ "path": "personal" }), 6).await);
+        assert!(listed.contains(&format!("[active: installed in {repo}, an active repo]")), "{listed}");
+        let theirs = call(&mate_key, "record_snippet_install", json!({ "path": "src-repo", "name": "atomic-claim" }), 7).await;
+        assert_eq!(theirs["result"]["isError"], true, "a teammate has no personal memories, so nothing is recorded: {theirs:?}");
+        assert!(!crate::indexing::checkout_path(checkouts.path(), &crate::personal::personal_tenant(mate.id), "personal").exists());
     }
 
     #[tokio::test]

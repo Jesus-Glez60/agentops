@@ -510,6 +510,18 @@ const MIGRATIONS_SLICE: &[M<'_>] = &[
         END;
         INSERT INTO session_events_fts(rowid, description) SELECT id, description FROM session_events;",
     ),
+    // H8e: when each snippet was last saved, installed or checked.
+    M::up(
+        "CREATE TABLE snippet_use (
+            repo TEXT NOT NULL,
+            name TEXT NOT NULL,
+            last_saved_at TEXT,
+            last_installed_at TEXT,
+            last_checked_at TEXT,
+            installed_from_repo TEXT,
+            PRIMARY KEY (repo, name)
+        );",
+    ),
 ];
 
 /// An unbound handoff still waiting for its incoming session: the one rule
@@ -1333,6 +1345,37 @@ impl GraphStore for SqliteGraphStore {
             "INSERT INTO repo_lifecycle (repo, state, changed_at, reason, dismissed_at) VALUES (?1, ?2, ?3, ?4, ?5) \
              ON CONFLICT (repo) DO UPDATE SET state = excluded.state, changed_at = excluded.changed_at, reason = excluded.reason, dismissed_at = excluded.dismissed_at",
             rusqlite::params![repo, row.state.as_db_str(), row.changed_at, row.reason, row.dismissed_at],
+        )?;
+        Ok(())
+    }
+
+    fn record_snippet_use(&self, repo: &str, name: &str, kind: crate::SnippetUseKind) -> Result<()> {
+        let (column, from_repo) = match kind {
+            crate::SnippetUseKind::Saved => ("last_saved_at", None),
+            crate::SnippetUseKind::Installed { from_repo } => ("last_installed_at", Some(from_repo)),
+            crate::SnippetUseKind::Checked => ("last_checked_at", None),
+        };
+        self.conn.execute(
+            &format!(
+                "INSERT INTO snippet_use (repo, name, {column}, installed_from_repo) VALUES (?1, ?2, CURRENT_TIMESTAMP, ?3) \
+                 ON CONFLICT (repo, name) DO UPDATE SET {column} = CURRENT_TIMESTAMP, installed_from_repo = COALESCE(excluded.installed_from_repo, installed_from_repo)"
+            ),
+            rusqlite::params![repo, name, from_repo],
+        )?;
+        Ok(())
+    }
+
+    fn snippet_uses(&self, repo: &str) -> Result<Vec<crate::SnippetUse>> {
+        let mut stmt = self.conn.prepare("SELECT name, last_saved_at, last_installed_at, last_checked_at, installed_from_repo FROM snippet_use WHERE repo = ?1 ORDER BY name")?;
+        let rows = stmt.query_map([repo], |r| Ok(crate::SnippetUse { name: r.get(0)?, last_saved_at: r.get(1)?, last_installed_at: r.get(2)?, last_checked_at: r.get(3)?, installed_from_repo: r.get(4)? }))?;
+        rows.map(|r| r.map_err(anyhow::Error::from)).collect()
+    }
+
+    fn restore_snippet_use(&self, repo: &str, row: &crate::SnippetUse) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO snippet_use (repo, name, last_saved_at, last_installed_at, last_checked_at, installed_from_repo) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT (repo, name) DO UPDATE SET last_saved_at = excluded.last_saved_at, last_installed_at = excluded.last_installed_at, last_checked_at = excluded.last_checked_at, installed_from_repo = excluded.installed_from_repo",
+            rusqlite::params![repo, row.name, row.last_saved_at, row.last_installed_at, row.last_checked_at, row.installed_from_repo],
         )?;
         Ok(())
     }
@@ -2554,6 +2597,29 @@ mod tests {
         let new = store.record_session_event("repo-a", "s5", "user_prompt", "rotate the deploy key", None, "user_intent").unwrap();
         let ids: Vec<i64> = store.search_session_events("repo-a", "deploy key", 10).unwrap().iter().map(|e| e.id).collect();
         assert_eq!(ids, [new, old]);
+    }
+
+    /// H8e: each use stamps its own date and keeps the others; an install
+    /// names its repo, which a later save or check keeps; a restore writes a
+    /// row as it was.
+    #[test]
+    fn snippet_use_stamps_each_kind_and_keeps_the_rest() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        assert!(store.snippet_uses("personal--u1").unwrap().is_empty());
+        store.record_snippet_use("personal--u1", "sql-claim", crate::SnippetUseKind::Saved).unwrap();
+        store.record_snippet_use("personal--u1", "sql-claim", crate::SnippetUseKind::Installed { from_repo: "job-hunter" }).unwrap();
+        store.record_snippet_use("personal--u1", "sql-claim", crate::SnippetUseKind::Checked).unwrap();
+        store.record_snippet_use("personal--u1", "sql-claim", crate::SnippetUseKind::Saved).unwrap();
+        let rows = store.snippet_uses("personal--u1").unwrap();
+        assert_eq!(rows.len(), 1);
+        let u = &rows[0];
+        assert!(u.last_saved_at.is_some() && u.last_installed_at.is_some() && u.last_checked_at.is_some(), "{u:?}");
+        assert_eq!(u.installed_from_repo.as_deref(), Some("job-hunter"), "a save or check keeps the install's repo");
+        assert!(store.snippet_uses("personal--u2").unwrap().is_empty(), "per repo");
+
+        let old = crate::SnippetUse { name: "old".into(), last_saved_at: Some("2020-01-01 00:00:00".into()), installed_from_repo: Some("gone".into()), ..Default::default() };
+        store.restore_snippet_use("personal--u1", &old).unwrap();
+        assert_eq!(store.snippet_uses("personal--u1").unwrap().into_iter().find(|u| u.name == "old").unwrap(), old, "restored as it was");
     }
 
     /// An existing database gets the session-event index by migration, and

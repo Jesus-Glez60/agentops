@@ -310,7 +310,7 @@ async fn handle_tools_call(state: &AppState, caller: &TenantCaller, id: Value, p
         // tenant: the server passes that checkout, never the caller.
         obj.remove("personal_path");
         obj.remove("personal_notes_path");
-        if name == "review_repo" {
+        if name == "review_repo" || name == "record_snippet_install" {
             if let Some(Ok(Some(path))) = caller.user_id.map(|uid| crate::personal::personal_path(state, uid, false)) {
                 obj.insert("personal_path".into(), json!(path.display().to_string()));
             }

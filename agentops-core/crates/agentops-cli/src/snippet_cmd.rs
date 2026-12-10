@@ -85,8 +85,16 @@ fn show(s: &Snippet) {
 }
 
 pub(crate) fn install(path: &Path, name: &str, yes: bool) -> Result<()> {
-    let s = fetch(&marker(path)?, name)?;
-    install_into(&s, &global_skills_dir()?, yes)
+    let marker = marker(path)?;
+    let s = fetch(&marker, name)?;
+    install_into(&s, &global_skills_dir()?, yes)?;
+    // The install counts as use, and names this repo (H8e). It is done
+    // either way: a failed report only leaves the use unrecorded.
+    let report = crate::mcp_client::call_tool(&marker.server_url, &marker.api_key, "record_snippet_install", json!({ "path": marker.connection_id, "name": name }));
+    if let Err(e) = report {
+        eprintln!("warning: the install wasn't recorded on the server, so it doesn't count as use yet: {e:#}");
+    }
+    Ok(())
 }
 
 /// Installs `s` into `skills_dir` (its own folder there, with the

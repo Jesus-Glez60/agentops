@@ -439,6 +439,7 @@ pub fn save(personal: &std::path::Path, notes_dir: &std::path::Path, mut snippet
     let id = result.node_id.ok_or_else(|| anyhow::anyhow!("the snippet note wasn't written"))?;
     let supersedes: Vec<i64> = previous.map(|p| p.id).filter(|&old| old != id).into_iter().collect();
     crate::notes::apply_memory_class(personal, id, &title, Some((agentops_graph::MemoryClass::Durable, None)), &supersedes)?;
+    store.record_snippet_use(&repo, &snippet.name, agentops_graph::SnippetUseKind::Saved)?;
     Ok((id, snippet))
 }
 
@@ -448,6 +449,8 @@ pub fn save(personal: &std::path::Path, notes_dir: &std::path::Path, mut snippet
 pub fn record_check(store: &dyn agentops_graph::GraphStore, repo: &str, name: &str, passed: bool, output: &str) -> anyhow::Result<String> {
     use agentops_graph::NodeProminence;
     let stored = live_snippets(store, repo)?.into_iter().find(|s| s.snippet.name == name).ok_or_else(|| anyhow::anyhow!("no snippet named {name:?}"))?;
+    // A check is a use whether it passes or not (H8e).
+    store.record_snippet_use(repo, name, agentops_graph::SnippetUseKind::Checked)?;
     if !passed {
         let first: String = output.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("no output").chars().take(200).collect();
         store.set_curation(repo, stored.id, NodeProminence::NeedsReview, Some(&format!("{SNIPPET_CHECK_FAILED}: {first}")))?;
@@ -459,6 +462,99 @@ pub fn record_check(store: &dyn agentops_graph::GraphStore, repo: &str, name: &s
         return Ok(format!("Snippet {name} passed its check and is recalled again (node {}).", stored.id));
     }
     Ok(format!("Snippet {name} passed its check (node {}).", stored.id))
+}
+
+/// Days without use after which a snippet is stale, then archived (H8e). 90
+/// is also how long a repo may sit idle before H6 suggests a sunset.
+pub const STALE_DAYS: f64 = 30.0;
+pub const ARCHIVED_DAYS: f64 = 90.0;
+
+/// Where a snippet is in its life (H8e), by use. Archived snippets stay
+/// listable and installable; work-time recall stops offering them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UseState {
+    Active,
+    Stale,
+    Archived,
+}
+
+/// A snippet's state and the reason, in words.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lifecycle {
+    pub state: UseState,
+    pub why: String,
+}
+
+/// The state of each of `snippets` (live snippets in the personal repo
+/// `repo`), by name. Computed when read, with no LLM and nothing written:
+/// - pinned, or last installed in a repo that is still active (H6): active;
+/// - otherwise from the newest use, a `memory_followed` row on its note or
+///   its last save, install or check: stale after `STALE_DAYS`, archived
+///   after `ARCHIVED_DAYS`, and active again on any new use;
+/// - no use recorded at all (saved before H8e recorded saves): active.
+///
+/// A date that doesn't parse is skipped, never read as old.
+pub fn lifecycles(store: &dyn agentops_graph::GraphStore, repo: &str, snippets: &[Stored]) -> anyhow::Result<std::collections::HashMap<String, Lifecycle>> {
+    let uses: std::collections::HashMap<String, agentops_graph::SnippetUse> = store.snippet_uses(repo)?.into_iter().map(|u| (u.name.clone(), u)).collect();
+    let ids: std::collections::HashSet<i64> = snippets.iter().map(|s| s.id).collect();
+    let mut followed: std::collections::HashMap<i64, f64> = std::collections::HashMap::new();
+    for e in store.session_events_for_repo(repo, Some(crate::hooks::MEMORY_FOLLOWED))? {
+        if let Some(id) = e.node_id.filter(|id| ids.contains(id)) {
+            let days = agentops_graph::age_days(&e.created_at);
+            let newest = followed.entry(id).or_insert(f64::MAX);
+            *newest = newest.min(days);
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    for s in snippets {
+        let u = uses.get(&s.snippet.name);
+        let active = |why: String| Lifecycle { state: UseState::Active, why };
+        if s.prominence == agentops_graph::NodeProminence::Pinned {
+            out.insert(s.snippet.name.clone(), active("pinned".into()));
+            continue;
+        }
+        if let Some(from) = u.and_then(|u| u.installed_from_repo.as_deref()) {
+            let state = store.repo_lifecycle(from)?.map(|r| r.state).unwrap_or_default();
+            if state == agentops_graph::RepoLifecycle::Active {
+                out.insert(s.snippet.name.clone(), active(format!("installed in {from}, an active repo")));
+                continue;
+            }
+        }
+        let dated = |what: &'static str, at: Option<&String>| at.map(|t| (what, agentops_graph::age_days(t)));
+        let newest = [
+            followed.get(&s.id).map(|d| ("followed", *d)),
+            u.and_then(|u| dated("saved", u.last_saved_at.as_ref())),
+            u.and_then(|u| dated("installed", u.last_installed_at.as_ref())),
+            u.and_then(|u| dated("checked", u.last_checked_at.as_ref())),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|(_, days)| *days < f64::MAX)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+        let lifecycle = match newest {
+            None => active("no use recorded yet".into()),
+            Some((what, days)) => {
+                let state = if days >= ARCHIVED_DAYS {
+                    UseState::Archived
+                } else if days >= STALE_DAYS {
+                    UseState::Stale
+                } else {
+                    UseState::Active
+                };
+                Lifecycle { state, why: format!("last {what} {} day(s) ago", days.floor() as i64) }
+            }
+        };
+        out.insert(s.snippet.name.clone(), lifecycle);
+    }
+    Ok(out)
+}
+
+/// Records an `agentops snippet install` of the live snippet `name`, run
+/// in the repo `from_repo` (H8e).
+pub fn record_install(store: &dyn agentops_graph::GraphStore, repo: &str, name: &str, from_repo: &str) -> anyhow::Result<String> {
+    let stored = live_snippets(store, repo)?.into_iter().find(|s| s.snippet.name == name).ok_or_else(|| anyhow::anyhow!("no snippet named {name:?}"))?;
+    store.record_snippet_use(repo, name, agentops_graph::SnippetUseKind::Installed { from_repo })?;
+    Ok(format!("Recorded the install of snippet {name} (node {}) from {from_repo}.", stored.id))
 }
 
 /// The lowercase words of `text`: split on anything that isn't a letter or
@@ -527,17 +623,25 @@ pub fn cue_line(s: &Stored, room: usize) -> Option<String> {
 
 /// One line per live snippet: name, version, description, check state and
 /// lineage.
-pub fn list_text(snippets: &[Stored]) -> String {
+pub fn list_text(snippets: &[Stored], lifecycles: &std::collections::HashMap<String, Lifecycle>) -> String {
     if snippets.is_empty() {
         return "No snippets yet. Draft one from review_repo's candidates and save it with save_snippet.".to_string();
     }
     let mut out = format!("{} snippet(s):\n", snippets.len());
     for s in snippets {
         let l = &s.snippet.lineage;
-        let state = match (&s.prominence, &s.curation_reason) {
+        let mut state = match (&s.prominence, &s.curation_reason) {
             (agentops_graph::NodeProminence::NeedsReview, reason) => format!(" [needs review: {}]", reason.as_deref().unwrap_or("")),
             _ => String::new(),
         };
+        if let Some(l) = lifecycles.get(&s.snippet.name) {
+            let word = match l.state {
+                UseState::Active => "active",
+                UseState::Stale => "stale",
+                UseState::Archived => "archived, not offered by work-time recall",
+            };
+            state.push_str(&format!(" [{word}: {}]", l.why));
+        }
         out.push_str(&format!("- {} v{} (node {}): {}{state}. From {} {} at {}, {}.\n", s.snippet.name, l.version, s.id, s.snippet.description, l.repo, l.symbol, &l.commit[..l.commit.len().min(12)], l.project_type));
     }
     out
@@ -856,5 +960,72 @@ mod tests {
         let md = s.skill_md();
         assert_eq!(skill_frontmatter(&md), Some((s.name.clone(), s.description.clone())));
         assert!(md.contains("description: \"Claim a queued row"));
+    }
+
+    fn days_ago(n: i64) -> String {
+        let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / 86_400;
+        format!("{} 12:00:00", agentops_graph::civil_date(today - n))
+    }
+
+    fn stored_at(id: i64, name: &str) -> Stored {
+        let mut s = snippet();
+        s.name = name.into();
+        Stored { id, snippet: s, prominence: agentops_graph::NodeProminence::Full, curation_reason: None }
+    }
+
+    /// H8e: the state follows the newest use; pins and installs in an
+    /// active repo are exempt; nothing recorded, or a date that doesn't
+    /// parse, never archives.
+    #[test]
+    fn a_snippets_state_follows_its_newest_use_and_its_exemptions() {
+        use agentops_graph::{GraphStore, SnippetUse};
+        let store = agentops_graph::SqliteGraphStore::open_in_memory().unwrap();
+        let p = "personal--u1";
+        let put = |name: &str, u: SnippetUse| store.restore_snippet_use(p, &SnippetUse { name: name.into(), ..u }).unwrap();
+        put("fresh", SnippetUse { last_saved_at: Some(days_ago(3)), ..Default::default() });
+        put("stale", SnippetUse { last_saved_at: Some(days_ago(40)), ..Default::default() });
+        put("old", SnippetUse { last_saved_at: Some(days_ago(100)), ..Default::default() });
+        put("old-but-checked", SnippetUse { last_saved_at: Some(days_ago(200)), last_checked_at: Some(days_ago(1)), ..Default::default() });
+        put("old-but-followed", SnippetUse { last_saved_at: Some(days_ago(200)), ..Default::default() });
+        put("pinned", SnippetUse { last_saved_at: Some(days_ago(200)), ..Default::default() });
+        put("in-active-repo", SnippetUse { last_installed_at: Some(days_ago(200)), installed_from_repo: Some("job-hunter".into()), ..Default::default() });
+        put("in-sunset-repo", SnippetUse { last_installed_at: Some(days_ago(200)), installed_from_repo: Some("old-client".into()), ..Default::default() });
+        put("bad-date", SnippetUse { last_saved_at: Some("not a date".into()), ..Default::default() });
+        store.set_repo_lifecycle("old-client", agentops_graph::RepoLifecycle::Sunset, None).unwrap();
+        store.record_session_event(p, "s", "fetch_content", "id 4", Some(4), crate::hooks::MEMORY_FOLLOWED).unwrap();
+
+        let names = ["fresh", "stale", "old", "old-but-checked", "old-but-followed", "pinned", "in-active-repo", "in-sunset-repo", "bad-date", "never-used"];
+        let mut snippets: Vec<Stored> = names.iter().enumerate().map(|(i, n)| stored_at(i as i64, n)).collect();
+        snippets[5].prominence = agentops_graph::NodeProminence::Pinned;
+        let states = lifecycles(&store, p, &snippets).unwrap();
+        let state = |n: &str| states[n].state;
+        assert_eq!(state("fresh"), UseState::Active);
+        assert_eq!(state("stale"), UseState::Stale);
+        assert_eq!(state("old"), UseState::Archived);
+        assert_eq!(states["old"].why, "last saved 100 day(s) ago");
+        assert_eq!(state("old-but-checked"), UseState::Active, "any use brings it back");
+        assert_eq!(state("old-but-followed"), UseState::Active, "a follow of its note (id 4, its index below) is use");
+        assert_eq!(states["old-but-followed"].why, "last followed 0 day(s) ago");
+        assert_eq!(state("pinned"), UseState::Active);
+        assert_eq!(state("in-active-repo"), UseState::Active, "a repo with no lifecycle row is active");
+        assert_eq!(state("in-sunset-repo"), UseState::Archived, "the exemption ends with the repo");
+        assert_eq!(state("bad-date"), UseState::Active, "an unparseable date is skipped, not read as old");
+        assert_eq!(states["never-used"].why, "no use recorded yet");
+        assert!(list_text(&snippets[2..3], &states).contains("[archived, not offered by work-time recall: last saved 100 day(s) ago]"));
+    }
+
+    /// A check is use whether it passes or fails; an install names its repo.
+    #[test]
+    fn a_check_and_an_install_are_recorded_as_use() {
+        use agentops_graph::GraphStore;
+        let store = agentops_graph::SqliteGraphStore::open_in_memory().unwrap();
+        let s = snippet();
+        agentops_graph::upsert_node(&store, agentops_graph::NewNode { kind: agentops_graph::NodeKind::Note, repo: "personal--u1".into(), path: Some("vault:a.md".into()), name: Some(s.title()), container: None, start_line: None, end_line: None, content: Some(s.to_note_body()) }).unwrap();
+        record_check(&store, "personal--u1", &s.name, false, "boom").unwrap();
+        assert!(store.snippet_uses("personal--u1").unwrap()[0].last_checked_at.is_some(), "a failed check is use");
+        record_install(&store, "personal--u1", &s.name, "job-hunter").unwrap();
+        let u = store.snippet_uses("personal--u1").unwrap().remove(0);
+        assert_eq!((u.last_installed_at.is_some(), u.installed_from_repo.as_deref()), (true, Some("job-hunter")));
+        assert!(record_install(&store, "personal--u1", "nope", "job-hunter").is_err(), "an unknown snippet is refused");
     }
 }

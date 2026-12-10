@@ -160,6 +160,7 @@ impl PostgresGraphStore {
             client.execute("DELETE FROM hook_replies WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM session_handoffs WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM repo_lifecycle WHERE repo = $1", &[&repo]).await?;
+            client.execute("DELETE FROM snippet_use WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM session_usage WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM llm_usage WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM session_report WHERE repo = $1", &[&repo]).await?;
@@ -1176,6 +1177,46 @@ impl GraphStore for PostgresGraphStore {
         })
     }
 
+    fn record_snippet_use(&self, repo: &str, name: &str, kind: agentops_graph::SnippetUseKind) -> Result<()> {
+        let (column, from_repo) = match kind {
+            agentops_graph::SnippetUseKind::Saved => ("last_saved_at", None),
+            agentops_graph::SnippetUseKind::Installed { from_repo } => ("last_installed_at", Some(from_repo)),
+            agentops_graph::SnippetUseKind::Checked => ("last_checked_at", None),
+        };
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            let sql = format!(
+                "INSERT INTO snippet_use (repo, name, {column}, installed_from_repo) VALUES ($1, $2, now(), $3) \
+                 ON CONFLICT (repo, name) DO UPDATE SET {column} = now(), installed_from_repo = COALESCE(excluded.installed_from_repo, snippet_use.installed_from_repo)"
+            );
+            client.execute(&sql, &[&repo, &name, &from_repo]).await?;
+            Ok(())
+        })
+    }
+
+    fn snippet_uses(&self, repo: &str) -> Result<Vec<agentops_graph::SnippetUse>> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            let rows = client.query("SELECT name, last_saved_at::text, last_installed_at::text, last_checked_at::text, installed_from_repo FROM snippet_use WHERE repo = $1 ORDER BY name", &[&repo]).await?;
+            Ok(rows.iter().map(|r| agentops_graph::SnippetUse { name: r.get(0), last_saved_at: r.get(1), last_installed_at: r.get(2), last_checked_at: r.get(3), installed_from_repo: r.get(4) }).collect())
+        })
+    }
+
+    fn restore_snippet_use(&self, repo: &str, row: &agentops_graph::SnippetUse) -> Result<()> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            client
+                .execute(
+                    "INSERT INTO snippet_use (repo, name, last_saved_at, last_installed_at, last_checked_at, installed_from_repo) \
+                     VALUES ($1, $2, $3::text::timestamptz, $4::text::timestamptz, $5::text::timestamptz, $6) \
+                     ON CONFLICT (repo, name) DO UPDATE SET last_saved_at = excluded.last_saved_at, last_installed_at = excluded.last_installed_at, last_checked_at = excluded.last_checked_at, installed_from_repo = excluded.installed_from_repo",
+                    &[&repo, &row.name, &row.last_saved_at, &row.last_installed_at, &row.last_checked_at, &row.installed_from_repo],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
     fn not_worth(&self, repo: &str) -> Result<Vec<(String, String)>> {
         self.rt.block_on(async {
             let client = self.pool.get().await?;
@@ -1846,6 +1887,26 @@ mod tests {
         store.delete_nodes(&repo, &all).unwrap();
         assert_eq!(hits, [better, tied].concat(), "the 3rd hit ties with four more: all five come");
         assert_eq!(capped, all[..3 * agentops_graph::LEXICAL_TIES_MAX_FACTOR].to_vec(), "capped, rank then id");
+    }
+
+    /// The Postgres side of H8e's snippet use rows.
+    #[test]
+    fn snippet_use_stamps_each_kind_and_keeps_the_rest_on_postgres() {
+        let store = require_store!();
+        let repo = format!("personal--h8e-{}", std::process::id());
+        store.record_snippet_use(&repo, "sql-claim", agentops_graph::SnippetUseKind::Installed { from_repo: "job-hunter" }).unwrap();
+        store.record_snippet_use(&repo, "sql-claim", agentops_graph::SnippetUseKind::Checked).unwrap();
+        store.record_snippet_use(&repo, "sql-claim", agentops_graph::SnippetUseKind::Saved).unwrap();
+        let u = store.snippet_uses(&repo).unwrap().remove(0);
+        assert!(u.last_saved_at.is_some() && u.last_installed_at.is_some() && u.last_checked_at.is_some(), "{u:?}");
+        assert_eq!(u.installed_from_repo.as_deref(), Some("job-hunter"));
+        let old = agentops_graph::SnippetUse { name: "old".into(), last_checked_at: Some("2020-01-01 00:00:00".into()), ..Default::default() };
+        store.restore_snippet_use(&repo, &old).unwrap();
+        let back = store.snippet_uses(&repo).unwrap().into_iter().find(|u| u.name == "old").unwrap();
+        assert!(back.last_checked_at.as_deref().unwrap().starts_with("2020-01-01 00:00:00"), "{back:?}");
+        assert!(agentops_graph::age_days(back.last_checked_at.as_deref().unwrap()) > 1000.0, "Postgres's text form parses");
+        store.wipe_repo(&repo).unwrap();
+        assert!(store.snippet_uses(&repo).unwrap().is_empty(), "wipe_repo clears it");
     }
 
     /// The Postgres side of H8d's session search: the same AND, repo, eval

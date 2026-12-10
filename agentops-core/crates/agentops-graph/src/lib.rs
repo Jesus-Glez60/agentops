@@ -285,7 +285,7 @@ pub fn utc_today() -> String {
 
 /// `YYYY-MM-DD` for a count of days since 1970-01-01 (Hinnant's
 /// days-to-civil; no date crate is in the workspace).
-fn civil_date(days: i64) -> String {
+pub fn civil_date(days: i64) -> String {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -909,6 +909,28 @@ pub struct RepoLifecycleRow {
     pub dismissed_at: Option<String>,
 }
 
+/// When a snippet was last saved, installed or checked (H8e), kept by
+/// name in the personal repo. An install or a check runs in the CLI with no
+/// session, so it can't be a session event; the name survives a
+/// migrate-graph, which renumbers the snippet's node.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SnippetUse {
+    pub name: String,
+    pub last_saved_at: Option<String>,
+    pub last_installed_at: Option<String>,
+    pub last_checked_at: Option<String>,
+    /// The repo the last install ran in.
+    pub installed_from_repo: Option<String>,
+}
+
+/// One use `record_snippet_use` stamps with the current time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SnippetUseKind<'a> {
+    Saved,
+    Installed { from_repo: &'a str },
+    Checked,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConsolidationProposal {
     pub proposal_id: i64,
@@ -1375,6 +1397,13 @@ pub trait GraphStore {
     fn dismiss_inactive(&self, repo: &str) -> Result<()>;
     /// Writes a row as it was (migrate-graph).
     fn restore_repo_lifecycle(&self, repo: &str, row: &RepoLifecycleRow) -> Result<()>;
+    /// Stamps one use of snippet `name` in `repo` (a personal repo) now,
+    /// keeping its other dates (H8e).
+    fn record_snippet_use(&self, repo: &str, name: &str, kind: SnippetUseKind) -> Result<()>;
+    /// Every snippet use row in `repo`, by name.
+    fn snippet_uses(&self, repo: &str) -> Result<Vec<SnippetUse>>;
+    /// Writes a row as it was (migrate-graph).
+    fn restore_snippet_use(&self, repo: &str, row: &SnippetUse) -> Result<()>;
     /// Every event recorded for `repo` across *every* session_id, optionally
     /// filtered to one `event_kind` ("hit" or "activity") — unlike
     /// `session_events` above, not scoped to one caller-chosen session_id.

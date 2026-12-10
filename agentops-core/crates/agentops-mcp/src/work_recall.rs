@@ -164,7 +164,14 @@ pub fn snippet_cue(store: &dyn GraphStore, repo: &str, personal: &str, session_i
     let context = claim_context(&events, agent_id);
     let mut seen: HashSet<i64> = store.recall_shown_rows(personal, Some(session_id), None)?.into_iter().filter(|r| r.context == context).map(|r| r.node_id).collect();
     seen.extend(written_ids(&events));
-    let Some((pick, _)) = crate::snippet::matching(&snippets, &tokens).into_iter().find(|(s, _)| !seen.contains(&s.id)) else { return Ok(None) };
+    let candidates: Vec<crate::snippet::Stored> = crate::snippet::matching(&snippets, &tokens).into_iter().filter(|(s, _)| !seen.contains(&s.id)).map(|(s, _)| s.clone()).collect();
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    // An archived snippet isn't offered (H8e). Its state is read only once
+    // a file matches, which is rare, so the hook pays nothing otherwise.
+    let states = crate::snippet::lifecycles(store, personal, &candidates)?;
+    let Some(pick) = candidates.iter().find(|s| states.get(&s.snippet.name).is_none_or(|l| l.state != crate::snippet::UseState::Archived)) else { return Ok(None) };
     let Some(line) = crate::snippet::cue_line(pick, room) else { return Ok(None) };
     if store.claim_shown(personal, session_id, &context, &[pick.id], "snippet_cue")?.is_empty() {
         return Ok(None);
@@ -610,6 +617,20 @@ pub(crate) mod tests {
         // A snippet this session wrote isn't shown back.
         store.record_session_event_in("r", "s3", "add_note", &format!("ids {id}"), None, crate::hooks::MEMORY_WRITTEN, None).unwrap();
         assert_eq!(snippet_cue(&store, "r", "personal--u1", "s3", None, "src/jobs.rs", 800).unwrap(), None);
+    }
+
+    /// H8e: an archived snippet isn't offered, and is again once used.
+    #[test]
+    fn an_archived_snippet_is_not_offered_until_it_is_used_again() {
+        let store = agentops_graph::SqliteGraphStore::open_in_memory().unwrap();
+        snippet_note(&store, "personal--u1");
+        job_symbol(&store, "r");
+        let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / 86_400;
+        let old = format!("{} 00:00:00", agentops_graph::civil_date(today - 100));
+        store.restore_snippet_use("personal--u1", &agentops_graph::SnippetUse { name: "sql-claim".into(), last_saved_at: Some(old), ..Default::default() }).unwrap();
+        assert_eq!(snippet_cue(&store, "r", "personal--u1", "s", None, "src/jobs.rs", 800).unwrap(), None, "archived");
+        store.record_snippet_use("personal--u1", "sql-claim", agentops_graph::SnippetUseKind::Checked).unwrap();
+        assert!(snippet_cue(&store, "r", "personal--u1", "s", None, "src/jobs.rs", 800).unwrap().is_some(), "a check makes it active again");
     }
 
     /// F71 for the snippet slot: parallel reads of one matching file show

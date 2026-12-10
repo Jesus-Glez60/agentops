@@ -463,3 +463,15 @@ CREATE TABLE IF NOT EXISTS repo_lifecycle (
 -- adding a STORED column would rewrite this large table under an
 -- exclusive lock. Queries must use the same expression to hit it.
 CREATE INDEX IF NOT EXISTS idx_session_events_fts ON session_events USING gin(to_tsvector('english', description));
+
+-- H8e: when each snippet was last saved, installed or checked, by name in
+-- the personal repo. Cleared by wipe_repo, copied by migrate-graph.
+CREATE TABLE IF NOT EXISTS snippet_use (
+    repo TEXT NOT NULL,
+    name TEXT NOT NULL,
+    last_saved_at TIMESTAMPTZ,
+    last_installed_at TIMESTAMPTZ,
+    last_checked_at TIMESTAMPTZ,
+    installed_from_repo TEXT,
+    PRIMARY KEY (repo, name)
+);
