@@ -85,6 +85,26 @@ pub struct ReviewInput {
     pub files: HashMap<String, String>,
     #[serde(default)]
     pub outlines: HashMap<String, impact::Outline>,
+    /// Replays only: cite only memories created before this UTC time
+    /// (`YYYY-MM-DD HH:MM:SS`), so a past commit isn't reviewed against
+    /// memories written after it (gotcha 749723).
+    #[serde(default)]
+    pub created_before: Option<String>,
+    /// With `created_before`: also leave out memories whose creation time is
+    /// unknown (everything from before `created_at` existed).
+    #[serde(default)]
+    pub strict_dates: bool,
+}
+
+/// Whether `t` is a `YYYY-MM-DD HH:MM:SS` time, the only form
+/// `created_before` takes.
+pub fn is_timestamp(t: &str) -> bool {
+    t.len() == 19 && t.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
+        10 => b == b' ',
+        13 | 16 => b == b':',
+        _ => b.is_ascii_digit(),
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -114,6 +134,9 @@ fn ignore_matcher(patterns: &[String]) -> Result<ignore::gitignore::Gitignore> {
 /// recall runs when `config.similarity` is on and an `embedder` is given,
 /// never for test symbols; `dismissed` holds fingerprints to hide.
 pub fn run_review(store: &dyn GraphStore, repo: &str, embedder: Option<&dyn Embedder>, input: &ReviewInput, config: &ReviewConfig, dismissed: &HashSet<String>) -> Result<ReviewReport> {
+    if let Some(cut) = &input.created_before {
+        anyhow::ensure!(is_timestamp(cut), "created_before must be YYYY-MM-DD HH:MM:SS (UTC), got {cut:?}");
+    }
     let mut notices = Vec::new();
     let ignore = ignore_matcher(&config.ignore_paths)?;
     let files: Vec<diff::FileHunks> = diff::parse(&input.diff).into_iter().filter(|f| !ignore.matched_path_or_any_parents(&f.path, false).is_ignore()).collect();
@@ -136,6 +159,7 @@ pub fn run_review(store: &dyn GraphStore, repo: &str, embedder: Option<&dyn Embe
     let impact = impact::impact(store, repo, &files, &outlines)?;
     let today = agentops_graph::utc_today();
     let mut similarity_hits = 0;
+    let mut unknown_dates = 0;
     let mut touched = Vec::new();
     for t in impact.touched {
         let (memories, in_degree) = recall::affects(store, repo, &t.node, t.file_symbols, &today)?;
@@ -154,6 +178,17 @@ pub fn run_review(store: &dyn GraphStore, repo: &str, embedder: Option<&dyn Embe
                 }
             }
         }
+        if let Some(cut) = &input.created_before {
+            let created = store.created_at(repo, &hits.iter().map(|h| h.memory.id).collect::<Vec<_>>())?;
+            hits.retain(|h| match created.get(&h.memory.id) {
+                // The first 19 characters compare as UTC on both stores.
+                Some(at) => at.get(..19).unwrap_or(at) < cut.as_str(),
+                None => {
+                    unknown_dates += usize::from(!input.strict_dates);
+                    !input.strict_dates
+                }
+            });
+        }
         touched.push((t, hits));
     }
     match embedder.filter(|_| config.similarity) {
@@ -163,6 +198,9 @@ pub fn run_review(store: &dyn GraphStore, repo: &str, embedder: Option<&dyn Embe
     }
     if touched.is_empty() {
         notices.push("no indexed symbols touched".into());
+    }
+    if unknown_dates > 0 {
+        notices.push(format!("{unknown_dates} cited memories have no creation time, so they may postdate the change (strict_dates leaves them out)"));
     }
 
     let (findings, overflow) = checks::attention(&touched, &checks::Caps { per_symbol: config.per_symbol_cap, per_run: config.per_run_cap });
@@ -323,6 +361,20 @@ mod tests {
         assert!(lo < 0.67 && hi > 0.67 && lo >= 0.0 && hi <= 1.0);
         assert!(render_stats(&s).contains("not meaningful below 30"));
         assert_eq!(render_stats(&stats(&store, "other").unwrap()), "no reactions recorded yet\n");
+    }
+
+    #[test]
+    fn created_before_filters_and_strict_dates_excludes_unknown() {
+        let (store, decision) = seeded();
+        let at = |cut: &str, strict: bool| ReviewInput { created_before: Some(cut.into()), strict_dates: strict, ..input() };
+        store.set_created_at("r", decision, Some("2026-06-01 12:00:00")).unwrap();
+        assert_eq!(run_review(&store, "r", None, &at("2026-07-01 00:00:00", false), &ReviewConfig::default(), &HashSet::new()).unwrap().findings.len(), 1, "written before the change");
+        assert!(run_review(&store, "r", None, &at("2026-05-01 00:00:00", false), &ReviewConfig::default(), &HashSet::new()).unwrap().findings.is_empty(), "written after the change");
+        store.set_created_at("r", decision, None).unwrap();
+        let loose = run_review(&store, "r", None, &at("2026-05-01 00:00:00", false), &ReviewConfig::default(), &HashSet::new()).unwrap();
+        assert!(loose.findings.len() == 1 && loose.notices.iter().any(|n| n.contains("1 cited memories have no creation time")));
+        assert!(run_review(&store, "r", None, &at("2026-05-01 00:00:00", true), &ReviewConfig::default(), &HashSet::new()).unwrap().findings.is_empty(), "strict drops unknown");
+        assert!(run_review(&store, "r", None, &at("yesterday", false), &ReviewConfig::default(), &HashSet::new()).is_err());
     }
 
     #[test]

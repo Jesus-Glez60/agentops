@@ -487,3 +487,9 @@ CREATE TABLE IF NOT EXISTS review_findings (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (repo, fingerprint)
 );
+
+-- When each node was first inserted (memory ages, dated review replays).
+-- Existing rows stay NULL (unknown); new ones take the default. Read via
+-- created_at::text, never through SELECT * (gotcha 53953).
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ;
+ALTER TABLE nodes ALTER COLUMN created_at SET DEFAULT now();

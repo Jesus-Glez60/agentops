@@ -1044,6 +1044,28 @@ impl GraphStore for PostgresGraphStore {
         })
     }
 
+    fn created_at(&self, repo: &str, ids: &[i64]) -> Result<HashMap<i64, String>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            let rows = client.query("SELECT id, created_at::text AS created_at FROM nodes WHERE repo = $1 AND id = ANY($2) AND created_at IS NOT NULL", &[&repo, &ids]).await?;
+            Ok(rows.iter().map(|r| (r.get::<_, i64>(0), r.get::<_, String>(1))).collect())
+        })
+    }
+
+    fn set_created_at(&self, repo: &str, id: i64, at: Option<&str>) -> Result<()> {
+        // `$3::timestamptz` would make tokio-postgres bind a TIMESTAMPTZ,
+        // which a Rust &str can't serialize to; binding text and casting
+        // in SQL takes the store's own text form back.
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            client.execute("UPDATE nodes SET created_at = ($3::text)::timestamptz WHERE repo = $1 AND id = $2", &[&repo, &id, &at]).await?;
+            Ok(())
+        })
+    }
+
     fn set_review_state(&self, repo: &str, row: &agentops_graph::ReviewState) -> Result<()> {
         self.rt.block_on(async {
             let client = self.pool.get().await?;
@@ -2073,6 +2095,20 @@ mod tests {
         assert_eq!((back.state, &back.changed_at[..19], back.dismissed_at), (RepoLifecycle::Archived, "2020-01-02 03:04:05", None));
         store.wipe_repo(&repo).unwrap();
         assert_eq!(store.repo_lifecycle(&repo).unwrap(), None);
+    }
+
+    #[test]
+    fn created_at_is_set_on_insert_and_kept_on_upsert_on_postgres() {
+        let store = require_store!();
+        let repo = unique_repo("pg-created");
+        let id = upsert_node(&store, node(&repo, NodeKind::Gotcha, Some("g.md"), Some("g"))).unwrap();
+        assert!(store.created_at(&repo, &[id]).unwrap().contains_key(&id), "the column default sets it");
+        store.set_created_at(&repo, id, Some("2020-01-01 00:00:00+00")).unwrap();
+        upsert_node(&store, NewNode { content: Some("changed".into()), ..node(&repo, NodeKind::Gotcha, Some("g.md"), Some("g")) }).unwrap();
+        assert!(store.created_at(&repo, &[id]).unwrap()[&id].starts_with("2020-01-01 00:00:00"), "an upsert keeps it");
+        store.set_created_at(&repo, id, None).unwrap();
+        assert!(store.created_at(&repo, &[id]).unwrap().is_empty());
+        store.wipe_repo(&repo).unwrap();
     }
 
     #[test]

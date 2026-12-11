@@ -554,6 +554,9 @@ enum Command {
         /// With --measure: use the local graph even when connected.
         #[arg(long, hide = true)]
         local: bool,
+        /// With --measure: leave out memories whose creation time is unknown.
+        #[arg(long, hide = true)]
+        strict_dates: bool,
         /// Run by the pre-push hook: reads git's pushed refs on stdin and
         /// never fails the push.
         #[arg(long, hide = true)]
@@ -1195,7 +1198,7 @@ fn main() -> Result<()> {
         Command::Review { action: Some(ReviewAction::Accept { fingerprint, category, path }), .. } => review_cmd::feedback(&path, &fingerprint, "accepted", None, category.as_deref()),
         Command::Review { action: Some(ReviewAction::Resolve { fingerprint, category, path }), .. } => review_cmd::feedback(&path, &fingerprint, "resolved", None, category.as_deref()),
         Command::Review { action: Some(ReviewAction::Stats { path }), .. } => review_cmd::stats(&path),
-        Command::Review { path, measure: Some(n), local, .. } => review_cmd::measure(&path, n, local),
+        Command::Review { path, measure: Some(n), local, strict_dates, .. } => review_cmd::measure(&path, n, local, strict_dates),
         Command::Review { path, base, json, measure: None, .. } => review_cmd::run(&path, base.as_deref(), json),
         Command::Snippet { action } => match action {
             SnippetAction::Install { name, path, yes } => snippet_cmd::install(&path, &name, yes),
@@ -1358,6 +1361,8 @@ fn migrate_graph(from: &Path, to: &str, repo: &str, wipe_target: bool) -> Result
             content: n.content.clone(),
         })?;
         node_id_map.insert(n.id, new_id);
+        // As it was: unknown stays unknown rather than taking the copy's time.
+        dst.set_created_at(repo, new_id, src.created_at(repo, &[n.id])?.get(&n.id).map(String::as_str))?;
         if n.curated || n.prominence != agentops_graph::NodeProminence::Full {
             dst.set_curation(repo, new_id, n.prominence, n.curation_reason.as_deref())?;
         }
@@ -3670,6 +3675,8 @@ mod tests {
         let snippet_use = agentops_graph::SnippetUse { name: "sql-claim".into(), last_saved_at: Some("2020-01-01 00:00:00".into()), installed_from_repo: Some("job-hunter".into()), ..Default::default() };
         src.restore_snippet_use(&repo, &snippet_use).unwrap();
         src.set_review_state(&repo, &agentops_graph::ReviewState { fingerprint: "fp".into(), category: "gotcha".into(), state: "dismissed".into(), reason: Some("fine here".into()), updated_at: None }).unwrap();
+        src.set_created_at(&repo, a, Some("2020-01-01 00:00:00")).unwrap();
+        src.set_created_at(&repo, b, None).unwrap();
         src.bind_handoff(&repo, guide, "s2").unwrap();
         src.record_handoff(&repo, &agentops_graph::Handoff { from_session: "s3".into(), ..handoff(999_999) }).unwrap();
         let lapsed = src.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.clone(), path: Some("handoff:s4".into()), name: Some("handoff".into()), container: None, start_line: None, end_line: None, content: Some("old guide".into()) }).unwrap();
@@ -3692,6 +3699,9 @@ mod tests {
         assert_eq!(handoffs.iter().map(|h| h.trigger).collect::<Vec<_>>(), vec![agentops_graph::HandoffTrigger::Manual, agentops_graph::HandoffTrigger::Quota], "the trigger is copied");
         let lifecycle = dst.repo_lifecycle(&repo).unwrap().unwrap();
         assert_eq!((lifecycle.state, lifecycle.reason.as_deref()), (agentops_graph::RepoLifecycle::Archived, Some("contract ended")), "the lifecycle is copied");
+        let created = dst.created_at(&repo, &[na.id, nb.id]).unwrap();
+        assert!(created[&na.id].starts_with("2020-01-01 00:00:00"), "a known creation time is copied as it was: {created:?}");
+        assert!(!created.contains_key(&nb.id), "an unknown one stays unknown, not the copy's time");
         let reviews = dst.review_states(&repo).unwrap();
         assert_eq!(reviews.iter().map(|r| (r.fingerprint.as_str(), r.category.as_str(), r.state.as_str(), r.reason.as_deref())).collect::<Vec<_>>(), vec![("fp", "gotcha", "dismissed", Some("fine here"))], "review reactions are copied");
         let copied = dst.snippet_uses(&repo).unwrap();

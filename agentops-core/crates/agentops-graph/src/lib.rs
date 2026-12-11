@@ -1424,6 +1424,14 @@ pub trait GraphStore {
     fn snippet_uses(&self, repo: &str) -> Result<Vec<SnippetUse>>;
     /// Writes a row as it was (migrate-graph).
     fn restore_snippet_use(&self, repo: &str, row: &SnippetUse) -> Result<()>;
+    /// When each of `ids` was first inserted, for the ones that know it:
+    /// nodes inserted before this column existed have none (unknown, never
+    /// "very old"). Read here rather than as a `Node` field so the Postgres
+    /// `SELECT *` sites need no TIMESTAMPTZ plumbing (gotcha 53953).
+    fn created_at(&self, repo: &str, ids: &[i64]) -> Result<HashMap<i64, String>>;
+    /// Sets node `id`'s creation time as it was, `None` meaning unknown
+    /// (migrate-graph: a copy must not take the copy's own time).
+    fn set_created_at(&self, repo: &str, id: i64, at: Option<&str>) -> Result<()>;
     /// Records a reaction to review finding `row.fingerprint`, replacing an
     /// earlier one. An insert when the fingerprint was never seen here (a
     /// bare UPDATE would silently do nothing, gotcha 54091); an empty

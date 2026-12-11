@@ -132,11 +132,13 @@ pub fn similar(store: &dyn GraphStore, repo: &str, embedder: &dyn Embedder, quer
     Ok(agentops_graph::similarity::similar_memories(store, repo, &embedding, None, 10)?.into_iter().filter(|(node, cosine)| *cosine >= floor && eligible(node, today)).collect())
 }
 
-/// Days since the memory's first recorded version, else since it was last
-/// touched; `None` when neither is known (always on Postgres today, whose
-/// `last_touched_at` is `None`), never `age_days`' "very old" `f64::MAX`.
+/// Days since the memory was created, else since its first recorded
+/// version, else since it was last touched; `None` when none is known
+/// (memories from before `created_at` on Postgres), never `age_days`' "very
+/// old" `f64::MAX`.
 pub fn age(store: &dyn GraphStore, node: &Node) -> Option<f64> {
-    let first = store.node_history(node.id).ok().and_then(|h| h.last().map(|v| v.valid_from.clone()));
+    let created = store.created_at(&node.repo, &[node.id]).ok().and_then(|m| m.get(&node.id).cloned());
+    let first = created.or_else(|| store.node_history(node.id).ok().and_then(|h| h.last().map(|v| v.valid_from.clone())));
     let days = agentops_graph::age_days(first.as_deref().or(node.last_touched_at.as_deref())?);
     (days < f64::MAX).then_some(days)
 }

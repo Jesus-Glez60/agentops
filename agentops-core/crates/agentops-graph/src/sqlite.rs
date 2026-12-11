@@ -534,6 +534,10 @@ const MIGRATIONS_SLICE: &[M<'_>] = &[
             PRIMARY KEY (repo, fingerprint)
         );",
     ),
+    // When each node was first inserted (memory ages, dated review replays).
+    // SQLite refuses a non-constant default in ALTER (gotchas 54087/54088),
+    // so add_node sets it; rows from before stay NULL, which means unknown.
+    M::up("ALTER TABLE nodes ADD COLUMN created_at TEXT;"),
 ];
 
 /// An unbound handoff still waiting for its incoming session: the one rule
@@ -753,7 +757,7 @@ impl SqliteGraphStore {
 impl GraphStore for SqliteGraphStore {
     fn add_node(&self, node: NewNode) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO nodes (kind, repo, path, name, container, start_line, end_line, content, last_touched_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CURRENT_TIMESTAMP)",
+            "INSERT INTO nodes (kind, repo, path, name, container, start_line, end_line, content, last_touched_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
             rusqlite::params![node.kind.as_db_str(), node.repo, node.path, node.name, node.container, node.start_line, node.end_line, node.content],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -1389,6 +1393,22 @@ impl GraphStore for SqliteGraphStore {
              ON CONFLICT (repo, name) DO UPDATE SET last_saved_at = excluded.last_saved_at, last_installed_at = excluded.last_installed_at, last_checked_at = excluded.last_checked_at, installed_from_repo = excluded.installed_from_repo",
             rusqlite::params![repo, row.name, row.last_saved_at, row.last_installed_at, row.last_checked_at, row.installed_from_repo],
         )?;
+        Ok(())
+    }
+
+    fn created_at(&self, repo: &str, ids: &[i64]) -> Result<std::collections::HashMap<i64, String>> {
+        let mut stmt = self.conn.prepare("SELECT created_at FROM nodes WHERE repo = ?1 AND id = ?2 AND created_at IS NOT NULL")?;
+        let mut out = std::collections::HashMap::new();
+        for &id in ids {
+            if let Some(at) = stmt.query_row(rusqlite::params![repo, id], |r| r.get::<_, String>(0)).optional()? {
+                out.insert(id, at);
+            }
+        }
+        Ok(out)
+    }
+
+    fn set_created_at(&self, repo: &str, id: i64, at: Option<&str>) -> Result<()> {
+        self.conn.execute("UPDATE nodes SET created_at = ?3 WHERE repo = ?1 AND id = ?2", rusqlite::params![repo, id, at])?;
         Ok(())
     }
 
@@ -2246,6 +2266,20 @@ mod tests {
     }
 
     #[test]
+    fn created_at_is_set_on_insert_and_kept_on_upsert() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let id = upsert_node(&store, node("repo-a", NodeKind::Gotcha, Some("g.md"), Some("g"))).unwrap();
+        assert!(store.created_at("repo-a", &[id]).unwrap().contains_key(&id), "set on insert");
+        store.set_created_at("repo-a", id, Some("2020-01-01 00:00:00")).unwrap();
+        let again = upsert_node(&store, NewNode { content: Some("changed".into()), ..node("repo-a", NodeKind::Gotcha, Some("g.md"), Some("g")) }).unwrap();
+        assert_eq!(again, id);
+        assert_eq!(store.created_at("repo-a", &[id]).unwrap()[&id], "2020-01-01 00:00:00", "an upsert keeps the creation time");
+        store.set_created_at("repo-a", id, None).unwrap();
+        assert!(store.created_at("repo-a", &[id]).unwrap().is_empty());
+        assert!(store.created_at("repo-b", &[id]).unwrap().is_empty(), "scoped to the repo");
+    }
+
+    #[test]
     fn a_review_reaction_to_an_unseen_fingerprint_is_kept_and_a_later_one_replaces_it() {
         let store = SqliteGraphStore::open_in_memory().unwrap();
         let row = |state: &str, category: &str| crate::ReviewState { fingerprint: "fp".into(), category: category.into(), state: state.into(), reason: None, updated_at: None };
@@ -2616,6 +2650,7 @@ mod tests {
         let mut store = SqliteGraphStore { conn };
         let node = store.get_node("repo-a", 1).unwrap().unwrap();
         assert_eq!(node.name.as_deref(), Some("pre-existing"), "pre-existing row must survive the migration");
+        assert!(store.created_at("repo-a", &[1]).unwrap().is_empty(), "a row from before created_at existed is unknown, not migration time");
 
         let edge = store.edges_from("repo-a", 1).unwrap().into_iter().next().unwrap();
         assert_eq!(edge.weight, 1.0, "pre-existing edges must backfill to the default weight");

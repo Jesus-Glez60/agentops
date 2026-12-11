@@ -52,7 +52,7 @@ pub(crate) fn review_input(root: &Path, base: &str, head: &str) -> Result<Review
 /// as JSON (`ReviewReport`'s shape).
 pub(crate) fn review(path: &Path, input: &ReviewInput, timeout: Option<Duration>, local: bool) -> Result<Value> {
     if let Some(marker) = read_remote_marker(path).filter(|_| !local) {
-        let text = crate::mcp_client::call_tool_within(&marker.server_url, &marker.api_key, "review_changes", json!({ "path": marker.connection_id, "diff": input.diff, "outlines": input.outlines }), timeout)?;
+        let text = crate::mcp_client::call_tool_within(&marker.server_url, &marker.api_key, "review_changes", json!({ "path": marker.connection_id, "diff": input.diff, "outlines": input.outlines, "created_before": input.created_before, "strict_dates": input.strict_dates }), timeout)?;
         let line = text.lines().rev().find_map(|l| l.strip_prefix("result: ")).context("review_changes returned no result line")?;
         return serde_json::from_str(line).context("parsing review_changes' report");
     }
@@ -126,18 +126,22 @@ pub(crate) fn run(path: &Path, base: Option<&str>, as_json: bool) -> Result<()> 
 /// the review and writes, per commit, what came out and how long it took,
 /// with an empty `relevant` column for a person to fill in. The first call
 /// is timed apart from the rest (cold start).
-pub(crate) fn measure(path: &Path, n: usize, local: bool) -> Result<()> {
+pub(crate) fn measure(path: &Path, n: usize, local: bool, strict_dates: bool) -> Result<()> {
     let root = repo_root(path)?;
     let commits: Vec<String> = git(&root, &["rev-list", "--first-parent", "--no-merges", &format!("-{n}"), "HEAD"])?.lines().map(String::from).collect();
     let dir = root.join(".context/review-measure");
     std::fs::create_dir_all(&dir)?;
     let stamp = agentops_graph::utc_today();
     let mut rows = Vec::new();
-    let mut md = format!("# Review measurement {stamp}\n\nWhere: {}\n\n| commit | subject | added | touched | findings | cut | ms | relevant (fill in) |\n|---|---|---|---|---|---|---|---|\n", if read_remote_marker(path).is_some() && !local { "hosted" } else { "local graph" });
+    let mut md = format!("# Review measurement {stamp}\n\nWhere: {}\nHEAD: {}\nDates: each commit sees only memories created before it{}\n\n| commit | subject | added | touched | findings | cut | ms | relevant (fill in) |\n|---|---|---|---|---|---|---|---|\n", if read_remote_marker(path).is_some() && !local { "hosted" } else { "local graph" }, git(&root, &["rev-parse", "--short", "HEAD"])?.trim(), if strict_dates { "; unknown-date memories left out" } else { "; unknown-date memories included (see each row's notices)" });
     let mut findings_md = String::new();
     for sha in &commits {
         let subject = git(&root, &["log", "-1", "--format=%s", sha])?.trim().to_string();
-        let input = review_input(&root, &format!("{sha}^"), sha)?;
+        let mut input = review_input(&root, &format!("{sha}^"), sha)?;
+        // Review each commit against the memory as it stood then (gotcha 749723).
+        let committed = Command::new("git").args(["log", "-1", "--format=%cd", "--date=format-local:%Y-%m-%d %H:%M:%S", sha]).env("TZ", "UTC").current_dir(&root).output()?;
+        input.created_before = Some(String::from_utf8_lossy(&committed.stdout).trim().to_string());
+        input.strict_dates = strict_dates;
         let added: usize = diff::parse(&input.diff).iter().map(|f| f.added.len()).sum();
         let start = Instant::now();
         let report = review(path, &input, None, local);

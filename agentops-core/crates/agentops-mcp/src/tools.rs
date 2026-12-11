@@ -169,6 +169,8 @@ fn tool_specs() -> Vec<ToolSpec> {
                         "outlines": { "type": "object", "description": "Instead of `files` (what `agentops review` sends): path to {precise, symbols: [{name, container, start_line, end_line, source}]}, source only on touched symbols." },
                         "per_symbol_cap": { "type": "integer" },
                         "per_run_cap": { "type": "integer" },
+                        "created_before": { "type": "string", "description": "Replays: cite only memories created before this UTC time, YYYY-MM-DD HH:MM:SS." },
+                        "strict_dates": { "type": "boolean", "description": "With created_before: also leave out memories whose creation time is unknown." },
                         "similarity": { "type": "boolean", "description": "Also recall memories close in meaning to the added lines (cosine >= 0.80, test symbols skipped), when the store holds their vectors. Default off, else the repo's .agentops/review.toml." },
                     },
                     "required": ["path", "diff"],
@@ -957,7 +959,7 @@ fn tool_review_changes(args: &Value) -> anyhow::Result<String> {
     config.validate()?;
     let embedder = agentops_embeddings::LocalEmbedder;
     let dismissed = crate::review::dismissed(store.as_ref(), &repo)?;
-    let report = run_review(store.as_ref(), &repo, Some(&embedder as &dyn agentops_embeddings::Embedder), &ReviewInput { diff: diff.to_string(), files, outlines }, &config, &dismissed)?;
+    let report = run_review(store.as_ref(), &repo, Some(&embedder as &dyn agentops_embeddings::Embedder), &ReviewInput { diff: diff.to_string(), files, outlines, created_before: get_str(args, "created_before").map(String::from), strict_dates: args.get("strict_dates").and_then(Value::as_bool).unwrap_or(false) }, &config, &dismissed)?;
     let mut summary = format!("{} attention finding(s) on {} touched symbol(s); {} cut by the caps, {} hidden as dismissed.", report.findings.len(), report.touched.len(), report.overflow, report.hidden);
     for f in &report.findings {
         summary.push_str(&format!("\n- [{}] {}:{} {} (fingerprint {})", f.category, f.path, f.line.unwrap_or(0), f.message, f.fingerprint));
