@@ -14,12 +14,18 @@ pub fn eligible(node: &Node, today: &str) -> bool {
 }
 
 /// The eligible memories with an `Affects` edge to `symbol` that name it
-/// specifically (`names_specifically`). `file_symbols` is how many symbols
+/// specifically (`names_specifically`), and how many `Affects` edges reach
+/// it at all (a hub symbol has many). `file_symbols` is how many symbols
 /// its file holds.
-pub fn affects(store: &dyn GraphStore, repo: &str, symbol: &Node, file_symbols: usize, today: &str) -> Result<Vec<Node>> {
+pub fn affects(store: &dyn GraphStore, repo: &str, symbol: &Node, file_symbols: usize, today: &str) -> Result<(Vec<Node>, usize)> {
     let mut out: Vec<Node> = Vec::new();
+    let mut in_degree = 0;
     for edge in store.edges_to(repo, symbol.id)? {
-        if edge.relation != EdgeRelation::Affects || out.iter().any(|n| n.id == edge.src_id) {
+        if edge.relation != EdgeRelation::Affects {
+            continue;
+        }
+        in_degree += 1;
+        if out.iter().any(|n| n.id == edge.src_id) {
             continue;
         }
         if let Some(note) = store.get_node(repo, edge.src_id)? {
@@ -29,7 +35,7 @@ pub fn affects(store: &dyn GraphStore, repo: &str, symbol: &Node, file_symbols: 
             }
         }
     }
-    Ok(out)
+    Ok((out, in_degree))
 }
 
 /// A name a bare-word match can be trusted for: `snake_case` or with a

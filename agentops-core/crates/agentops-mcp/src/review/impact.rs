@@ -28,6 +28,8 @@ pub struct Touched {
     /// A test: similarity recall skips it (its words match unrelated
     /// memories).
     pub test: bool,
+    /// Many memories reach it (`checks::is_hub`): it gets one finding.
+    pub hub: bool,
 }
 
 #[derive(Debug, Default)]
@@ -139,7 +141,7 @@ pub fn impact(store: &dyn GraphStore, repo: &str, files: &[FileHunks], outlines:
         let key_of = |i: usize| symbol_key(&file.path, indexed[i].container.as_deref(), indexed[i].name.as_deref().unwrap_or(""), indexed_ordinals[i]);
         let mut push = |i: usize, source: String, range: (i64, i64), test: bool, out: &mut Impact| {
             if seen.insert(indexed[i].id) {
-                out.touched.push(Touched { node: indexed[i].clone(), key: key_of(i), source, range, file_symbols: indexed.len(), test });
+                out.touched.push(Touched { node: indexed[i].clone(), key: key_of(i), source, range, file_symbols: indexed.len(), test, hub: false });
             }
         };
 

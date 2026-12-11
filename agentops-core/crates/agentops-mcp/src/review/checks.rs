@@ -18,6 +18,16 @@ pub struct Hit {
     pub via: String,
 }
 
+/// A symbol more memories than this reach, or longer than `HUB_LINES`, is a
+/// hub (a big trait or function such as `GraphStore` or `connect`): nearly
+/// any note on its area technically "affects" it, so it gets one finding.
+pub const HUB_AFFECTS: usize = 15;
+pub const HUB_LINES: i64 = 300;
+
+pub fn is_hub(affects_in_degree: usize, range: (i64, i64)) -> bool {
+    affects_in_degree > HUB_AFFECTS || range.1 - range.0 > HUB_LINES
+}
+
 pub struct Caps {
     pub per_symbol: usize,
     pub per_run: usize,
@@ -34,7 +44,7 @@ fn rank(hit: &Hit) -> (bool, bool, i64) {
 }
 
 /// Findings for `touched` (each paired with its hits), capped per symbol and
-/// per run (test symbols last), plus how many were cut. A memory is cited once per run, on the
+/// per run (test symbols last, a hub symbol at one), plus how many were cut. A memory is cited once per run, on the
 /// first symbol that reaches it: a hub file's notes otherwise repeat on
 /// every symbol in it (gotcha 213157).
 pub fn attention(touched: &[(Touched, Vec<Hit>)], caps: &Caps) -> (Vec<Finding>, usize) {
@@ -50,7 +60,8 @@ pub fn attention(touched: &[(Touched, Vec<Hit>)], caps: &Caps) -> (Vec<Finding>,
         hits.sort_by_key(|h| rank(h));
         for (n, hit) in hits.into_iter().enumerate() {
             cited.insert(hit.memory.id);
-            if n >= caps.per_symbol || out.len() >= caps.per_run {
+            let per_symbol = if symbol.hub { 1 } else { caps.per_symbol };
+            if n >= per_symbol || out.len() >= caps.per_run {
                 overflow += 1;
                 continue;
             }
@@ -85,7 +96,7 @@ mod tests {
     }
 
     fn touched(id: i64, name: &str) -> Touched {
-        Touched { node: node(id, NodeKind::Symbol, name, NodeProminence::Full), key: format!("a.rs||{name}|0"), source: String::new(), range: (1, 5), file_symbols: 1, test: false }
+        Touched { node: node(id, NodeKind::Symbol, name, NodeProminence::Full), key: format!("a.rs||{name}|0"), source: String::new(), range: (1, 5), file_symbols: 1, test: false, hub: false }
     }
 
     fn hit(id: i64, prominence: NodeProminence, age: Option<f64>) -> Hit {
@@ -98,6 +109,22 @@ mod tests {
         let (findings, overflow) = attention(&symbols, &Caps { per_symbol: 2, per_run: 2 });
         assert_eq!(findings.iter().map(|f| f.evidence[0].title.as_str()).collect::<Vec<_>>(), vec!["gotcha 11", "gotcha 10"]);
         assert_eq!(overflow, 2);
+    }
+
+    #[test]
+    fn a_hub_symbol_gets_one_finding_and_the_rest_count_as_overflow() {
+        let mut hub = touched(1, "GraphStore");
+        hub.hub = true;
+        let symbols = vec![(hub, vec![hit(10, NodeProminence::Full, Some(9.0)), hit(11, NodeProminence::Pinned, None), hit(12, NodeProminence::Full, Some(1.0))])];
+        let (findings, overflow) = attention(&symbols, &Caps { per_symbol: 3, per_run: 15 });
+        assert_eq!((findings.len(), findings[0].evidence[0].title.as_str(), overflow), (1, "gotcha 11", 2), "the pinned memory is the one kept");
+    }
+
+    #[test]
+    fn a_non_hub_symbol_keeps_the_per_symbol_cap() {
+        let symbols = vec![(touched(1, "save"), vec![hit(10, NodeProminence::Full, None), hit(11, NodeProminence::Full, None), hit(12, NodeProminence::Full, None)])];
+        assert_eq!(attention(&symbols, &Caps { per_symbol: 2, per_run: 15 }).0.len(), 2);
+        assert!(is_hub(16, (1, 10)) && is_hub(0, (1, 400)) && !is_hub(15, (1, 300)));
     }
 
     #[test]

@@ -138,7 +138,10 @@ pub fn run_review(store: &dyn GraphStore, repo: &str, embedder: Option<&dyn Embe
     let mut similarity_hits = 0;
     let mut touched = Vec::new();
     for t in impact.touched {
-        let mut hits: Vec<checks::Hit> = recall::affects(store, repo, &t.node, t.file_symbols, &today)?.into_iter().map(|m| checks::Hit { age_days: recall::age(store, &m), memory: m, via: "affects".into() }).collect();
+        let (memories, in_degree) = recall::affects(store, repo, &t.node, t.file_symbols, &today)?;
+        let mut t = t;
+        t.hub = checks::is_hub(in_degree, t.range);
+        let mut hits: Vec<checks::Hit> = memories.into_iter().map(|m| checks::Hit { age_days: recall::age(store, &m), memory: m, via: "affects".into() }).collect();
         if let Some(embedder) = embedder.filter(|_| config.similarity && !t.test) {
             let path = t.node.path.as_deref().unwrap_or("");
             let lines: Vec<&str> = files.iter().filter(|f| f.path == path).flat_map(|f| f.added.iter()).filter(|(n, _)| (t.range.0..=t.range.1).contains(n)).map(|(_, l)| l.as_str()).collect();
