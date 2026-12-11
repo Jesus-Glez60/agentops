@@ -251,7 +251,8 @@ mod tests {
         // The plan skill carries the task-start flow's short path, which the
         // ExitPlanMode check accepts (decision 722386).
         let plan_skill = std::fs::read_to_string(dir.path().join(".ruler/skills/plan/SKILL.md")).unwrap();
-        assert!(plan_skill.contains("\"Trivial\nchange\"") || plan_skill.contains("\"Trivial change\""), "{plan_skill:?}");
+        let flat = plan_skill.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("a \"Trivial change\" section in place of \"Council verdict\""), "{plan_skill:?}");
     }
 
     #[test]

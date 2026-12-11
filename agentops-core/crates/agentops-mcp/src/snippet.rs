@@ -962,12 +962,12 @@ mod tests {
         assert!(md.contains("description: \"Claim a queued row"));
     }
 
-    /// Exactly `n` days before now. A fixed time of day ("12:00:00") made
-    /// "100 days ago" read as 99 whenever the tests ran before noon UTC.
+    /// Midnight `n` days back: always between `n` and `n + 1` days old, so
+    /// it reads as `n` at any time of day (noon read as `n - 1` before 12:00
+    /// UTC).
     fn days_ago(n: i64) -> String {
-        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - n * 86_400;
-        let s = t.rem_euclid(86_400);
-        format!("{} {:02}:{:02}:{:02}", agentops_graph::civil_date(t.div_euclid(86_400)), s / 3600, s % 3600 / 60, s % 60)
+        let today = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 / 86_400;
+        format!("{} 00:00:00", agentops_graph::civil_date(today - n))
     }
 
     fn stored_at(id: i64, name: &str) -> Stored {

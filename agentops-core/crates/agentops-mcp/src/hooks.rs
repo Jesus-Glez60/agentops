@@ -790,7 +790,7 @@ fn agentops_path<'a>(payload: &'a Value, repo: &'a str) -> &'a str {
 
 /// Sent on every later prompt of a planning episode instead of the full
 /// directive: never restart the flow mid-episode.
-const PLAN_FLOW_REMINDER: &str = "AgentOps task-start flow: you're mid-flow. Carry on from the step you're on, on the path you took: the full flow (recall, library-docs, pointed questions, audit-plan, then present with \"Research performed\" and \"Council verdict\"), or for a trivial change the short path (recall, pointed questions, then \"Research performed\" and \"Trivial change\"). Don't restart it.";
+const PLAN_FLOW_REMINDER: &str = "AgentOps task-start flow: you're mid-flow. Carry on from the step you're on, on the path you took: the full flow (recall, library-docs, pointed questions, audit-plan, then present with \"Research performed\" and \"Council verdict\"), or for a trivial change the short path (the plan skill, recall, pointed questions, then \"Research performed\" and \"Trivial change\"). Don't restart it.";
 
 /// Claude Code delivers a finished background task as a `UserPromptSubmit`
 /// whose prompt is the notification XML (spike, 2026-10-14), and a
@@ -1083,6 +1083,9 @@ fn is_memory_write(tool_name: &str, tool_input: &Value) -> bool {
 /// through anyway with a warning.
 pub const PLAN_NUDGE: &str = "plan_nudge";
 pub const PLAN_PRESENTED_INCOMPLETE: &str = "plan_presented_incomplete";
+/// A plan that passed the check, described by the path it took ("short
+/// path" or "full flow").
+pub const PLAN_PRESENTED: &str = "plan_presented";
 
 const RESEARCH_SECTION: (&str, &str) = ("Research performed", "recall first (the plan skill's gotcha/decision check) and record it under a \"Research performed\" heading");
 
@@ -1091,19 +1094,73 @@ const RESEARCH_SECTION: (&str, &str) = ("Research performed", "recall first (the
 const REQUIRED_PLAN_SECTIONS: &[(&str, &str)] = &[RESEARCH_SECTION, ("Council verdict", "run the audit-plan skill and put its verdict under a \"Council verdict\" heading")];
 
 /// The short path's sections and skills, for a trivial change
-/// (`is_short_path`): no library-docs, no audit-plan, no council.
+/// (`plan_path`): no library-docs, no audit-plan, no council.
 const SHORT_PATH_SECTIONS: &[(&str, &str)] = &[RESEARCH_SECTION, ("Trivial change", "list the file path(s) and a rough line count under a heading that starts with \"Trivial change\"")];
 const SHORT_PATH_SKILLS: &[&str] = &["plan"];
 
-/// Whether a plan takes the short path: a heading that starts with
-/// "trivial change" once its `#`s are stripped, with no "not" in it, and no
-/// "Council verdict" heading (a plan with both is judged as a full one).
-/// `headings` are the plan's heading lines, lowercased. Not
+/// The files a short-path plan may never touch: the flow's own enforcement
+/// (decision 722386). They're fixed names, so unlike the other criteria
+/// (auth, payment, data paths), which the agent declares, the check can
+/// verify them against the plan's "Trivial change" section.
+const SHORT_PATH_EXCLUDED_FILES: &[&str] = &["hooks.rs", "plan-flow.md", "plan.md", "audit-plan.md"];
+
+/// A plan's heading lines, lowercased, leaving out `#` lines inside fenced
+/// code blocks (a shell comment there isn't a heading).
+fn plan_headings(plan: &str) -> Vec<String> {
+    let mut in_fence = false;
+    let mut headings = Vec::new();
+    for line in plan.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+        } else if !in_fence && t.starts_with('#') {
+            headings.push(t.to_lowercase());
+        }
+    }
+    headings
+}
+
+/// Which flow a presented plan is held to.
+#[derive(Debug, PartialEq)]
+enum PlanPath {
+    Full,
+    Short,
+    /// It has a "Trivial change" heading that doesn't qualify, and why:
+    /// held to the full flow, and the send-back says so.
+    Disqualified(String),
+}
+
+/// The short path: a heading that starts with "trivial change" once its
+/// `#`s are stripped, with no negation in it ("not", "never", "-n't"), no
+/// "Council verdict" heading (a plan with both is judged as a full one),
+/// and no excluded file named in its section. Not
 /// `agentops_retrieval::trivial`, which classifies prompts, not plans.
-fn is_short_path(headings: &[String]) -> bool {
-    let text = |h: &String| h.trim_start().trim_start_matches('#').trim().to_string();
-    let trivial = headings.iter().map(text).any(|h| h.starts_with("trivial change") && !h.split(|c: char| !c.is_alphanumeric()).any(|w| w == "not"));
-    trivial && !headings.iter().any(|h| h.contains("council verdict"))
+fn plan_path(plan: &str, headings: &[String]) -> PlanPath {
+    let strip = |h: &str| h.trim_start().trim_start_matches('#').trim().to_string();
+    let Some(heading) = headings.iter().map(|h| strip(h)).find(|h| h.starts_with("trivial change")) else {
+        return PlanPath::Full;
+    };
+    let negated = heading.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '’')).any(|w| matches!(w, "not" | "never" | "cannot") || w.ends_with("n't") || w.ends_with("n’t"));
+    if negated {
+        return PlanPath::Disqualified("its \"Trivial change\" heading is negated".into());
+    }
+    if headings.iter().any(|h| h.contains("council verdict")) {
+        return PlanPath::Full;
+    }
+    // The section: from the trivial heading up to the next heading.
+    let lines: Vec<&str> = plan.lines().collect();
+    let is_heading = |l: &&str| l.trim_start().starts_with('#');
+    let section = match lines.iter().position(|l| is_heading(l) && strip(&l.to_lowercase()).starts_with("trivial change")) {
+        Some(i) => {
+            let end = lines[i + 1..].iter().position(is_heading).map_or(lines.len(), |j| i + 1 + j);
+            lines[i..end].join("\n").to_lowercase()
+        }
+        None => String::new(),
+    };
+    if let Some(file) = SHORT_PATH_EXCLUDED_FILES.iter().find(|f| section.contains(*f)) {
+        return PlanPath::Disqualified(format!("its \"Trivial change\" section names {file}, part of the flow's own enforcement"));
+    }
+    PlanPath::Short
 }
 
 /// Soft enforcement of the task-start flow (milestone 1, item 6). On
@@ -1121,8 +1178,9 @@ fn check_presented_plan(store: &dyn GraphStore, repo: &str, session_id: &str, to
     let Some(plan) = tool_input.get("plan").and_then(|v| v.as_str()) else {
         return Ok(None);
     };
-    let headings: Vec<String> = plan.lines().filter(|l| l.trim_start().starts_with('#')).map(|l| l.to_lowercase()).collect();
-    let (sections, skills) = if is_short_path(&headings) { (SHORT_PATH_SECTIONS, SHORT_PATH_SKILLS) } else { (REQUIRED_PLAN_SECTIONS, FLOW_SKILLS) };
+    let headings = plan_headings(plan);
+    let path = plan_path(plan, &headings);
+    let (sections, skills) = if path == PlanPath::Short { (SHORT_PATH_SECTIONS, SHORT_PATH_SKILLS) } else { (REQUIRED_PLAN_SECTIONS, FLOW_SKILLS) };
     let missing: Vec<&(&str, &str)> = sections.iter().filter(|(name, _)| !headings.iter().any(|h| h.contains(&name.to_lowercase()))).collect();
 
     // Evidence that the flow ran, from this episode only (after the last
@@ -1140,10 +1198,17 @@ fn check_presented_plan(store: &dyn GraphStore, repo: &str, session_id: &str, to
         }
     }
     if missing.is_empty() && unrun.is_empty() {
+        // Which path passed, so the short path's use can be reviewed
+        // against its revert criterion (decision 722386).
+        let taken = if path == PlanPath::Short { "short path" } else { "full flow" };
+        store.record_session_event(repo, session_id, "ExitPlanMode", taken, None, PLAN_PRESENTED)?;
         return Ok(None);
     }
 
     let mut problems = Vec::new();
+    if let PlanPath::Disqualified(why) = &path {
+        problems.push(format!("{why}, so the full flow applies"));
+    }
     if !missing.is_empty() {
         problems.push(format!("this plan has no {} section", missing.iter().map(|(name, _)| format!("\"{name}\"")).collect::<Vec<_>>().join(" and ")));
     }
@@ -2319,6 +2384,17 @@ mod tests {
             ("# P\n## Research performed\nx\nThis is a trivial change.", true, false, Some(&["library-docs", "audit-plan"])),
             ("# P\n## Research performed\nx\n## Why this is not a trivial change\n", true, false, Some(&["library-docs", "audit-plan"])),
             ("# P\n## Research performed\nx\n## Trivial change\nx\n## Council verdict\nskipped", true, false, Some(&["library-docs", "audit-plan"])),
+            // A heading that reaches the negation check, and its contractions.
+            ("# P\n## Research performed\nx\n## Trivial change: not applicable\nx", true, false, Some(&["negated", "full flow", "audit-plan"])),
+            ("# P\n## Research performed\nx\n## Trivial change (isn't)\nx", true, false, Some(&["negated", "audit-plan"])),
+            // A word that merely contains "not" is no negation.
+            ("# P\n## Research performed\nx\n## Trivial change — notes.md\nnotes.md, 2 lines", true, false, None),
+            // The flow's own enforcement can never take the short path.
+            ("# P\n## Research performed\nx\n## Trivial change\nagentops-mcp/src/hooks.rs, 2 lines", true, false, Some(&["hooks.rs", "full flow", "library-docs"])),
+            ("# P\n## Research performed\nx\n## Trivial change\nprompts/shared/plan-flow.md, 1 line", true, false, Some(&["plan-flow.md"])),
+            // `#` lines in a code fence are not headings, either way.
+            ("# P\n## Research performed\nx\n```sh\n# trivial change\n```\n", true, false, Some(&["library-docs", "audit-plan"])),
+            ("# P\n## Research performed\nx\n## Trivial change\nREADME.md, 1 line\n```sh\n# council verdict\n```", true, false, None),
         ];
         for (plan, recall, full, expected) in cases {
             let (_dir, store, repo) = store();
@@ -2332,7 +2408,11 @@ mod tests {
             }
             let out = present(store.as_ref(), &repo, Some(plan));
             match expected {
-                None => assert!(out.is_none(), "{plan:?} should pass: {out:?}"),
+                None => {
+                    assert!(out.is_none(), "{plan:?} should pass: {out:?}");
+                    let taken: Vec<String> = store.session_events(&repo, "s").unwrap().into_iter().filter(|e| e.event_kind == PLAN_PRESENTED).map(|e| e.description).collect();
+                    assert_eq!(taken, [if *full { "full flow" } else { "short path" }], "{plan:?}");
+                }
                 Some(words) => {
                     let reason = out.as_ref().and_then(|o| o["hookSpecificOutput"]["permissionDecisionReason"].as_str()).unwrap_or_else(|| panic!("{plan:?} should be sent back: {out:?}"));
                     for word in *words {
@@ -2348,6 +2428,22 @@ mod tests {
         assert_eq!(present(store.as_ref(), &repo, Some(TRIVIAL)).unwrap()["hookSpecificOutput"]["permissionDecision"], "deny");
         let second = present(store.as_ref(), &repo, Some(TRIVIAL)).unwrap();
         assert!(second["hookSpecificOutput"].get("permissionDecision").is_none() && second["systemMessage"].as_str().unwrap().contains("recall"), "{second}");
+    }
+
+    /// The longer directive still arrives whole behind a full set of pins:
+    /// pins come first, and the cap trims the seed, not the flow.
+    #[test]
+    fn the_whole_flow_directive_fits_behind_a_full_set_of_pins() {
+        let (_dir, store, repo) = store();
+        for i in 0..40 {
+            let id = gotcha(store.as_ref(), &repo, &format!("Standing rule number {i} about how this repo is worked on"), &"a long standing rule body ".repeat(12));
+            store.set_curation(&repo, id, agentops_graph::NodeProminence::Pinned, None).unwrap();
+        }
+        let out = prompt(store.as_ref(), &repo, "plan a change to the hooks", "plan");
+        let directive = plan_flow_directive("r");
+        let last = directive.trim_end().lines().last().unwrap();
+        assert!(out.contains(last), "the directive's last line was cut: {out}");
+        assert!(out.chars().count() <= crate::budget::PLAN_FLOW_BUDGET + crate::budget::PIN_BUDGET, "{}", out.chars().count());
     }
 
     #[test]
