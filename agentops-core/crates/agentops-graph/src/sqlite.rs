@@ -1888,6 +1888,19 @@ mod tests {
         assert!(store.get_embedding("repo-a", 999_999).unwrap().is_none());
     }
 
+    /// The `search_similar` contract is L2 distance, the same on Postgres
+    /// (gotcha 744217): cosine 0.6 is sqrt(0.8).
+    #[test]
+    fn search_similar_returns_l2_distance() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let id = upsert_node(&store, node("repo-a", NodeKind::Gotcha, None, Some("g"))).unwrap();
+        let mut v = vec![0.0_f32; EMBEDDING_DIM];
+        (v[0], v[1]) = (0.6, 0.8);
+        store.set_embedding("repo-a", id, &v).unwrap();
+        let d = store.search_similar("repo-a", &unit_vec(0), 1, Some(NodeKind::Gotcha)).unwrap()[0].1;
+        assert!((d - 0.8_f32.sqrt()).abs() < 1e-4, "got {d}");
+    }
+
     #[test]
     fn search_similar_ranks_nearest_first() {
         let store = SqliteGraphStore::open_in_memory().unwrap();

@@ -725,18 +725,24 @@ impl GraphStore for PostgresGraphStore {
             let vector = pgvector::Vector::from(embedding.to_vec());
             let top_k = top_k as i64;
 
+            // `<=>` is pgvector's cosine distance (1 - cos); the trait's
+            // contract is L2, as sqlite-vec returns. For the L2-normalized
+            // vectors every embedder here writes, L2 = sqrt(2 * (1 - cos)).
+            // Ordering stays on `<=>`, so the cosine index still serves it.
+            // Returning `<=>` raw made every `1 - d^2/2` caller read ~0.95
+            // for unrelated nodes (gotcha 744217).
             let rows = match kind {
                 Some(k) => {
                     client
                         .query(
-                            "SELECT *, embedding <=> $1 AS distance FROM nodes WHERE repo = $2 AND kind = $3 AND embedding IS NOT NULL ORDER BY embedding <=> $1 LIMIT $4",
+                            "SELECT *, sqrt(greatest(2 * (embedding <=> $1), 0)) AS distance FROM nodes WHERE repo = $2 AND kind = $3 AND embedding IS NOT NULL ORDER BY embedding <=> $1 LIMIT $4",
                             &[&vector, &repo, &k.as_db_str(), &top_k],
                         )
                         .await?
                 }
                 None => {
                     client
-                        .query("SELECT *, embedding <=> $1 AS distance FROM nodes WHERE repo = $2 AND embedding IS NOT NULL ORDER BY embedding <=> $1 LIMIT $3", &[&vector, &repo, &top_k])
+                        .query("SELECT *, sqrt(greatest(2 * (embedding <=> $1), 0)) AS distance FROM nodes WHERE repo = $2 AND embedding IS NOT NULL ORDER BY embedding <=> $1 LIMIT $3", &[&vector, &repo, &top_k])
                         .await?
                 }
             };
@@ -2263,6 +2269,23 @@ mod tests {
         assert_eq!(hits[0].0.id, close, "the near vector must rank first: {hits:?}");
 
         store.delete_nodes("pg-repo-g", &[close, far, other_kind]).unwrap();
+    }
+
+    /// The `search_similar` contract is L2 distance on every store, so
+    /// `1 - d^2/2` is the cosine here as on SQLite (gotcha 744217).
+    #[test]
+    fn search_similar_returns_l2_distance_like_sqlite() {
+        let store = require_store!();
+        let repo = unique_repo("pg-l2");
+        let id = upsert_node(&store, node(&repo, NodeKind::Gotcha, None, Some("g"))).unwrap();
+        let mut v = vec![0.0_f32; EMBEDDING_DIM];
+        (v[0], v[1]) = (0.6, 0.8);
+        store.set_embedding(&repo, id, &v).unwrap();
+        let hits = store.search_similar(&repo, &unit_vec(0), 1, Some(NodeKind::Gotcha)).unwrap();
+        let d = hits[0].1;
+        assert!((d - 0.8_f32.sqrt()).abs() < 1e-4, "cosine 0.6 is L2 sqrt(0.8), got {d}");
+        assert!((1.0 - d * d / 2.0 - 0.6).abs() < 1e-4);
+        store.wipe_repo(&repo).unwrap();
     }
 
     #[test]

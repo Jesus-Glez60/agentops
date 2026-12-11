@@ -1282,6 +1282,9 @@ pub trait GraphStore {
     /// *specific* node id rather than a KNN search's already-ranked list.
     fn get_embedding(&self, repo: &str, node_id: i64) -> Result<Option<Vec<f32>>>;
     /// KNN search — nearest first, `distance` as the score (lower = closer).
+    /// `distance` is L2 on every store (Postgres converts its cosine
+    /// distance), so for the normalized vectors written here cosine is
+    /// `1 - distance^2 / 2` everywhere (gotcha 744217).
     /// `kind`, if given, restricts results to one `NodeKind` (e.g. only
     /// `Gotcha`/`Decision` for a "what do we already know" search, vs. only
     /// `Symbol` for "what code does this").
