@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use agentops_graph::{upsert_node, EdgeRelation, GraphStore, NewNode, NodeKind};
+use agentops_graph::{upsert_node, EdgeRelation, GraphStore, NewNode, Node, NodeKind};
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
@@ -252,14 +252,140 @@ fn match_names_in_text(candidates: &[(i64, &str)], text: &str, min_name_len: usi
     Ok(matches)
 }
 
+/// A name a bare-word match can be trusted for: `snake_case` or with a
+/// second capital (`ReviewConfig`). `Command`, `connect` or `proxy` are
+/// also English words.
+pub fn distinctive(name: &str) -> bool {
+    name.contains('_') || name.chars().skip(1).any(|c| c.is_uppercase())
+}
+
+/// Files with at most this many symbols are named for their symbols: a note
+/// on `proxy.ts` is about `proxy`, one on `main.rs` is not about every enum
+/// in it.
+pub const SMALL_FILE_SYMBOLS: usize = 3;
+
+/// A name shorter than this that isn't distinctive (`repo`, `hook`, `run`)
+/// is everyday vocabulary in notes, even in backticks: in backticks it
+/// counts only when the note also names the symbol's file.
+pub const SHORT_NAME: usize = 5;
+
+fn is_source_ext(ext: &str) -> bool {
+    matches!(ext, "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "cs")
+}
+
+/// The source files `text` names, by file name (`apps/web/vitest.setup.mts`
+/// gives `vitest.setup.mts`).
+fn files_named(text: &str) -> std::collections::HashSet<&str> {
+    text.split(|c: char| c.is_whitespace() || "`'\"()[]<>,;".contains(c))
+        .map(|token| token.trim_end_matches(['.', '\'', '!', '?', ':']))
+        .filter(|token| token.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && is_source_ext(ext)))
+        .map(|token| token.rsplit(['/', ':']).next().unwrap_or(token))
+        .collect()
+}
+
+/// Whether `text` means `symbol` rather than merely containing its name as
+/// a word, which is all an `Affects` edge proves (`WordBoundaryMatcher`).
+/// A distinctive name is enough. Otherwise a note that names source files,
+/// none of them the symbol's, is about other code; else any of: the name qualified by its own container; the
+/// name in backticks or called, not qualified by some other container; or
+/// the symbol's file named when that file is small. A gotcha saying
+/// "Command-only", one about cmdk's `Command` in `.tsx` files, or one about
+/// `PostgresGraphStore::connect()` naming `tools.rs`, is not about the
+/// CLI's `Command` enum or `connect` (gotcha 738688).
+pub fn names_specifically(text: &str, symbol: &Node, file_symbols: usize) -> bool {
+    let Some(name) = symbol.name.as_deref().filter(|n| !n.is_empty()) else { return false };
+    if distinctive(name) {
+        return true;
+    }
+    let path = symbol.path.as_deref().unwrap_or("");
+    let own_file = path.rsplit('/').next().unwrap_or(path);
+    let named = files_named(text);
+    if !named.is_empty() && !named.contains(own_file) {
+        return false;
+    }
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    // Occurrences of `name` as a word, not after `::` or `.` (another
+    // container's member).
+    let unqualified = |hay: &str| -> Vec<usize> {
+        hay.match_indices(name).map(|(i, _)| i).filter(|&i| !hay[..i].ends_with(is_ident) && !hay[i + name.len()..].starts_with(is_ident) && !hay[..i].ends_with("::") && !hay[..i].ends_with('.')).collect()
+    };
+    // In backticks a name glued to `-`, `/` or `.` is part of a command or a
+    // path (`hook-capture`, `agentops-cli/src`), not the symbol.
+    let in_code = |span: &str| unqualified(span).into_iter().any(|i| !span[..i].ends_with(['-', '/']) && !span[i + name.len()..].starts_with(['-', '/', '.']));
+    let in_backticks = (name.chars().count() >= SHORT_NAME || named.contains(own_file)) && text.split('`').skip(1).step_by(2).any(in_code);
+    let qualified = symbol.container.as_deref().is_some_and(|c| text.contains(&format!("{c}::{name}")) || text.contains(&format!("{c}.{name}")));
+    let called = unqualified(text).into_iter().any(|i| text[i + name.len()..].starts_with('('));
+    let file = !own_file.is_empty() && file_symbols <= SMALL_FILE_SYMBOLS && named.contains(own_file);
+    in_backticks || qualified || called || file
+}
+
 /// Cheap, no-network default symbol matcher: word-boundary regex over
 /// `note_body`, returning **all** matches above `min_name_len` characters
 /// (one note can affect several symbols), ranked longest-name-first so a
 /// more specific match wins over a short substring collision.
+///
+/// A word-boundary hit only proves the name appears as a word, so each one
+/// must also pass `names_specifically`: a gotcha saying "Command-only" is not
+/// about a `Command` enum (gotcha 738688).
 pub fn match_symbols(store: &dyn GraphStore, repo: &str, note_body: &str, min_name_len: usize) -> Result<Vec<(i64, usize)>> {
     let all_symbols = store.nodes_by_kind(repo, NodeKind::Symbol)?;
     let candidates: Vec<(i64, &str)> = all_symbols.iter().filter_map(|s| s.name.as_deref().map(|n| (s.id, n))).collect();
-    match_names_in_text(&candidates, note_body, min_name_len)
+    let per_file = symbols_per_file(&all_symbols);
+    let by_id: HashMap<i64, &agentops_graph::Node> = all_symbols.iter().map(|s| (s.id, s)).collect();
+    Ok(match_names_in_text(&candidates, note_body, min_name_len)?
+        .into_iter()
+        .filter(|(id, _)| by_id.get(id).is_some_and(|s| names_specifically(note_body, s, file_count(&per_file, s))))
+        .collect())
+}
+
+fn symbols_per_file(symbols: &[agentops_graph::Node]) -> HashMap<&str, usize> {
+    let mut out: HashMap<&str, usize> = HashMap::new();
+    for s in symbols {
+        *out.entry(s.path.as_deref().unwrap_or("")).or_default() += 1;
+    }
+    out
+}
+
+fn file_count(per_file: &HashMap<&str, usize>, symbol: &agentops_graph::Node) -> usize {
+    per_file.get(symbol.path.as_deref().unwrap_or("")).copied().unwrap_or(0)
+}
+
+/// An `Affects` edge `relink` found that its note doesn't name its symbol
+/// specifically.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct StaleLink {
+    pub edge_id: i64,
+    pub note_id: i64,
+    pub note: String,
+    pub symbol: String,
+}
+
+/// Walks every memory's existing `Affects` edges (ingestion only ever adds
+/// them) and returns those whose note fails `names_specifically` for its
+/// symbol: links the old word-only matcher made. With `apply`, deletes
+/// them. Recomputed on every call, so an apply removes exactly what a
+/// report run at the same moment lists.
+pub fn relink(store: &dyn GraphStore, repo: &str, apply: bool) -> Result<Vec<StaleLink>> {
+    let symbols = store.nodes_by_kind(repo, NodeKind::Symbol)?;
+    let per_file = symbols_per_file(&symbols);
+    let by_id: HashMap<i64, &agentops_graph::Node> = symbols.iter().map(|s| (s.id, s)).collect();
+    let mut stale = Vec::new();
+    for kind in [NodeKind::Gotcha, NodeKind::Decision, NodeKind::Note] {
+        for note in store.nodes_by_kind(repo, kind)? {
+            let text = format!("{}\n{}", note.name.as_deref().unwrap_or(""), note.content.as_deref().unwrap_or(""));
+            for edge in store.edges_from(repo, note.id)?.into_iter().filter(|e| e.relation == EdgeRelation::Affects) {
+                let Some(symbol) = by_id.get(&edge.dst_id) else { continue };
+                if !names_specifically(&text, symbol, file_count(&per_file, symbol)) {
+                    let label = format!("{}::{}", symbol.path.as_deref().unwrap_or(""), symbol.name.as_deref().unwrap_or(""));
+                    stale.push(StaleLink { edge_id: edge.id, note_id: note.id, note: note.name.clone().unwrap_or_default(), symbol: label });
+                }
+            }
+        }
+    }
+    if apply && !stale.is_empty() {
+        store.delete_edges_batch(repo, &stale.iter().map(|s| s.edge_id).collect::<Vec<_>>())?;
+    }
+    Ok(stale)
 }
 
 /// Fallback same-file symbol reference detection for files where
@@ -462,7 +588,8 @@ pub fn ingest_vault(store: &dyn GraphStore, repo: &str, notes: &[VaultNote], mat
             summary.written_ids.push(note_id);
         }
 
-        let targets = matcher.match_symbols(store, repo, &note.body)?;
+        // The title too: review and relink judge links on title + body.
+        let targets = matcher.match_symbols(store, repo, &format!("{}\n{}", note.title, note.body))?;
         let connected = connect_many(store, repo, note_id, &targets, EdgeRelation::Affects, bump_confirmed_at)?;
         summary.edges_written += connected.added;
         summary.edges_reinforced += connected.reinforced;
@@ -607,11 +734,68 @@ mod tests {
         upsert_node(&store, node("demo", "b.rs", "session")).unwrap();
         upsert_node(&store, node("demo", "c.rs", "id")).unwrap();
 
-        let matches = match_symbols(&store, "demo", "Calls enrichZohoContact during session id lookup.", 4).unwrap();
+        let matches = match_symbols(&store, "demo", "Calls enrichZohoContact during `session()` id lookup.", 4).unwrap();
         let lens: Vec<_> = matches.iter().map(|(_, len)| *len).collect();
         assert_eq!(matches.len(), 2, "the 2-char name below min_name_len must be excluded: {matches:?}");
         assert!(lens.contains(&"enrichZohoContact".len()));
         assert!(lens.contains(&"session".len()));
+    }
+
+    #[test]
+    fn match_symbols_drops_a_word_only_match() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        for i in 0..5 {
+            upsert_node(&store, node("demo", "src/main.rs", &format!("helper_{i}"))).unwrap();
+        }
+        let command = upsert_node(&store, node("demo", "src/main.rs", "Command")).unwrap();
+        let prose = "$ARGUMENTS is a Claude Code Command-only templating variable";
+        assert!(match_symbols(&store, "demo", prose, 4).unwrap().is_empty(), "a word in prose is not the enum (gotcha 738688)");
+        let cmdk = "Rendering `Command` (cmdk) throws; stubbed in `apps/web/vitest.setup.mts`";
+        assert!(match_symbols(&store, "demo", cmdk, 4).unwrap().is_empty(), "another language's Command");
+        let real = "Add the variant to the `Command` enum in main.rs";
+        assert_eq!(match_symbols(&store, "demo", real, 4).unwrap().iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![command]);
+    }
+
+    fn note(store: &SqliteGraphStore, title: &str, body: &str) -> i64 {
+        upsert_node(store, NewNode { kind: NodeKind::Gotcha, repo: "demo".into(), path: Some(format!("vault:{title}.md")), name: Some(title.into()), container: None, start_line: None, end_line: None, content: Some(body.into()) }).unwrap()
+    }
+
+    /// Links made before the stricter matcher: one false (prose only), one
+    /// that names its symbol (as an LLM-assisted match would have kept).
+    fn stale_and_real_links() -> (SqliteGraphStore, i64, i64) {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        for i in 0..5 {
+            upsert_node(&store, node("demo", "src/main.rs", &format!("helper_{i}"))).unwrap();
+        }
+        let command = upsert_node(&store, node("demo", "src/main.rs", "Command")).unwrap();
+        let false_note = note(&store, "cmdk polyfills", "Command palette components need ResizeObserver");
+        let real_note = note(&store, "clap enum order", "New variants of `Command` go before Snippet");
+        let stale = store.add_edge("demo", false_note, command, EdgeRelation::Affects).unwrap();
+        let kept = store.add_edge("demo", real_note, command, EdgeRelation::Affects).unwrap();
+        (store, stale, kept)
+    }
+
+    #[test]
+    fn relink_report_lists_failing_existing_edges() {
+        let (store, stale, _) = stale_and_real_links();
+        let report = relink(&store, "demo", false).unwrap();
+        assert_eq!(report.iter().map(|l| (l.edge_id, l.note.as_str(), l.symbol.as_str())).collect::<Vec<_>>(), vec![(stale, "cmdk polyfills", "src/main.rs::Command")]);
+        assert_eq!(store.edges_from("demo", report[0].note_id).unwrap().len(), 1, "a report changes nothing");
+    }
+
+    #[test]
+    fn relink_apply_keeps_an_llm_matched_edge_that_names_its_symbol() {
+        let (store, stale, kept) = stale_and_real_links();
+        assert_eq!(relink(&store, "demo", true).unwrap().len(), 1);
+        let left: Vec<i64> = store.all_edges("demo").unwrap().into_iter().map(|e| e.id).collect();
+        assert!(left.contains(&kept) && !left.contains(&stale));
+    }
+
+    #[test]
+    fn relink_apply_is_idempotent() {
+        let (store, _, _) = stale_and_real_links();
+        relink(&store, "demo", true).unwrap();
+        assert!(relink(&store, "demo", true).unwrap().is_empty());
     }
 
     #[test]

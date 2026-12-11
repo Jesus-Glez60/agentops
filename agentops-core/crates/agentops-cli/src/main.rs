@@ -536,6 +536,16 @@ enum Command {
         #[command(subcommand)]
         action: LibrarianAction,
     },
+    /// Lists the note-to-symbol links whose note doesn't name its symbol
+    /// specifically (left by the old word-only matcher); --apply deletes
+    /// them. Runs on the hosted server when this repo is connected to one.
+    Relink {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Delete the listed links (review the dry run first).
+        #[arg(long)]
+        apply: bool,
+    },
     /// Reviews this branch's changes against the repo's recorded decisions
     /// and gotchas: which ones govern the code you changed, with evidence.
     /// Runs on the hosted server when this repo is connected to one.
@@ -1192,6 +1202,7 @@ fn main() -> Result<()> {
         Command::Doctor { action } => match action {
             DoctorAction::Hooks { path } => doctor_cmd::hooks(&path),
         },
+        Command::Relink { path, apply } => review_cmd::relink(&path, apply),
         Command::Review { action: Some(ReviewAction::InstallHook { path }), .. } => review_cmd::install_hook(&path),
         Command::Review { path, hook: true, .. } => review_cmd::hook(&path),
         Command::Review { action: Some(ReviewAction::Dismiss { fingerprint, reason, category, path }), .. } => review_cmd::feedback(&path, &fingerprint, "dismissed", reason.as_deref(), category.as_deref()),

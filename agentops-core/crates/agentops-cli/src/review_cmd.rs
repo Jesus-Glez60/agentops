@@ -195,6 +195,32 @@ pub(crate) fn install_hook(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `agentops relink [--apply]`: the stale note-to-symbol links, listed or
+/// deleted where this repo's memory lives.
+pub(crate) fn relink(path: &Path, apply: bool) -> Result<()> {
+    let text = match read_remote_marker(path) {
+        Some(marker) => {
+            let tool = if apply { "relink_apply" } else { "relink_report" };
+            let text = crate::mcp_client::call_tool(&marker.server_url, &marker.api_key, tool, json!({ "path": marker.connection_id }))?;
+            text.lines().take_while(|l| !l.starts_with("result: ")).map(|l| format!("{l}\n")).collect()
+        }
+        None => {
+            let store = agentops_mcp::open_store(path)?;
+            let stale = agentops_notes::relink(store.as_ref(), &agentops_mcp::repo_name(path), apply)?;
+            let mut out = format!("{} link(s) {}.\n", stale.len(), if apply { "removed" } else { "would be removed" });
+            for l in &stale {
+                out.push_str(&format!("- \"{}\" -> {}\n", l.note, l.symbol));
+            }
+            out
+        }
+    };
+    print!("{text}");
+    if !apply {
+        println!("Nothing was changed. Run `agentops relink --apply` to delete these.");
+    }
+    Ok(())
+}
+
 /// `agentops review stats`: reaction counts and precision, from where this
 /// repo's reviews run.
 pub(crate) fn stats(path: &Path) -> Result<()> {

@@ -179,6 +179,22 @@ fn tool_specs() -> Vec<ToolSpec> {
             handler: tool_review_changes,
         },
         ToolSpec {
+            name: "relink_report",
+            description: "Lists the note-to-symbol links (Affects edges) whose note doesn't name its symbol specifically: links the old word-only matcher made, such as a gotcha saying \"Command-only\" linked to a `Command` enum. They mislead get_symbol, work recall and docgen badges. Writes nothing; relink_apply deletes exactly these, after the user has reviewed this list.",
+            access: AccessMode::Advisor,
+            annotations: READ_ONLY,
+            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "limit": { "type": "integer", "description": "Links listed in the text, default 200; the count is always the full one." } }, "required": ["path"] }),
+            handler: tool_relink_report,
+        },
+        ToolSpec {
+            name: "relink_apply",
+            description: "Deletes the links relink_report lists, recomputed now. Call it only after the user reviewed relink_report's list and said to apply it.",
+            access: AccessMode::Full,
+            annotations: ToolAnnotations { read_only_hint: false, destructive_hint: true, idempotent_hint: true, open_world_hint: false },
+            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }),
+            handler: tool_relink_apply,
+        },
+        ToolSpec {
             name: "review_stats",
             description: "Counts the reactions to this repo's review findings by category and state, and the precision they give: accepted / (accepted + dismissed), resolved counted as accepted. Below 30 reactions the precision is labelled not meaningful, with its 95% interval.",
             access: AccessMode::Advisor,
@@ -968,6 +984,34 @@ fn tool_review_changes(args: &Value) -> anyhow::Result<String> {
         summary.push_str(&format!("\nNote: {n}"));
     }
     Ok(format!("{summary}\nresult: {}", serde_json::to_string(&report)?))
+}
+
+/// A relink run's links as text: grouped by note, at most `limit` lines.
+fn relink_text(stale: &[agentops_notes::StaleLink], limit: usize, verb: &str) -> String {
+    let notes: std::collections::BTreeSet<i64> = stale.iter().map(|l| l.note_id).collect();
+    let mut out = format!("{} link(s) from {} note(s) {verb}.\n", stale.len(), notes.len());
+    let mut sorted: Vec<&agentops_notes::StaleLink> = stale.iter().collect();
+    sorted.sort_by(|a, b| (a.note.as_str(), a.symbol.as_str()).cmp(&(b.note.as_str(), b.symbol.as_str())));
+    for l in sorted.iter().take(limit) {
+        out.push_str(&format!("- \"{}\" -> {}\n", l.note, l.symbol));
+    }
+    if stale.len() > limit {
+        out.push_str(&format!("... and {} more\n", stale.len() - limit));
+    }
+    out
+}
+
+fn tool_relink_report(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = repo_context(args)?;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200).clamp(1, 5000) as usize;
+    let stale = agentops_notes::relink(store.as_ref(), &repo, false)?;
+    Ok(format!("{}result: {}", relink_text(&stale, limit, "would be removed"), json!({ "count": stale.len() })))
+}
+
+fn tool_relink_apply(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = repo_context(args)?;
+    let removed = agentops_notes::relink(store.as_ref(), &repo, true)?;
+    Ok(format!("{}result: {}", relink_text(&removed, 50, "removed"), json!({ "removed": removed.len() })))
 }
 
 fn tool_review_stats(args: &Value) -> anyhow::Result<String> {
@@ -2165,7 +2209,7 @@ mod tests {
         }
         absent.sort_unstable();
         optional.sort_unstable();
-        assert_eq!(absent, ["generate_docs", "init_agents_md", "record_snippet_check", "record_snippet_install", "set_memory_class", "set_memory_scope", "set_repo_lifecycle", "update_task_status"]);
+        assert_eq!(absent, ["generate_docs", "init_agents_md", "record_snippet_check", "record_snippet_install", "relink_apply", "set_memory_class", "set_memory_scope", "set_repo_lifecycle", "update_task_status"]);
         assert_eq!(optional, ["add_note", "create_task", "explain_symbol", "ingest_notes", "persist_blueprint_doc", "review_feedback", "save_snippet", "scan_repo"]);
     }
 
@@ -2238,7 +2282,7 @@ mod tests {
         let session_id = "sess-cost-accounting";
 
         call_tool(AccessMode::Full, "scan_repo", &json!({ "path": path, "with_embeddings": true, "session_id": session_id })).unwrap();
-        call_tool(AccessMode::Full, "add_note", &json!({ "path": path, "title": "Helper workaround", "body": "helper has a known workaround for a long-standing bug that took a while to track down.", "session_id": session_id })).unwrap();
+        call_tool(AccessMode::Full, "add_note", &json!({ "path": path, "title": "Helper workaround", "body": "`helper()` has a known workaround for a long-standing bug that took a while to track down.", "session_id": session_id })).unwrap();
 
         let store = crate::store::open_store(std::path::Path::new(&path)).unwrap();
         let repo = crate::scan::repo_name(std::path::Path::new(&path));
@@ -2395,7 +2439,7 @@ mod tests {
         let path = dir.path().to_string_lossy().to_string();
 
         call_tool(AccessMode::Full, "scan_repo", &json!({ "path": path })).unwrap();
-        call_tool(AccessMode::Full, "add_note", &json!({ "path": path, "title": "Helper workaround", "body": "helper has a known workaround for a bug." })).unwrap();
+        call_tool(AccessMode::Full, "add_note", &json!({ "path": path, "title": "Helper workaround", "body": "`helper()` has a known workaround for a bug." })).unwrap();
 
         let store = crate::store::open_store(std::path::Path::new(&path)).unwrap();
         let repo = crate::scan::repo_name(std::path::Path::new(&path));

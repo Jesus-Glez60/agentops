@@ -3,6 +3,7 @@
 //! close in meaning to the added lines.
 
 use agentops_embeddings::Embedder;
+use agentops_notes::names_specifically;
 use agentops_graph::{EdgeRelation, GraphStore, Node, NodeKind, NodeProminence};
 use anyhow::Result;
 
@@ -36,73 +37,6 @@ pub fn affects(store: &dyn GraphStore, repo: &str, symbol: &Node, file_symbols: 
         }
     }
     Ok((out, in_degree))
-}
-
-/// A name a bare-word match can be trusted for: `snake_case` or with a
-/// second capital (`ReviewConfig`). `Command`, `connect` or `proxy` are
-/// also English words.
-fn distinctive(name: &str) -> bool {
-    name.contains('_') || name.chars().skip(1).any(|c| c.is_uppercase())
-}
-
-/// Files with at most this many symbols are named for their symbols: a note
-/// on `proxy.ts` is about `proxy`, one on `main.rs` is not about every enum
-/// in it.
-const SMALL_FILE_SYMBOLS: usize = 3;
-
-/// A name shorter than this that isn't distinctive (`repo`, `hook`, `run`)
-/// is everyday vocabulary in notes, even in backticks: in backticks it
-/// counts only when the note also names the symbol's file.
-const SHORT_NAME: usize = 5;
-
-fn is_source_ext(ext: &str) -> bool {
-    matches!(ext, "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "cs")
-}
-
-/// The source files `text` names, by file name (`apps/web/vitest.setup.mts`
-/// gives `vitest.setup.mts`).
-fn files_named(text: &str) -> std::collections::HashSet<&str> {
-    text.split(|c: char| c.is_whitespace() || "`'\"()[]<>,;".contains(c))
-        .map(|token| token.trim_end_matches(['.', '\'', '!', '?', ':']))
-        .filter(|token| token.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && is_source_ext(ext)))
-        .map(|token| token.rsplit(['/', ':']).next().unwrap_or(token))
-        .collect()
-}
-
-/// Whether `text` means `symbol` rather than merely containing its name as
-/// a word, which is all an `Affects` edge proves (`WordBoundaryMatcher`).
-/// A distinctive name is enough. Otherwise a note that names source files,
-/// none of them the symbol's, is about other code; else any of: the name qualified by its own container; the
-/// name in backticks or called, not qualified by some other container; or
-/// the symbol's file named when that file is small. A gotcha saying
-/// "Command-only", one about cmdk's `Command` in `.tsx` files, or one about
-/// `PostgresGraphStore::connect()` naming `tools.rs`, is not about the
-/// CLI's `Command` enum or `connect` (gotcha 738688).
-pub fn names_specifically(text: &str, symbol: &Node, file_symbols: usize) -> bool {
-    let Some(name) = symbol.name.as_deref().filter(|n| !n.is_empty()) else { return false };
-    if distinctive(name) {
-        return true;
-    }
-    let path = symbol.path.as_deref().unwrap_or("");
-    let own_file = path.rsplit('/').next().unwrap_or(path);
-    let named = files_named(text);
-    if !named.is_empty() && !named.contains(own_file) {
-        return false;
-    }
-    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-    // Occurrences of `name` as a word, not after `::` or `.` (another
-    // container's member).
-    let unqualified = |hay: &str| -> Vec<usize> {
-        hay.match_indices(name).map(|(i, _)| i).filter(|&i| !hay[..i].ends_with(is_ident) && !hay[i + name.len()..].starts_with(is_ident) && !hay[..i].ends_with("::") && !hay[..i].ends_with('.')).collect()
-    };
-    // In backticks a name glued to `-`, `/` or `.` is part of a command or a
-    // path (`hook-capture`, `agentops-cli/src`), not the symbol.
-    let in_code = |span: &str| unqualified(span).into_iter().any(|i| !span[..i].ends_with(['-', '/']) && !span[i + name.len()..].starts_with(['-', '/', '.']));
-    let in_backticks = (name.chars().count() >= SHORT_NAME || named.contains(own_file)) && text.split('`').skip(1).step_by(2).any(in_code);
-    let qualified = symbol.container.as_deref().is_some_and(|c| text.contains(&format!("{c}::{name}")) || text.contains(&format!("{c}.{name}")));
-    let called = unqualified(text).into_iter().any(|i| text[i + name.len()..].starts_with('('));
-    let file = !own_file.is_empty() && file_symbols <= SMALL_FILE_SYMBOLS && named.contains(own_file);
-    in_backticks || qualified || called || file
 }
 
 /// Lines that say nothing about behaviour on their own: blank, imports,
