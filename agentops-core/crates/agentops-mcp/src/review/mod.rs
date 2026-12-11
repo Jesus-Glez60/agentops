@@ -159,7 +159,7 @@ pub fn run_review(store: &dyn GraphStore, repo: &str, embedder: Option<&dyn Embe
     let impact = impact::impact(store, repo, &files, &outlines)?;
     let today = agentops_graph::utc_today();
     let mut similarity_hits = 0;
-    let mut unknown_dates = 0;
+    let mut unknown_dates: HashSet<i64> = HashSet::new();
     let mut touched = Vec::new();
     for t in impact.touched {
         let (memories, in_degree) = recall::affects(store, repo, &t.node, t.file_symbols, &today)?;
@@ -181,10 +181,12 @@ pub fn run_review(store: &dyn GraphStore, repo: &str, embedder: Option<&dyn Embe
         if let Some(cut) = &input.created_before {
             let created = store.created_at(repo, &hits.iter().map(|h| h.memory.id).collect::<Vec<_>>())?;
             hits.retain(|h| match created.get(&h.memory.id) {
-                // The first 19 characters compare as UTC on both stores.
-                Some(at) => at.get(..19).unwrap_or(at) < cut.as_str(),
+                // Both stores return UTC `YYYY-MM-DD HH:MM:SS`.
+                Some(at) => at.as_str() < cut.as_str(),
                 None => {
-                    unknown_dates += usize::from(!input.strict_dates);
+                    if !input.strict_dates {
+                        unknown_dates.insert(h.memory.id);
+                    }
                     !input.strict_dates
                 }
             });
@@ -199,8 +201,8 @@ pub fn run_review(store: &dyn GraphStore, repo: &str, embedder: Option<&dyn Embe
     if touched.is_empty() {
         notices.push("no indexed symbols touched".into());
     }
-    if unknown_dates > 0 {
-        notices.push(format!("{unknown_dates} cited memories have no creation time, so they may postdate the change (strict_dates leaves them out)"));
+    if !unknown_dates.is_empty() {
+        notices.push(format!("{} cited memories have no creation time, so they may postdate the change (strict_dates leaves them out)", unknown_dates.len()));
     }
 
     let (findings, overflow) = checks::attention(&touched, &checks::Caps { per_symbol: config.per_symbol_cap, per_run: config.per_run_cap });

@@ -121,6 +121,20 @@ mod tests {
     }
 
     #[test]
+    fn false_links_do_not_make_a_symbol_a_hub() {
+        use agentops_graph::{EdgeRelation, GraphStore, NewNode, SqliteGraphStore};
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let proxy = store.add_node(NewNode { kind: NodeKind::Symbol, repo: "r".into(), path: Some("apps/web/src/proxy.ts".into()), name: Some("proxy".into()), container: None, start_line: Some(1), end_line: Some(20), content: None }).unwrap();
+        for i in 0..16 {
+            let note = store.add_node(NewNode { kind: NodeKind::Gotcha, repo: "r".into(), path: None, name: Some(format!("note {i}")), container: None, start_line: None, end_line: None, content: Some("a reverse proxy in front of the server".into()) }).unwrap();
+            store.add_edge("r", note, proxy, EdgeRelation::Affects).unwrap();
+        }
+        let symbol = store.get_node("r", proxy).unwrap().unwrap();
+        let (memories, in_degree) = super::super::recall::affects(&store, "r", &symbol, 1, "2026-12-11").unwrap();
+        assert!(memories.is_empty() && in_degree == 0 && !is_hub(in_degree, (1, 20)), "16 prose mentions of the word are no hub");
+    }
+
+    #[test]
     fn a_non_hub_symbol_keeps_the_per_symbol_cap() {
         let symbols = vec![(touched(1, "save"), vec![hit(10, NodeProminence::Full, None), hit(11, NodeProminence::Full, None), hit(12, NodeProminence::Full, None)])];
         assert_eq!(attention(&symbols, &Caps { per_symbol: 2, per_run: 15 }).0.len(), 2);

@@ -1424,7 +1424,8 @@ pub trait GraphStore {
     fn snippet_uses(&self, repo: &str) -> Result<Vec<SnippetUse>>;
     /// Writes a row as it was (migrate-graph).
     fn restore_snippet_use(&self, repo: &str, row: &SnippetUse) -> Result<()>;
-    /// When each of `ids` was first inserted, for the ones that know it:
+    /// When each of `ids` was first inserted, as UTC `YYYY-MM-DD HH:MM:SS`, for
+    /// the ones that know it:
     /// nodes inserted before this column existed have none (unknown, never
     /// "very old"). Read here rather than as a `Node` field so the Postgres
     /// `SELECT *` sites need no TIMESTAMPTZ plumbing (gotcha 53953).

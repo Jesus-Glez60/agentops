@@ -180,7 +180,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "relink_report",
-            description: "Lists the note-to-symbol links (Affects edges) whose note doesn't name its symbol specifically: links the old word-only matcher made, such as a gotcha saying \"Command-only\" linked to a `Command` enum. They mislead get_symbol, work recall and docgen badges. Writes nothing; relink_apply deletes exactly these, after the user has reviewed this list.",
+            description: "Lists the note-to-symbol links (Affects edges) whose note doesn't name its symbol specifically: mostly links the old word-only matcher made (possibly some an older --llm-match ingest kept), such as a gotcha saying \"Command-only\" linked to a `Command` enum. They mislead get_symbol, work recall and docgen badges. Writes nothing; relink_apply deletes exactly these, after the user has reviewed this list.",
             access: AccessMode::Advisor,
             annotations: READ_ONLY,
             input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "limit": { "type": "integer", "description": "Links listed in the text, default 200; the count is always the full one." } }, "required": ["path"] }),

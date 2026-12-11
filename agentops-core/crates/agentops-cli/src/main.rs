@@ -537,8 +537,8 @@ enum Command {
         action: LibrarianAction,
     },
     /// Lists the note-to-symbol links whose note doesn't name its symbol
-    /// specifically (left by the old word-only matcher); --apply deletes
-    /// them. Runs on the hosted server when this repo is connected to one.
+    /// specifically (mostly left by the old word-only matcher, possibly some
+    /// an older --llm-match ingest kept); --apply deletes them. Runs on the hosted server when this repo is connected to one.
     Relink {
         #[arg(long, default_value = ".")]
         path: PathBuf,
@@ -3472,7 +3472,7 @@ fn ingest_notes(path: &Path, notes_dir: Option<&Path>, dry_run: bool, llm_classi
         let notes = agentops_notes::walk_vault(&resolved_notes_dir, classifier)?;
         println!("Found {} note(s) under {}", notes.len(), resolved_notes_dir.display());
         for note in &notes {
-            let matched_ids = matcher.match_symbols(store.as_ref(), &repo, &note.body)?;
+            let matched_ids = matcher.match_symbols(store.as_ref(), &repo, &format!("{}\n{}", note.title, note.body))?;
             let names: Vec<String> = matched_ids.iter().filter_map(|&id| store.get_node(&repo, id).ok().flatten().and_then(|n| n.name)).collect();
             println!("[{:?}] {} -> {}", note.note_type, note.title, if names.is_empty() { "(no match)".to_string() } else { names.join(", ") });
         }

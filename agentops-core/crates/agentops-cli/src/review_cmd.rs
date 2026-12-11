@@ -23,7 +23,12 @@ const HOOK_LINE: &str = "agentops review --hook || true";
 const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").args(args).current_dir(root).output().context("running git")?;
+    git_with(root, args, &[])
+}
+
+/// `git` with extra environment variables (`TZ=UTC` for dates).
+fn git_with(root: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
+    let out = Command::new("git").args(args).envs(env.iter().copied()).current_dir(root).output().context("running git")?;
     anyhow::ensure!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -139,8 +144,7 @@ pub(crate) fn measure(path: &Path, n: usize, local: bool, strict_dates: bool) ->
         let subject = git(&root, &["log", "-1", "--format=%s", sha])?.trim().to_string();
         let mut input = review_input(&root, &format!("{sha}^"), sha)?;
         // Review each commit against the memory as it stood then (gotcha 749723).
-        let committed = Command::new("git").args(["log", "-1", "--format=%cd", "--date=format-local:%Y-%m-%d %H:%M:%S", sha]).env("TZ", "UTC").current_dir(&root).output()?;
-        input.created_before = Some(String::from_utf8_lossy(&committed.stdout).trim().to_string());
+        input.created_before = Some(git_with(&root, &["log", "-1", "--format=%cd", "--date=format-local:%Y-%m-%d %H:%M:%S", sha], &[("TZ", "UTC")])?.trim().to_string());
         input.strict_dates = strict_dates;
         let added: usize = diff::parse(&input.diff).iter().map(|f| f.added.len()).sum();
         let start = Instant::now();

@@ -278,6 +278,8 @@ fn is_source_ext(ext: &str) -> bool {
 fn files_named(text: &str) -> std::collections::HashSet<&str> {
     text.split(|c: char| c.is_whitespace() || "`'\"()[]<>,;".contains(c))
         .map(|token| token.trim_end_matches(['.', '\'', '!', '?', ':']))
+        // `hook.rs:20`, `Foo.tsx:42:7` and `a.rs:3-9` name the file too.
+        .map(|token| token.trim_end_matches(|c: char| c.is_ascii_digit() || c == ':' || c == '-'))
         .filter(|token| token.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && is_source_ext(ext)))
         .map(|token| token.rsplit(['/', ':']).next().unwrap_or(token))
         .collect()
@@ -362,7 +364,9 @@ pub struct StaleLink {
 
 /// Walks every memory's existing `Affects` edges (ingestion only ever adds
 /// them) and returns those whose note fails `names_specifically` for its
-/// symbol: links the old word-only matcher made. With `apply`, deletes
+/// symbol: mostly links the old word-only matcher made, but also any an
+/// older `--llm-match` ingest kept for a note that describes a symbol
+/// without naming it, which a re-ingest won't restore. With `apply`, deletes
 /// them. Recomputed on every call, so an apply removes exactly what a
 /// report run at the same moment lists.
 pub fn relink(store: &dyn GraphStore, repo: &str, apply: bool) -> Result<Vec<StaleLink>> {
@@ -372,7 +376,8 @@ pub fn relink(store: &dyn GraphStore, repo: &str, apply: bool) -> Result<Vec<Sta
     let mut stale = Vec::new();
     for kind in [NodeKind::Gotcha, NodeKind::Decision, NodeKind::Note] {
         for note in store.nodes_by_kind(repo, kind)? {
-            let text = format!("{}\n{}", note.name.as_deref().unwrap_or(""), note.content.as_deref().unwrap_or(""));
+            // The text ingest matched: title and body, not the tags line.
+            let text = format!("{}\n{}", note.name.as_deref().unwrap_or(""), body_of(note.content.as_deref().unwrap_or("")));
             for edge in store.edges_from(repo, note.id)?.into_iter().filter(|e| e.relation == EdgeRelation::Affects) {
                 let Some(symbol) = by_id.get(&edge.dst_id) else { continue };
                 if !names_specifically(&text, symbol, file_count(&per_file, symbol)) {
@@ -534,6 +539,17 @@ pub fn content_with_tags(body: &str, tags: &[String]) -> String {
         return body.to_string();
     }
     format!("{body}\n\n{TAGS_MARKER}{} -->", tags.join(", "))
+}
+
+/// A node's content without the tags line `content_with_tags` appended: the
+/// note's body, as ingest matched it.
+pub fn body_of(content: &str) -> &str {
+    let trimmed = content.trim_end();
+    match trimmed.rsplit_once('\n') {
+        Some((body, last)) if last.trim().starts_with(TAGS_MARKER) => body.trim_end(),
+        None if trimmed.trim().starts_with(TAGS_MARKER) => "",
+        _ => content,
+    }
 }
 
 /// The tags `content_with_tags` stored in a node's content: only its last
@@ -789,6 +805,30 @@ mod tests {
         assert_eq!(relink(&store, "demo", true).unwrap().len(), 1);
         let left: Vec<i64> = store.all_edges("demo").unwrap().into_iter().map(|e| e.id).collect();
         assert!(left.contains(&kept) && !left.contains(&stale));
+    }
+
+    #[test]
+    fn a_file_with_a_line_number_still_counts_as_named() {
+        let mut run = agentops_graph::Node { id: 1, kind: NodeKind::Symbol, repo: "demo".into(), path: Some("src/hook.rs".into()), name: Some("run".into()), container: None, start_line: None, end_line: None, content: None, curated: false, prominence: agentops_graph::NodeProminence::Full, curation_reason: None, last_touched_at: None, memory_class: Default::default(), class_until: None, applies_to: None, provenance: Default::default() };
+        assert!(names_specifically("The `run` loop in `hook.rs:20` never exits", &run, 50));
+        assert!(names_specifically("see src/hook.rs:20:4 where `run` spins", &run, 50));
+        run.path = Some("src/other.rs".into());
+        assert!(!names_specifically("The `run` loop in `hook.rs:20-31` never exits", &run, 50), "names only another file");
+    }
+
+    #[test]
+    fn relink_ignores_the_tags_line_like_ingest_does() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        for i in 0..5 {
+            upsert_node(&store, node("demo", "src/main.rs", &format!("helper_{i}"))).unwrap();
+        }
+        let command = upsert_node(&store, node("demo", "src/main.rs", "Command")).unwrap();
+        // The body names the enum in main.rs; the tags line names another file.
+        let tagged = note(&store, "clap enum order", &content_with_tags("New variants of `Command` go before Snippet in main.rs", &["see lib.rs".to_string()]));
+        store.add_edge("demo", tagged, command, EdgeRelation::Affects).unwrap();
+        assert!(relink(&store, "demo", false).unwrap().is_empty(), "the tags line must not flip the verdict");
+        assert_eq!(body_of(&content_with_tags("body", &["t".to_string()])), "body");
+        assert_eq!(body_of("no tags here"), "no tags here");
     }
 
     #[test]

@@ -15,24 +15,24 @@ pub fn eligible(node: &Node, today: &str) -> bool {
 }
 
 /// The eligible memories with an `Affects` edge to `symbol` that name it
-/// specifically (`names_specifically`), and how many `Affects` edges reach
-/// it at all (a hub symbol has many). `file_symbols` is how many symbols
+/// specifically (`names_specifically`), and how many notes name it so
+/// (a hub symbol has many). False links aren't counted, so a short symbol
+/// isn't made a hub by notes that merely contain its name (gotcha 771888). `file_symbols` is how many symbols
 /// its file holds.
 pub fn affects(store: &dyn GraphStore, repo: &str, symbol: &Node, file_symbols: usize, today: &str) -> Result<(Vec<Node>, usize)> {
     let mut out: Vec<Node> = Vec::new();
     let mut in_degree = 0;
     for edge in store.edges_to(repo, symbol.id)? {
-        if edge.relation != EdgeRelation::Affects {
-            continue;
-        }
-        in_degree += 1;
-        if out.iter().any(|n| n.id == edge.src_id) {
+        if edge.relation != EdgeRelation::Affects || out.iter().any(|n| n.id == edge.src_id) {
             continue;
         }
         if let Some(note) = store.get_node(repo, edge.src_id)? {
-            let text = format!("{}\n{}", note.name.as_deref().unwrap_or(""), note.content.as_deref().unwrap_or(""));
-            if eligible(&note, today) && names_specifically(&text, symbol, file_symbols) {
-                out.push(note);
+            let text = format!("{}\n{}", note.name.as_deref().unwrap_or(""), agentops_notes::body_of(note.content.as_deref().unwrap_or("")));
+            if names_specifically(&text, symbol, file_symbols) {
+                in_degree += 1;
+                if eligible(&note, today) {
+                    out.push(note);
+                }
             }
         }
     }

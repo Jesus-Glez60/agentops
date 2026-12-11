@@ -1050,7 +1050,7 @@ impl GraphStore for PostgresGraphStore {
         }
         self.rt.block_on(async {
             let client = self.pool.get().await?;
-            let rows = client.query("SELECT id, created_at::text AS created_at FROM nodes WHERE repo = $1 AND id = ANY($2) AND created_at IS NOT NULL", &[&repo, &ids]).await?;
+            let rows = client.query("SELECT id, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') AS created_at FROM nodes WHERE repo = $1 AND id = ANY($2) AND created_at IS NOT NULL", &[&repo, &ids]).await?;
             Ok(rows.iter().map(|r| (r.get::<_, i64>(0), r.get::<_, String>(1))).collect())
         })
     }
@@ -2105,7 +2105,7 @@ mod tests {
         assert!(store.created_at(&repo, &[id]).unwrap().contains_key(&id), "the column default sets it");
         store.set_created_at(&repo, id, Some("2020-01-01 00:00:00+00")).unwrap();
         upsert_node(&store, NewNode { content: Some("changed".into()), ..node(&repo, NodeKind::Gotcha, Some("g.md"), Some("g")) }).unwrap();
-        assert!(store.created_at(&repo, &[id]).unwrap()[&id].starts_with("2020-01-01 00:00:00"), "an upsert keeps it");
+        assert_eq!(store.created_at(&repo, &[id]).unwrap()[&id], "2020-01-01 00:00:00", "an upsert keeps it, read back in UTC");
         store.set_created_at(&repo, id, None).unwrap();
         assert!(store.created_at(&repo, &[id]).unwrap().is_empty());
         store.wipe_repo(&repo).unwrap();
