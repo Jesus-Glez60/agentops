@@ -179,6 +179,63 @@ pub fn run_review(store: &dyn GraphStore, repo: &str, embedder: Option<&dyn Embe
     })
 }
 
+/// Fewer reactions than this and precision is "not meaningful".
+pub const MIN_REACTIONS: usize = 30;
+
+/// What people made of `repo`'s findings so far.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct ReviewStats {
+    /// `(category, state, count)`, sorted; `""` is a reaction recorded
+    /// without its category.
+    pub rows: Vec<(String, String, usize)>,
+    pub accepted: usize,
+    pub dismissed: usize,
+    /// accepted / (accepted + dismissed), with `resolved` counted as
+    /// accepted; `None` with no reactions.
+    pub precision: Option<f64>,
+    /// 95% Wilson interval around `precision`.
+    pub interval: Option<(f64, f64)>,
+    /// At least `MIN_REACTIONS` reactions.
+    pub meaningful: bool,
+}
+
+/// `repo`'s reaction counts and precision, the R2 gate's input: precision
+/// = accepted / (accepted + dismissed), `resolved` counted as accepted,
+/// across every category.
+pub fn stats(store: &dyn GraphStore, repo: &str) -> Result<ReviewStats> {
+    let mut counts: std::collections::BTreeMap<(String, String), usize> = Default::default();
+    for r in store.review_states(repo)? {
+        *counts.entry((r.category, r.state)).or_default() += 1;
+    }
+    let count = |state: &str| counts.iter().filter(|((_, s), _)| s == state).map(|(_, n)| n).sum::<usize>();
+    let (accepted, dismissed) = (count("accepted") + count("resolved"), count("dismissed"));
+    let n = accepted + dismissed;
+    let precision = (n > 0).then(|| accepted as f64 / n as f64);
+    let interval = precision.map(|p| {
+        let (n, z) = (n as f64, 1.96_f64);
+        let denom = 1.0 + z * z / n;
+        let center = (p + z * z / (2.0 * n)) / denom;
+        let half = z * (p * (1.0 - p) / n + z * z / (4.0 * n * n)).sqrt() / denom;
+        ((center - half).max(0.0), (center + half).min(1.0))
+    });
+    Ok(ReviewStats { rows: counts.into_iter().map(|((c, s), n)| (c, s, n)).collect(), accepted, dismissed, precision, interval, meaningful: n >= MIN_REACTIONS })
+}
+
+/// `stats` for a person: counts, then precision or why it isn't meaningful.
+pub fn render_stats(s: &ReviewStats) -> String {
+    let mut out = String::new();
+    for (category, state, n) in &s.rows {
+        out.push_str(&format!("  {:<12} {:<10} {n}\n", if category.is_empty() { "(none)" } else { category }, state));
+    }
+    let n = s.accepted + s.dismissed;
+    let verdict = match (s.precision, s.interval) {
+        (Some(p), Some((lo, hi))) if s.meaningful => format!("precision {:.0}% (95% interval {:.0}-{:.0}%) over {n} reactions", p * 100.0, lo * 100.0, hi * 100.0),
+        (Some(p), Some((lo, hi))) => format!("precision {:.0}% over {n} reactions: not meaningful below {MIN_REACTIONS} (95% interval {:.0}-{:.0}%)", p * 100.0, lo * 100.0, hi * 100.0),
+        _ => "no reactions recorded yet".to_string(),
+    };
+    format!("{out}{verdict}\n")
+}
+
 /// The fingerprints a person dismissed in `repo`.
 pub fn dismissed(store: &dyn GraphStore, repo: &str) -> Result<HashSet<String>> {
     Ok(store.review_states(repo)?.into_iter().filter(|r| r.state == "dismissed").map(|r| r.fingerprint).collect())
@@ -246,6 +303,23 @@ mod tests {
         assert!(again.findings.is_empty());
         assert!(record_feedback(&store, "r", &fp, "open", None, None).is_err());
         assert!(record_feedback(&store, "r", "not-a-fingerprint", "dismissed", None, None).is_err());
+    }
+
+    #[test]
+    fn stats_group_by_category_and_state_and_count_resolved_as_accepted() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let fp = |i: u8| format!("{i:02x}").repeat(32);
+        record_feedback(&store, "r", &fp(1), "accepted", None, Some("gotcha")).unwrap();
+        record_feedback(&store, "r", &fp(2), "resolved", None, Some("gotcha")).unwrap();
+        record_feedback(&store, "r", &fp(3), "dismissed", None, None).unwrap();
+        let s = stats(&store, "r").unwrap();
+        assert_eq!(s.rows, vec![("".into(), "dismissed".into(), 1), ("gotcha".into(), "accepted".into(), 1), ("gotcha".into(), "resolved".into(), 1)]);
+        assert_eq!((s.accepted, s.dismissed, s.meaningful), (2, 1, false));
+        assert!((s.precision.unwrap() - 2.0 / 3.0).abs() < 1e-9);
+        let (lo, hi) = s.interval.unwrap();
+        assert!(lo < 0.67 && hi > 0.67 && lo >= 0.0 && hi <= 1.0);
+        assert!(render_stats(&s).contains("not meaningful below 30"));
+        assert_eq!(render_stats(&stats(&store, "other").unwrap()), "no reactions recorded yet\n");
     }
 
     #[test]

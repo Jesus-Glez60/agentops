@@ -177,6 +177,14 @@ fn tool_specs() -> Vec<ToolSpec> {
             handler: tool_review_changes,
         },
         ToolSpec {
+            name: "review_stats",
+            description: "Counts the reactions to this repo's review findings by category and state, and the precision they give: accepted / (accepted + dismissed), resolved counted as accepted. Below 30 reactions the precision is labelled not meaningful, with its 95% interval.",
+            access: AccessMode::Advisor,
+            annotations: READ_ONLY,
+            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }),
+            handler: tool_review_stats,
+        },
+        ToolSpec {
             name: "review_feedback",
             description: "Records the user's reaction to a review finding, by the fingerprint review_changes or `agentops review` reported: dismissed (hidden from every later review, with an optional reason), accepted, or resolved. Call it only for a reaction the user gave.",
             access: AccessMode::Full,
@@ -958,6 +966,12 @@ fn tool_review_changes(args: &Value) -> anyhow::Result<String> {
         summary.push_str(&format!("\nNote: {n}"));
     }
     Ok(format!("{summary}\nresult: {}", serde_json::to_string(&report)?))
+}
+
+fn tool_review_stats(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = repo_context(args)?;
+    let stats = crate::review::stats(store.as_ref(), &repo)?;
+    Ok(format!("{}result: {}", crate::review::render_stats(&stats), serde_json::to_string(&stats)?))
 }
 
 fn tool_review_feedback(args: &Value) -> anyhow::Result<String> {

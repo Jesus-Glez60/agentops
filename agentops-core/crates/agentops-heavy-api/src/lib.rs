@@ -3092,6 +3092,16 @@ mod tests {
                 None => assert!(body["result"]["isError"] == true && text.contains("requires Full access mode"), "{body:?}"),
                 Some(_) => assert!(body["result"]["isError"] == false && text.starts_with("Dismissed"), "{body:?}"),
             }
+
+            // review_stats is read-only: Advisor reads it, and in Full mode it
+            // counts the dismissal just recorded.
+            let body = body_json(call("review_stats", json!({ "path": "own-repo" })).await.unwrap()).await;
+            assert_eq!(body["result"]["isError"], false, "{body:?}");
+            let text = body["result"]["content"][0]["text"].as_str().unwrap();
+            match mode {
+                None => assert!(text.starts_with("no reactions recorded yet"), "{text}"),
+                Some(_) => assert!(text.contains("dismissed") && text.contains("not meaningful"), "{text}"),
+            }
         }
     }
 

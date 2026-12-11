@@ -919,18 +919,31 @@ enum ReviewAction {
         fingerprint: String,
         #[arg(long)]
         reason: Option<String>,
+        /// The finding's category (decision, gotcha, ...), as the review printed it.
+        #[arg(long)]
+        category: Option<String>,
         #[arg(long, default_value = ".")]
         path: PathBuf,
     },
     /// Records that finding <fingerprint> was useful.
     Accept {
         fingerprint: String,
+        #[arg(long)]
+        category: Option<String>,
         #[arg(long, default_value = ".")]
         path: PathBuf,
     },
     /// Records that finding <fingerprint> was fixed.
     Resolve {
         fingerprint: String,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Counts the reactions to this repo's findings and the precision they
+    /// give (not meaningful below 30).
+    Stats {
         #[arg(long, default_value = ".")]
         path: PathBuf,
     },
@@ -1178,9 +1191,10 @@ fn main() -> Result<()> {
         },
         Command::Review { action: Some(ReviewAction::InstallHook { path }), .. } => review_cmd::install_hook(&path),
         Command::Review { path, hook: true, .. } => review_cmd::hook(&path),
-        Command::Review { action: Some(ReviewAction::Dismiss { fingerprint, reason, path }), .. } => review_cmd::feedback(&path, &fingerprint, "dismissed", reason.as_deref()),
-        Command::Review { action: Some(ReviewAction::Accept { fingerprint, path }), .. } => review_cmd::feedback(&path, &fingerprint, "accepted", None),
-        Command::Review { action: Some(ReviewAction::Resolve { fingerprint, path }), .. } => review_cmd::feedback(&path, &fingerprint, "resolved", None),
+        Command::Review { action: Some(ReviewAction::Dismiss { fingerprint, reason, category, path }), .. } => review_cmd::feedback(&path, &fingerprint, "dismissed", reason.as_deref(), category.as_deref()),
+        Command::Review { action: Some(ReviewAction::Accept { fingerprint, category, path }), .. } => review_cmd::feedback(&path, &fingerprint, "accepted", None, category.as_deref()),
+        Command::Review { action: Some(ReviewAction::Resolve { fingerprint, category, path }), .. } => review_cmd::feedback(&path, &fingerprint, "resolved", None, category.as_deref()),
+        Command::Review { action: Some(ReviewAction::Stats { path }), .. } => review_cmd::stats(&path),
         Command::Review { path, measure: Some(n), local, .. } => review_cmd::measure(&path, n, local),
         Command::Review { path, base, json, measure: None, .. } => review_cmd::run(&path, base.as_deref(), json),
         Command::Snippet { action } => match action {

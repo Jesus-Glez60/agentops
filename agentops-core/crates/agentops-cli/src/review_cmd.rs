@@ -66,12 +66,12 @@ pub(crate) fn review(path: &Path, input: &ReviewInput, timeout: Option<Duration>
 
 /// `agentops review dismiss|accept|resolve <fingerprint>`: recorded where
 /// this repo's reviews run, so the hook and the MCP tool both honour it.
-pub(crate) fn feedback(path: &Path, fingerprint: &str, state: &str, reason: Option<&str>) -> Result<()> {
+pub(crate) fn feedback(path: &Path, fingerprint: &str, state: &str, reason: Option<&str>, category: Option<&str>) -> Result<()> {
     let message = match read_remote_marker(path) {
-        Some(marker) => crate::mcp_client::call_tool(&marker.server_url, &marker.api_key, "review_feedback", json!({ "path": marker.connection_id, "fingerprint": fingerprint, "state": state, "reason": reason }))?,
+        Some(marker) => crate::mcp_client::call_tool(&marker.server_url, &marker.api_key, "review_feedback", json!({ "path": marker.connection_id, "fingerprint": fingerprint, "state": state, "reason": reason, "category": category }))?,
         None => {
             let store = agentops_mcp::open_store(path)?;
-            agentops_mcp::review::record_feedback(store.as_ref(), &agentops_mcp::repo_name(path), fingerprint, state, reason, None)?
+            agentops_mcp::review::record_feedback(store.as_ref(), &agentops_mcp::repo_name(path), fingerprint, state, reason, category)?
         }
     };
     println!("{message}");
@@ -85,7 +85,7 @@ pub(crate) fn render(report: &Value) -> String {
     for f in &findings {
         let evidence = &f["evidence"][0];
         let age = evidence["age_days"].as_f64().map_or("age unknown".to_string(), |d| format!("{d:.0}d old"));
-        out.push_str(&format!("  [{}] {}:{} {}\n      {} · {} · {}\n      agentops review dismiss {}\n", f["category"].as_str().unwrap_or(""), f["path"].as_str().unwrap_or(""), f["line"], f["message"].as_str().unwrap_or(""), evidence["prominence"].as_str().unwrap_or(""), age, evidence["key"].as_str().unwrap_or(""), f["fingerprint"].as_str().unwrap_or("")));
+        out.push_str(&format!("  [{}] {}:{} {}\n      {} · {} · {}\n      agentops review dismiss {} --category {}\n", f["category"].as_str().unwrap_or(""), f["path"].as_str().unwrap_or(""), f["line"], f["message"].as_str().unwrap_or(""), evidence["prominence"].as_str().unwrap_or(""), age, evidence["key"].as_str().unwrap_or(""), f["fingerprint"].as_str().unwrap_or(""), f["category"].as_str().unwrap_or("")));
     }
     let header = format!("agentops review: {} finding(s) on {} touched symbol(s)", findings.len(), report["touched"].as_array().map_or(0, |a| a.len()));
     let mut tail = Vec::new();
@@ -191,6 +191,23 @@ pub(crate) fn install_hook(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `agentops review stats`: reaction counts and precision, from where this
+/// repo's reviews run.
+pub(crate) fn stats(path: &Path) -> Result<()> {
+    let text = match read_remote_marker(path) {
+        Some(marker) => {
+            let text = crate::mcp_client::call_tool(&marker.server_url, &marker.api_key, "review_stats", json!({ "path": marker.connection_id }))?;
+            text.lines().take_while(|l| !l.starts_with("result: ")).map(|l| format!("{l}\n")).collect()
+        }
+        None => {
+            let store = agentops_mcp::open_store(path)?;
+            agentops_mcp::review::render_stats(&agentops_mcp::review::stats(store.as_ref(), &agentops_mcp::repo_name(path))?)
+        }
+    };
+    print!("{text}");
+    Ok(())
+}
+
 /// The base to review a pushed `local` sha against: what the remote has,
 /// or for a new branch (all-zero remote sha, or one not here) its
 /// merge-base with `origin/HEAD`.
@@ -260,6 +277,22 @@ mod tests {
         g(&["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "two"]);
         let second = g(&["rev-parse", "HEAD"]);
         (dir, first, second)
+    }
+
+    #[test]
+    fn feedback_category_round_trips_through_the_cli() {
+        let (dir, _, _) = repo();
+        let fp = "ab".repeat(32);
+        feedback(dir.path(), &fp, "dismissed", Some("fine"), Some("gotcha")).unwrap();
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        let rows = store.review_states(&agentops_mcp::repo_name(dir.path())).unwrap();
+        assert_eq!((rows[0].category.as_str(), rows[0].state.as_str()), ("gotcha", "dismissed"));
+    }
+
+    #[test]
+    fn the_printed_dismiss_command_carries_the_category() {
+        let report = json!({ "findings": [{ "category": "decision", "path": "a.rs", "line": 3, "message": "m", "fingerprint": "f".repeat(64), "evidence": [{ "key": "decision:x", "prominence": "Full", "age_days": null }] }], "touched": ["k"] });
+        assert!(render(&report).contains(&format!("agentops review dismiss {} --category decision", "f".repeat(64))));
     }
 
     #[test]
