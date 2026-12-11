@@ -9,6 +9,7 @@ use std::path::Path;
 
 use agentops_graph::{bounded_neighborhood, EdgeRelation, GraphStore, NeighborhoodQuery, Node, NodeKind, TraversalDirection};
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
 use super::diff::FileHunks;
 use super::finding::symbol_key;
@@ -38,6 +39,53 @@ pub struct Impact {
 
 const RELATED_CAP: usize = 30;
 
+/// The most of one symbol's source an outline carries; the pack cuts far
+/// shorter anyway.
+pub const OUTLINE_SOURCE_MAX: usize = 16 * 1024;
+
+/// One file's new-side symbols: every symbol's name and lines (ordinals
+/// need them all), source only for the ones the diff touches. What the
+/// client sends instead of whole files, which overran the server's request
+/// limit (a commit touching `main.rs` is over 1 MB).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Outline {
+    /// `false` when the scanner fell back to regexes: no containers, loose
+    /// lines, so symbols are matched on the name alone.
+    pub precise: bool,
+    pub symbols: Vec<OutlineSymbol>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OutlineSymbol {
+    pub name: String,
+    pub container: Option<String>,
+    pub start_line: i64,
+    pub end_line: i64,
+    pub source: Option<String>,
+}
+
+/// `content`'s outline for a diff touching `ranges`, or `None` for a
+/// language the scanner doesn't read.
+pub fn outline(path: &str, content: &str, ranges: &[(i64, i64)]) -> Option<Outline> {
+    let language = Path::new(path).extension().and_then(|e| e.to_str()).and_then(agentops_scanner::Language::from_extension)?;
+    let (symbols, precise) = agentops_scanner::extract_symbols(language, content);
+    let symbols = symbols
+        .into_iter()
+        .map(|s| {
+            let (start_line, end_line) = (s.start_line as i64, s.end_line as i64);
+            let source = overlaps((start_line, end_line), ranges).then(|| {
+                let mut end = s.source.len().min(OUTLINE_SOURCE_MAX);
+                while !s.source.is_char_boundary(end) {
+                    end -= 1;
+                }
+                s.source[..end].to_string()
+            });
+            OutlineSymbol { name: s.name, container: s.container, start_line, end_line, source }
+        })
+        .collect();
+    Some(Outline { precise, symbols })
+}
+
 fn overlaps(range: (i64, i64), ranges: &[(i64, i64)]) -> bool {
     ranges.iter().any(|&(s, e)| range.0 <= e && s <= range.1)
 }
@@ -57,7 +105,7 @@ fn ordinals<'a>(items: impl Iterator<Item = (Option<&'a str>, &'a str, i64)>) ->
     out
 }
 
-pub fn impact(store: &dyn GraphStore, repo: &str, files: &[FileHunks], contents: &HashMap<String, String>) -> Result<Impact> {
+pub fn impact(store: &dyn GraphStore, repo: &str, files: &[FileHunks], outlines: &HashMap<String, Outline>) -> Result<Impact> {
     let mut out = Impact::default();
     let mut seen = HashSet::new();
     for file in files {
@@ -70,13 +118,12 @@ pub fn impact(store: &dyn GraphStore, repo: &str, files: &[FileHunks], contents:
             }
         };
 
-        let language = Path::new(&file.path).extension().and_then(|e| e.to_str()).and_then(agentops_scanner::Language::from_extension);
-        match (contents.get(&file.path), language) {
-            (Some(content), Some(language)) => {
-                let (symbols, precise) = agentops_scanner::extract_symbols(language, content);
-                let new_ordinals = ordinals(symbols.iter().map(|s| (s.container.as_deref(), s.name.as_str(), s.start_line as i64)));
-                for (j, symbol) in symbols.iter().enumerate() {
-                    let range = (symbol.start_line as i64, symbol.end_line as i64);
+        match outlines.get(&file.path) {
+            Some(outline) => {
+                let precise = outline.precise;
+                let new_ordinals = ordinals(outline.symbols.iter().map(|s| (s.container.as_deref(), s.name.as_str(), s.start_line)));
+                for (j, symbol) in outline.symbols.iter().enumerate() {
+                    let range = (symbol.start_line, symbol.end_line);
                     if !overlaps(range, &file.ranges) {
                         continue;
                     }
@@ -84,12 +131,12 @@ pub fn impact(store: &dyn GraphStore, repo: &str, files: &[FileHunks], contents:
                     // (`precise == false`): match it on the name alone.
                     let found = (0..indexed.len()).find(|&i| indexed[i].name.as_deref() == Some(symbol.name.as_str()) && (!precise || (indexed[i].container.as_deref() == symbol.container.as_deref() && indexed_ordinals[i] == new_ordinals[j])));
                     match found {
-                        Some(i) => push(i, symbol.source.clone(), range, &mut out),
+                        Some(i) => push(i, symbol.source.clone().unwrap_or_default(), range, &mut out),
                         None => out.not_indexed.push(format!("{}::{}", file.path, symbol.name)),
                     }
                 }
             }
-            _ => {
+            None => {
                 for i in 0..indexed.len() {
                     let range = (indexed[i].start_line.unwrap_or(0), indexed[i].end_line.unwrap_or(0));
                     if overlaps(range, &file.ranges) {
@@ -138,10 +185,18 @@ mod tests {
         symbol(&store, "m.rs", Some("B"), "new", (5, 5));
         // The new side shifted everything down two lines and added `fresh`.
         let content = "\n\nimpl A {\n    fn new() {}\n}\nimpl B {\n    fn new() {}\n}\nfn fresh() {}\n";
-        let contents = HashMap::from([("m.rs".to_string(), content.to_string())]);
-        let got = impact(&store, "r", &hunks("m.rs", vec![(4, 4), (9, 9)]), &contents).unwrap();
+        let ranges = vec![(4, 4), (9, 9)];
+        let outlines = HashMap::from([("m.rs".to_string(), outline("m.rs", content, &ranges).unwrap())]);
+        let got = impact(&store, "r", &hunks("m.rs", ranges), &outlines).unwrap();
         assert_eq!(got.touched.iter().map(|t| t.node.id).collect::<Vec<_>>(), vec![a_new]);
         assert_eq!(got.not_indexed, vec!["m.rs::fresh".to_string()]);
+    }
+
+    #[test]
+    fn an_outline_carries_source_only_for_touched_symbols() {
+        let o = outline("x.py", "def a():\n    pass\n\ndef b():\n    pass\n", &[(4, 4)]).unwrap();
+        assert_eq!(o.symbols.iter().map(|s| (s.name.as_str(), s.source.is_some())).collect::<Vec<_>>(), vec![("a", false), ("b", true)]);
+        assert_eq!(outline("notes.txt", "hi", &[(1, 1)]), None);
     }
 
     #[test]

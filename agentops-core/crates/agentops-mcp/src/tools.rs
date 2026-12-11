@@ -156,7 +156,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "review_changes",
-            description: "Reviews a change against this repo's memory (code review R1): pass a `git diff -U0` and the new-side text of each touched file. Returns, after a summary, a `result:` line with the report: `findings` (info-level \"attention\" findings, each a recorded decision or gotcha that governs a symbol you changed, with its evidence, age and prominence), `touched`, `not_indexed`, `notices`, and `pack` (the evidence to judge with: hunks, touched symbols, related symbols, memories, the findings schema and `allowed_evidence_ids`). Writes nothing and calls no model: you judge. Check each attention finding against the change, report only real problems to the user citing ids from `allowed_evidence_ids`, and record the user's reaction with review_feedback. Dismissed findings are already hidden.",
+            description: "Reviews a change against this repo's memory (code review R1): pass a `git diff -U0` and, for each touched file, its new-side text (`files`) or outline (`outlines`). Returns, after a summary, a `result:` line with the report: `findings` (info-level \"attention\" findings, each a recorded decision or gotcha that governs a symbol you changed, with its evidence, age and prominence), `touched`, `not_indexed`, `notices`, and `pack` (the evidence to judge with: hunks, touched symbols, related symbols, memories, the findings schema and `allowed_evidence_ids`). Writes nothing and calls no model: you judge. Check each attention finding against the change, report only real problems to the user citing ids from `allowed_evidence_ids`, and record the user's reaction with review_feedback. Dismissed findings are already hidden.",
             access: AccessMode::Advisor,
             annotations: READ_ONLY,
             input_schema: || {
@@ -166,6 +166,7 @@ fn tool_specs() -> Vec<ToolSpec> {
                         "path": { "type": "string" },
                         "diff": { "type": "string", "description": "`git diff -U0 <base>...HEAD`, redacted." },
                         "files": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Repo-relative path to that file's text at HEAD, for each touched file. Data only: the server never reads these paths." },
+                        "outlines": { "type": "object", "description": "Instead of `files` (what `agentops review` sends): path to {precise, symbols: [{name, container, start_line, end_line, source}]}, source only on touched symbols." },
                         "per_symbol_cap": { "type": "integer" },
                         "per_run_cap": { "type": "integer" },
                         "similarity": { "type": "boolean", "description": "Default true: also recall memories close in meaning to the added lines, when the store holds their vectors." },
@@ -931,6 +932,10 @@ fn tool_review_changes(args: &Value) -> anyhow::Result<String> {
         Some(v) => serde_json::from_value(v.clone()).map_err(|e| anyhow::anyhow!("files: {e}"))?,
         None => Default::default(),
     };
+    let outlines = match args.get("outlines") {
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| anyhow::anyhow!("outlines: {e}"))?,
+        None => Default::default(),
+    };
     let mut config = get_str(args, "path").map(|p| ReviewConfig::load(Path::new(p))).transpose()?.unwrap_or_default();
     if let Some(n) = args.get("per_symbol_cap").and_then(Value::as_u64) {
         config.per_symbol_cap = n as usize;
@@ -942,7 +947,7 @@ fn tool_review_changes(args: &Value) -> anyhow::Result<String> {
     let embedder = agentops_embeddings::LocalEmbedder;
     let similarity = args.get("similarity").and_then(Value::as_bool).unwrap_or(true);
     let dismissed = crate::review::dismissed(store.as_ref(), &repo)?;
-    let report = run_review(store.as_ref(), &repo, similarity.then_some(&embedder as &dyn agentops_embeddings::Embedder), &ReviewInput { diff: diff.to_string(), files }, &config, &dismissed)?;
+    let report = run_review(store.as_ref(), &repo, similarity.then_some(&embedder as &dyn agentops_embeddings::Embedder), &ReviewInput { diff: diff.to_string(), files, outlines }, &config, &dismissed)?;
     let mut summary = format!("{} attention finding(s) on {} touched symbol(s); {} cut by the caps, {} hidden as dismissed.", report.findings.len(), report.touched.len(), report.overflow, report.hidden);
     for f in &report.findings {
         summary.push_str(&format!("\n- [{}] {}:{} {} (fingerprint {})", f.category, f.path, f.line.unwrap_or(0), f.message, f.fingerprint));

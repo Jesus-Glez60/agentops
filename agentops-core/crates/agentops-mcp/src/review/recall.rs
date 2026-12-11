@@ -109,21 +109,13 @@ pub fn content_query(lines: &[&str]) -> Option<String> {
 }
 
 /// Eligible gotchas and decisions whose cosine to `query` is at least
-/// `floor`, best first. `search_similar` takes one kind, so this asks twice.
+/// `floor`, best first. Scored by `similar_memories`, which computes cosine
+/// from the vectors: `search_similar`'s distance is L2 on SQLite but cosine
+/// distance on Postgres, so converting it scored unrelated memories ~0.95 on
+/// hosted (gotcha: search_similar's distance means different things).
 pub fn similar(store: &dyn GraphStore, repo: &str, embedder: &dyn Embedder, query: &str, floor: f32, today: &str) -> Result<Vec<(Node, f32)>> {
     let embedding = embedder.embed(query)?;
-    let mut out = Vec::new();
-    for kind in [NodeKind::Gotcha, NodeKind::Decision] {
-        for (node, distance) in store.search_similar(repo, &embedding, 5, Some(kind))? {
-            // Vectors are L2-normalized: cosine = 1 - d^2/2, as in pattern_complete.
-            let cosine = 1.0 - distance * distance / 2.0;
-            if cosine >= floor && eligible(&node, today) {
-                out.push((node, cosine));
-            }
-        }
-    }
-    out.sort_by(|a, b| b.1.total_cmp(&a.1));
-    Ok(out)
+    Ok(agentops_graph::similarity::similar_memories(store, repo, &embedding, None, 10)?.into_iter().filter(|(node, cosine)| *cosine >= floor && eligible(node, today)).collect())
 }
 
 /// Days since the memory's first recorded version, else since it was last

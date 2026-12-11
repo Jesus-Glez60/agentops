@@ -71,14 +71,16 @@ impl ReviewConfig {
     }
 }
 
-/// What to review: a `git diff -U0` and the new-side text of the files it
-/// touches (path → content). Both are data; nothing here reads a path from
-/// disk.
+/// What to review: a `git diff -U0`, and for each touched file its new-side
+/// `outlines` (what `agentops review` sends) or its whole text in `files`
+/// (outlined here). All data; nothing here reads a path from disk.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct ReviewInput {
     pub diff: String,
     #[serde(default)]
     pub files: HashMap<String, String>,
+    #[serde(default)]
+    pub outlines: HashMap<String, impact::Outline>,
 }
 
 #[derive(Debug, Serialize)]
@@ -120,7 +122,13 @@ pub fn run_review(store: &dyn GraphStore, repo: &str, embedder: Option<&dyn Embe
         return Ok(ReviewReport { findings: vec![], overflow: 0, hidden: 0, touched: vec![], not_indexed: vec![], notices, last_scan, pack: serde_json::Value::Null });
     }
 
-    let impact = impact::impact(store, repo, &files, &input.files)?;
+    let mut outlines = input.outlines.clone();
+    for f in &files {
+        if let (false, Some(content)) = (outlines.contains_key(&f.path), input.files.get(&f.path)) {
+            outlines.extend(impact::outline(&f.path, content, &f.ranges).map(|o| (f.path.clone(), o)));
+        }
+    }
+    let impact = impact::impact(store, repo, &files, &outlines)?;
     let today = agentops_graph::utc_today();
     let mut similarity_hits = 0;
     let mut touched = Vec::new();
@@ -199,7 +207,7 @@ mod tests {
     }
 
     fn input() -> ReviewInput {
-        ReviewInput { diff: "diff --git a/src/db.py b/src/db.py\n--- a/src/db.py\n+++ b/src/db.py\n@@ -2 +2 @@\n-    return write(x)\n+    return raw_write(x)\n".into(), files: HashMap::new() }
+        ReviewInput { diff: "diff --git a/src/db.py b/src/db.py\n--- a/src/db.py\n+++ b/src/db.py\n@@ -2 +2 @@\n-    return write(x)\n+    return raw_write(x)\n".into(), ..Default::default() }
     }
 
     #[test]

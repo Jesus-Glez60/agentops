@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use agentops_mcp::review::impact::outline;
 use agentops_mcp::review::{diff, ReviewConfig, ReviewInput};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -25,25 +26,27 @@ fn repo_root(path: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(git(path, &["rev-parse", "--show-toplevel"])?.trim()))
 }
 
-/// The `-U0` diff `base...head` and each touched file's text at `head`, both
-/// redacted before anything leaves this machine (best effort: the redactor
-/// misses some unquoted secrets, gotcha 657636).
+/// The `-U0` diff `base...head` and each touched file's outline at `head`
+/// (its symbols, with source only for the touched ones: whole files overran
+/// the server's request limit), all redacted before anything leaves this
+/// machine (best effort: the redactor misses some unquoted secrets, gotcha
+/// 657636).
 pub(crate) fn review_input(root: &Path, base: &str, head: &str) -> Result<ReviewInput> {
     let raw = git(root, &["diff", "-U0", "--no-color", "--no-ext-diff", &format!("{base}...{head}")])?;
-    let mut files = HashMap::new();
+    let mut outlines = HashMap::new();
     for f in diff::parse(&raw) {
         if let Ok(text) = git(root, &["show", &format!("{head}:{}", f.path)]) {
-            files.insert(f.path.clone(), agentops_security::redact(&text).text);
+            outlines.extend(outline(&f.path, &agentops_security::redact(&text).text, &f.ranges).map(|o| (f.path.clone(), o)));
         }
     }
-    Ok(ReviewInput { diff: agentops_security::redact(&raw).text, files })
+    Ok(ReviewInput { diff: agentops_security::redact(&raw).text, outlines, ..Default::default() })
 }
 
 /// Runs the review where this repo's memory lives and returns the report
 /// as JSON (`ReviewReport`'s shape).
 pub(crate) fn review(path: &Path, input: &ReviewInput, timeout: Option<Duration>, local: bool) -> Result<Value> {
     if let Some(marker) = read_remote_marker(path).filter(|_| !local) {
-        let text = crate::mcp_client::call_tool_within(&marker.server_url, &marker.api_key, "review_changes", json!({ "path": marker.connection_id, "diff": input.diff, "files": input.files }), timeout)?;
+        let text = crate::mcp_client::call_tool_within(&marker.server_url, &marker.api_key, "review_changes", json!({ "path": marker.connection_id, "diff": input.diff, "outlines": input.outlines }), timeout)?;
         let line = text.lines().rev().find_map(|l| l.strip_prefix("result: ")).context("review_changes returned no result line")?;
         return serde_json::from_str(line).context("parsing review_changes' report");
     }
