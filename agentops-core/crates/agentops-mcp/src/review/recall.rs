@@ -44,6 +44,11 @@ fn distinctive(name: &str) -> bool {
 /// in it.
 const SMALL_FILE_SYMBOLS: usize = 3;
 
+/// A name shorter than this that isn't distinctive (`repo`, `hook`, `run`)
+/// is everyday vocabulary in notes, even in backticks: in backticks it
+/// counts only when the note also names the symbol's file.
+const SHORT_NAME: usize = 5;
+
 fn is_source_ext(ext: &str) -> bool {
     matches!(ext, "rs" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "cs")
 }
@@ -84,7 +89,10 @@ pub fn names_specifically(text: &str, symbol: &Node, file_symbols: usize) -> boo
     let unqualified = |hay: &str| -> Vec<usize> {
         hay.match_indices(name).map(|(i, _)| i).filter(|&i| !hay[..i].ends_with(is_ident) && !hay[i + name.len()..].starts_with(is_ident) && !hay[..i].ends_with("::") && !hay[..i].ends_with('.')).collect()
     };
-    let in_backticks = text.split('`').skip(1).step_by(2).any(|span| !unqualified(span).is_empty());
+    // In backticks a name glued to `-`, `/` or `.` is part of a command or a
+    // path (`hook-capture`, `agentops-cli/src`), not the symbol.
+    let in_code = |span: &str| unqualified(span).into_iter().any(|i| !span[..i].ends_with(['-', '/']) && !span[i + name.len()..].starts_with(['-', '/', '.']));
+    let in_backticks = (name.chars().count() >= SHORT_NAME || named.contains(own_file)) && text.split('`').skip(1).step_by(2).any(in_code);
     let qualified = symbol.container.as_deref().is_some_and(|c| text.contains(&format!("{c}::{name}")) || text.contains(&format!("{c}.{name}")));
     let called = unqualified(text).into_iter().any(|i| text[i + name.len()..].starts_with('('));
     let file = !own_file.is_empty() && file_symbols <= SMALL_FILE_SYMBOLS && named.contains(own_file);
@@ -164,6 +172,18 @@ mod tests {
         assert!(!names_specifically("this is `PostgresGraphStore::connect()`'s schema replay", &connect, 50), "another container's connect");
         assert!(names_specifically("distribute_via_ruler skips Gemini", &symbol("src/cli.rs", None, "distribute_via_ruler"), 50));
         assert!(names_specifically("proxy.ts's matcher must allowlist routes", &symbol("apps/web/src/proxy.ts", None, "proxy"), 1));
+    }
+
+    #[test]
+    fn a_name_inside_a_command_or_path_or_a_short_common_name_in_backticks_does_not_count() {
+        let hook = symbol("src/review_cmd.rs", None, "hook");
+        assert!(!names_specifically("`hook-capture` opened stray graphs", &hook, 50));
+        assert!(!names_specifically("the `hook` field is ignored", &hook, 50), "short and common");
+        assert!(names_specifically("`hook` in review_cmd.rs reads stdin once", &hook, 50), "short, but its file is named");
+        assert!(names_specifically("calling hook(path) twice prints twice", &hook, 50));
+        let render = symbol("src/review_cmd.rs", None, "render");
+        assert!(names_specifically("`render` drops the overflow line", &render, 50));
+        assert!(!names_specifically("see `render-docs/index.md`", &render, 50));
     }
 
     #[test]

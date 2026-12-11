@@ -34,14 +34,18 @@ fn rank(hit: &Hit) -> (bool, bool, i64) {
 }
 
 /// Findings for `touched` (each paired with its hits), capped per symbol and
-/// per run, plus how many were cut. A memory is cited once per run, on the
+/// per run (test symbols last), plus how many were cut. A memory is cited once per run, on the
 /// first symbol that reaches it: a hub file's notes otherwise repeat on
 /// every symbol in it (gotcha 213157).
 pub fn attention(touched: &[(Touched, Vec<Hit>)], caps: &Caps) -> (Vec<Finding>, usize) {
     let mut cited: HashSet<i64> = HashSet::new();
     let mut out = Vec::new();
     let mut overflow = 0;
-    for (symbol, hits) in touched {
+    // Test symbols last, so the per-run cap cuts their findings first: a
+    // memory about a test helper is rarely what a push needs to see.
+    let mut order: Vec<&(Touched, Vec<Hit>)> = touched.iter().collect();
+    order.sort_by_key(|(t, _)| t.test);
+    for (symbol, hits) in order {
         let mut hits: Vec<&Hit> = hits.iter().filter(|h| !cited.contains(&h.memory.id)).collect();
         hits.sort_by_key(|h| rank(h));
         for (n, hit) in hits.into_iter().enumerate() {
@@ -94,6 +98,15 @@ mod tests {
         let (findings, overflow) = attention(&symbols, &Caps { per_symbol: 2, per_run: 2 });
         assert_eq!(findings.iter().map(|f| f.evidence[0].title.as_str()).collect::<Vec<_>>(), vec!["gotcha 11", "gotcha 10"]);
         assert_eq!(overflow, 2);
+    }
+
+    #[test]
+    fn a_test_symbols_findings_are_cut_before_real_codes() {
+        let mut test = touched(1, "helper");
+        test.test = true;
+        let symbols = vec![(test, vec![hit(10, NodeProminence::Pinned, None)]), (touched(2, "real"), vec![hit(11, NodeProminence::Full, None)])];
+        let (findings, overflow) = attention(&symbols, &Caps { per_symbol: 3, per_run: 1 });
+        assert_eq!((findings[0].symbol.as_str(), overflow), ("real", 1));
     }
 
     #[test]

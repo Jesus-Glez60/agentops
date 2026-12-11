@@ -206,7 +206,7 @@ mod tests {
     fn seeded() -> (SqliteGraphStore, i64) {
         let store = SqliteGraphStore::open_in_memory().unwrap();
         let wrapper = store.add_node(NewNode { kind: NodeKind::Symbol, repo: "r".into(), path: Some("src/db.py".into()), name: Some("save".into()), container: None, start_line: Some(1), end_line: Some(4), content: Some("def save(x):\n    return write(x)\n".into()) }).unwrap();
-        let decision = store.add_node(NewNode { kind: NodeKind::Decision, repo: "r".into(), path: None, name: Some("All writes go through with_retry".into()), container: None, start_line: None, end_line: None, content: Some("Call `save` only through with_retry.".into()) }).unwrap();
+        let decision = store.add_node(NewNode { kind: NodeKind::Decision, repo: "r".into(), path: None, name: Some("All writes go through with_retry".into()), container: None, start_line: None, end_line: None, content: Some("Call `save()` only through with_retry.".into()) }).unwrap();
         store.add_edge("r", decision, wrapper, EdgeRelation::Affects).unwrap();
         (store, decision)
     }
