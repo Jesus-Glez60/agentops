@@ -522,6 +522,18 @@ const MIGRATIONS_SLICE: &[M<'_>] = &[
             PRIMARY KEY (repo, name)
         );",
     ),
+    // Code review R1: a person's reaction to each finding, by fingerprint.
+    M::up(
+        "CREATE TABLE review_findings (
+            repo        TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            category    TEXT NOT NULL DEFAULT '',
+            state       TEXT NOT NULL CHECK (state IN ('accepted', 'dismissed', 'resolved')),
+            reason      TEXT,
+            updated_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (repo, fingerprint)
+        );",
+    ),
 ];
 
 /// An unbound handoff still waiting for its incoming session: the one rule
@@ -1380,6 +1392,22 @@ impl GraphStore for SqliteGraphStore {
         Ok(())
     }
 
+    fn set_review_state(&self, repo: &str, row: &crate::ReviewState) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO review_findings (repo, fingerprint, category, state, reason) VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT (repo, fingerprint) DO UPDATE SET category = CASE WHEN excluded.category = '' THEN review_findings.category ELSE excluded.category END, \
+             state = excluded.state, reason = excluded.reason, updated_at = CURRENT_TIMESTAMP",
+            rusqlite::params![repo, row.fingerprint, row.category, row.state, row.reason],
+        )?;
+        Ok(())
+    }
+
+    fn review_states(&self, repo: &str) -> Result<Vec<crate::ReviewState>> {
+        let mut stmt = self.conn.prepare("SELECT fingerprint, category, state, reason, updated_at FROM review_findings WHERE repo = ?1 ORDER BY fingerprint")?;
+        let rows = stmt.query_map(rusqlite::params![repo], |r| Ok(crate::ReviewState { fingerprint: r.get(0)?, category: r.get(1)?, state: r.get(2)?, reason: r.get(3)?, updated_at: r.get(4)? }))?;
+        rows.map(|r| r.map_err(anyhow::Error::from)).collect()
+    }
+
     fn record_not_worth(&self, repo: &str, candidate_id: &str, sources_digest: &str) -> Result<()> {
         self.conn.execute(
             "INSERT INTO consolidation_not_worth (repo, candidate_id, sources_digest) VALUES (?1, ?2, ?3) \
@@ -2202,6 +2230,19 @@ mod tests {
         store.record_not_worth("repo-a", "m3-4", "d2").unwrap();
         assert_eq!(store.not_worth("repo-a").unwrap(), vec![("m3-4".to_string(), "d2".to_string())]);
         assert_eq!(store.not_worth("repo-b").unwrap(), vec![("m3-4".to_string(), "d9".to_string())]);
+    }
+
+    #[test]
+    fn a_review_reaction_to_an_unseen_fingerprint_is_kept_and_a_later_one_replaces_it() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let row = |state: &str, category: &str| crate::ReviewState { fingerprint: "fp".into(), category: category.into(), state: state.into(), reason: None, updated_at: None };
+        store.set_review_state("repo-a", &row("accepted", "decision")).unwrap();
+        store.set_review_state("repo-a", &row("dismissed", "")).unwrap();
+        store.set_review_state("repo-b", &row("resolved", "gotcha")).unwrap();
+        let a = store.review_states("repo-a").unwrap();
+        assert_eq!((a.len(), a[0].state.as_str(), a[0].category.as_str()), (1, "dismissed", "decision"), "an empty category keeps the stored one");
+        assert_eq!(store.review_states("repo-b").unwrap()[0].state, "resolved");
+        assert!(store.set_review_state("repo-a", &row("open", "")).is_err(), "the CHECK constraint");
     }
 
     fn handoff(receipt_id: i64, from: &str) -> crate::Handoff {

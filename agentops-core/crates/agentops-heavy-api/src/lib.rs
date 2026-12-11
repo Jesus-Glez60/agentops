@@ -3053,6 +3053,48 @@ mod tests {
         assert_eq!(body["result"]["isError"], false, "{body:?}");
     }
 
+    /// Code review R1 over hosted `/mcp`: `review_changes` is read-only and
+    /// runs in the default Advisor mode; `review_feedback` writes, so it
+    /// needs Full, and a dismissal it records is what the next review hides.
+    #[tokio::test]
+    async fn review_changes_runs_in_advisor_mode_and_review_feedback_needs_full() {
+        let diff = "diff --git a/main.py b/main.py\n--- a/main.py\n+++ b/main.py\n@@ -2 +2 @@\n-    return 'hi'\n+    return 'hello'\n";
+        let fingerprint = "ab".repeat(32);
+        for mode in [None, Some("full")] {
+            let (store, secrets) = test_state();
+            let accounts = agentops_accounts::AccountStore::open_in_memory().unwrap();
+            let (user, token) = signup(&accounts, "dev@example.com");
+            let keypair = agentops_repo_access::generate_deploy_keypair_for_repo(secrets.as_ref(), &user.tenant, "own-repo").unwrap();
+            store.create_ssh_connection(&user.tenant, "own-repo", "git@github.com:acme/own.git", &keypair).unwrap();
+            let checkouts_dir = tempfile::tempdir().unwrap();
+            let repo_dir = checkouts_dir.path().join(&user.tenant).join("own-repo");
+            std::fs::create_dir_all(&repo_dir).unwrap();
+            std::fs::write(repo_dir.join("main.py"), "def greet():\n    return 'hello'\n").unwrap();
+            let teams = TeamStore::open_in_memory().unwrap();
+            if let Some(mode) = mode {
+                teams.set_mcp_access_mode(&user.tenant, mode).unwrap();
+            }
+            let app = build_router(store, secrets, None, None, None, PathBuf::from("unused-docbrain-dir"), Some(accounts), Some(teams), test_indexing_store(), checkouts_dir.path().to_path_buf(), None);
+            let call = |name: &str, arguments: Value| {
+                let mut req = mcp_request("tools/call", json!({ "name": name, "arguments": arguments }), 1);
+                req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+                app.clone().oneshot(req)
+            };
+
+            let body = body_json(call("review_changes", json!({ "path": "own-repo", "diff": diff, "files": { "main.py": "def greet():\n    return 'hello'\n" }, "similarity": false })).await.unwrap()).await;
+            assert_eq!(body["result"]["isError"], false, "{body:?}");
+            let text = body["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.lines().any(|l| l.starts_with("result: {")), "{text}");
+
+            let body = body_json(call("review_feedback", json!({ "path": "own-repo", "fingerprint": fingerprint, "state": "dismissed", "reason": "fine here" })).await.unwrap()).await;
+            let text = body["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+            match mode {
+                None => assert!(body["result"]["isError"] == true && text.contains("requires Full access mode"), "{body:?}"),
+                Some(_) => assert!(body["result"]["isError"] == false && text.starts_with("Dismissed"), "{body:?}"),
+            }
+        }
+    }
+
     /// The web Libraries page scrapes over REST, gated by the
     /// `libraries.manage` capability (admin and member), not by the org's
     /// MCP access mode.

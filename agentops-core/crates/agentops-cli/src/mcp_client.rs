@@ -9,10 +9,16 @@ use serde_json::Value;
 /// non-2xx status, a JSON-RPC error, or `isError` on the result is an
 /// error carrying the server's message.
 pub(crate) fn call_tool(server_url: &str, api_key: &str, tool: &str, arguments: Value) -> Result<String> {
+    call_tool_within(server_url, api_key, tool, arguments, None)
+}
+
+/// `call_tool` that gives up after `timeout` (none: no limit).
+pub(crate) fn call_tool_within(server_url: &str, api_key: &str, tool: &str, arguments: Value, timeout: Option<std::time::Duration>) -> Result<String> {
     let mut response = ureq::post(format!("{}/mcp", server_url.trim_end_matches('/')))
         .header("Authorization", &format!("Bearer {api_key}"))
         .config()
         .http_status_as_error(false)
+        .timeout_global(timeout)
         .build()
         .send_json(serde_json::json!({
             "jsonrpc": "2.0",

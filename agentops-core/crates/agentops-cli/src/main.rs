@@ -21,6 +21,7 @@ mod import_memory;
 mod mcp_client;
 mod recall_eval;
 mod remote_marker;
+mod review_cmd;
 mod router;
 mod snippet_cmd;
 mod statusline;
@@ -535,6 +536,27 @@ enum Command {
         #[command(subcommand)]
         action: LibrarianAction,
     },
+    /// Reviews this branch's changes against the repo's recorded decisions
+    /// and gotchas: which ones govern the code you changed, with evidence.
+    /// Runs on the hosted server when this repo is connected to one.
+    Review {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// What to diff against; default origin/HEAD.
+        #[arg(long)]
+        base: Option<String>,
+        #[arg(long)]
+        json: bool,
+        /// Replays the last N first-parent commits and writes timings and
+        /// findings to .context/review-measure/ (the R1 measurement gate).
+        #[arg(long, hide = true)]
+        measure: Option<usize>,
+        /// With --measure: use the local graph even when connected.
+        #[arg(long, hide = true)]
+        local: bool,
+        #[command(subcommand)]
+        action: Option<ReviewAction>,
+    },
     /// Snippets (H7a): reusable code saved to your personal memories with
     /// the save_snippet tool, installed here as Claude Code skills.
     Snippet {
@@ -880,6 +902,30 @@ enum DoctorAction {
 }
 
 #[derive(Subcommand)]
+enum ReviewAction {
+    /// Hides finding <fingerprint> from every later review of this repo.
+    Dismiss {
+        fingerprint: String,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Records that finding <fingerprint> was useful.
+    Accept {
+        fingerprint: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+    /// Records that finding <fingerprint> was fixed.
+    Resolve {
+        fingerprint: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum SnippetAction {
     /// Installs snippet <name> as a Claude Code skill in
     /// ~/.claude/skills/<name>/ (every repo loads it). Shows the skill and
@@ -1119,6 +1165,11 @@ fn main() -> Result<()> {
         Command::Doctor { action } => match action {
             DoctorAction::Hooks { path } => doctor_cmd::hooks(&path),
         },
+        Command::Review { action: Some(ReviewAction::Dismiss { fingerprint, reason, path }), .. } => review_cmd::feedback(&path, &fingerprint, "dismissed", reason.as_deref()),
+        Command::Review { action: Some(ReviewAction::Accept { fingerprint, path }), .. } => review_cmd::feedback(&path, &fingerprint, "accepted", None),
+        Command::Review { action: Some(ReviewAction::Resolve { fingerprint, path }), .. } => review_cmd::feedback(&path, &fingerprint, "resolved", None),
+        Command::Review { path, measure: Some(n), local, .. } => review_cmd::measure(&path, n, local),
+        Command::Review { path, base, json, measure: None, .. } => review_cmd::run(&path, base.as_deref(), json),
         Command::Snippet { action } => match action {
             SnippetAction::Install { name, path, yes } => snippet_cmd::install(&path, &name, yes),
             SnippetAction::Check { name, path, yes } => snippet_cmd::check(&path, &name, yes),
@@ -1243,6 +1294,11 @@ fn migrate_recall_and_consolidation(src: &dyn agentops_graph::GraphStore, dst: &
     // Snippet use dates (H8e), keyed by name, so no id remap.
     for row in src.snippet_uses(repo)? {
         dst.restore_snippet_use(repo, &row)?;
+        copied += 1;
+    }
+    // Review reactions, keyed by fingerprint, so no id remap.
+    for row in src.review_states(repo)? {
+        dst.set_review_state(repo, &row)?;
         copied += 1;
     }
     Ok((copied, skipped))
@@ -3586,6 +3642,7 @@ mod tests {
         src.set_repo_lifecycle(&repo, agentops_graph::RepoLifecycle::Archived, Some("contract ended")).unwrap();
         let snippet_use = agentops_graph::SnippetUse { name: "sql-claim".into(), last_saved_at: Some("2020-01-01 00:00:00".into()), installed_from_repo: Some("job-hunter".into()), ..Default::default() };
         src.restore_snippet_use(&repo, &snippet_use).unwrap();
+        src.set_review_state(&repo, &agentops_graph::ReviewState { fingerprint: "fp".into(), category: "gotcha".into(), state: "dismissed".into(), reason: Some("fine here".into()), updated_at: None }).unwrap();
         src.bind_handoff(&repo, guide, "s2").unwrap();
         src.record_handoff(&repo, &agentops_graph::Handoff { from_session: "s3".into(), ..handoff(999_999) }).unwrap();
         let lapsed = src.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.clone(), path: Some("handoff:s4".into()), name: Some("handoff".into()), container: None, start_line: None, end_line: None, content: Some("old guide".into()) }).unwrap();
@@ -3608,6 +3665,8 @@ mod tests {
         assert_eq!(handoffs.iter().map(|h| h.trigger).collect::<Vec<_>>(), vec![agentops_graph::HandoffTrigger::Manual, agentops_graph::HandoffTrigger::Quota], "the trigger is copied");
         let lifecycle = dst.repo_lifecycle(&repo).unwrap().unwrap();
         assert_eq!((lifecycle.state, lifecycle.reason.as_deref()), (agentops_graph::RepoLifecycle::Archived, Some("contract ended")), "the lifecycle is copied");
+        let reviews = dst.review_states(&repo).unwrap();
+        assert_eq!(reviews.iter().map(|r| (r.fingerprint.as_str(), r.category.as_str(), r.state.as_str(), r.reason.as_deref())).collect::<Vec<_>>(), vec![("fp", "gotcha", "dismissed", Some("fine here"))], "review reactions are copied");
         let copied = dst.snippet_uses(&repo).unwrap();
         assert_eq!(copied.len(), 1, "{copied:?}");
         assert!(copied[0].last_saved_at.as_deref().unwrap().starts_with("2020-01-01 00:00:00") && copied[0].installed_from_repo.as_deref() == Some("job-hunter"), "snippet use dates are copied as they were: {copied:?}");

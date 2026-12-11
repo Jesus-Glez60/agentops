@@ -155,6 +155,35 @@ fn tool_specs() -> Vec<ToolSpec> {
             handler: tool_review_repo,
         },
         ToolSpec {
+            name: "review_changes",
+            description: "Reviews a change against this repo's memory (code review R1): pass a `git diff -U0` and the new-side text of each touched file. Returns, after a summary, a `result:` line with the report: `findings` (info-level \"attention\" findings, each a recorded decision or gotcha that governs a symbol you changed, with its evidence, age and prominence), `touched`, `not_indexed`, `notices`, and `pack` (the evidence to judge with: hunks, touched symbols, related symbols, memories, the findings schema and `allowed_evidence_ids`). Writes nothing and calls no model: you judge. Check each attention finding against the change, report only real problems to the user citing ids from `allowed_evidence_ids`, and record the user's reaction with review_feedback. Dismissed findings are already hidden.",
+            access: AccessMode::Advisor,
+            annotations: READ_ONLY,
+            input_schema: || {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "diff": { "type": "string", "description": "`git diff -U0 <base>...HEAD`, redacted." },
+                        "files": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Repo-relative path to that file's text at HEAD, for each touched file. Data only: the server never reads these paths." },
+                        "per_symbol_cap": { "type": "integer" },
+                        "per_run_cap": { "type": "integer" },
+                        "similarity": { "type": "boolean", "description": "Default true: also recall memories close in meaning to the added lines, when the store holds their vectors." },
+                    },
+                    "required": ["path", "diff"],
+                })
+            },
+            handler: tool_review_changes,
+        },
+        ToolSpec {
+            name: "review_feedback",
+            description: "Records the user's reaction to a review finding, by the fingerprint review_changes or `agentops review` reported: dismissed (hidden from every later review, with an optional reason), accepted, or resolved. Call it only for a reaction the user gave.",
+            access: AccessMode::Full,
+            annotations: WRITE_IDEMPOTENT,
+            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "fingerprint": { "type": "string" }, "state": { "type": "string", "enum": ["accepted", "dismissed", "resolved"] }, "reason": { "type": "string" }, "category": { "type": "string" }, "session_id": { "type": "string" } }, "required": ["path", "fingerprint", "state"] }),
+            handler: tool_review_feedback,
+        },
+        ToolSpec {
             name: "save_snippet",
             description: "Saves a snippet, a reusable piece of code packaged as a Claude Code skill, to the user's personal memories (hosted server only). Draft it first from review_repo's snippet candidates, get_symbol and related_context: a SKILL.md body with the sections ## What it does, ## Inputs, ## Minimal example (with a code block), ## Variants and ## When not to use it, generalized (no client names, internal paths or secrets), and an executable scripts/check that tests it. Show the user the whole package and call this only on their approval. `path` is the repo the code comes from, with `file` and `symbol` naming it there; its lineage (repo, commit, project type) is recorded from that checkout. Saving a name again bumps its version. The user installs it with `agentops snippet install <name>`.",
             access: AccessMode::Full,
@@ -892,6 +921,42 @@ fn tool_review_repo(args: &Value) -> anyhow::Result<String> {
         None => None,
     };
     crate::lifecycle::review(store.as_ref(), &repo, root, personal.as_ref().map(|(s, r)| (s.as_ref(), r.as_str())), offset, limit)
+}
+
+fn tool_review_changes(args: &Value) -> anyhow::Result<String> {
+    use crate::review::{run_review, ReviewConfig, ReviewInput};
+    let (store, repo) = repo_context(args)?;
+    let diff = get_str(args, "diff").ok_or_else(|| anyhow::anyhow!("missing required 'diff'"))?;
+    let files = match args.get("files") {
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| anyhow::anyhow!("files: {e}"))?,
+        None => Default::default(),
+    };
+    let mut config = get_str(args, "path").map(|p| ReviewConfig::load(Path::new(p))).transpose()?.unwrap_or_default();
+    if let Some(n) = args.get("per_symbol_cap").and_then(Value::as_u64) {
+        config.per_symbol_cap = n as usize;
+    }
+    if let Some(n) = args.get("per_run_cap").and_then(Value::as_u64) {
+        config.per_run_cap = n as usize;
+    }
+    config.validate()?;
+    let embedder = agentops_embeddings::LocalEmbedder;
+    let similarity = args.get("similarity").and_then(Value::as_bool).unwrap_or(true);
+    let dismissed = crate::review::dismissed(store.as_ref(), &repo)?;
+    let report = run_review(store.as_ref(), &repo, similarity.then_some(&embedder as &dyn agentops_embeddings::Embedder), &ReviewInput { diff: diff.to_string(), files }, &config, &dismissed)?;
+    let mut summary = format!("{} attention finding(s) on {} touched symbol(s); {} cut by the caps, {} hidden as dismissed.", report.findings.len(), report.touched.len(), report.overflow, report.hidden);
+    for f in &report.findings {
+        summary.push_str(&format!("\n- [{}] {}:{} {} (fingerprint {})", f.category, f.path, f.line.unwrap_or(0), f.message, f.fingerprint));
+    }
+    for n in &report.notices {
+        summary.push_str(&format!("\nNote: {n}"));
+    }
+    Ok(format!("{summary}\nresult: {}", serde_json::to_string(&report)?))
+}
+
+fn tool_review_feedback(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = repo_context(args)?;
+    let required = |key: &str| get_str(args, key).ok_or_else(|| anyhow::anyhow!("missing required '{key}'"));
+    crate::review::record_feedback(store.as_ref(), &repo, required("fingerprint")?, required("state")?, get_str(args, "reason"), get_str(args, "category"))
 }
 
 fn tool_save_snippet(args: &Value) -> anyhow::Result<String> {
@@ -2078,7 +2143,7 @@ mod tests {
         absent.sort_unstable();
         optional.sort_unstable();
         assert_eq!(absent, ["generate_docs", "init_agents_md", "record_snippet_check", "record_snippet_install", "set_memory_class", "set_memory_scope", "set_repo_lifecycle", "update_task_status"]);
-        assert_eq!(optional, ["add_note", "create_task", "explain_symbol", "ingest_notes", "persist_blueprint_doc", "save_snippet", "scan_repo"]);
+        assert_eq!(optional, ["add_note", "create_task", "explain_symbol", "ingest_notes", "persist_blueprint_doc", "review_feedback", "save_snippet", "scan_repo"]);
     }
 
     /// Module 6's actual payoff: two separate MCP calls (simulating two

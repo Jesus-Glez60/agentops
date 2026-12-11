@@ -401,6 +401,7 @@ dependencies = [
  "dirs",
  "docbrain-graph",
  "docbrain-ingest",
+ "ignore",
  "notify-debouncer-full",
  "rusqlite",
  "serde",
@@ -408,6 +409,7 @@ dependencies = [
  "sha2 0.11.0",
  "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]

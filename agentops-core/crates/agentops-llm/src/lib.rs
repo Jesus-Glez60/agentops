@@ -25,7 +25,7 @@ use agentops_graph::{upsert_node, EdgeRelation, GraphStore, ModuleLabel, NewNode
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use tokens::{count_tokens, truncate_to_tokens};
+pub use tokens::{count_tokens, truncate_to_tokens};
 pub use usage::{LlmCallRecord, LlmErrorKind, LlmUsageSink, UsageRecorder};
 
 const API_URL: &str = "https://api.anthropic.com/v1/messages";

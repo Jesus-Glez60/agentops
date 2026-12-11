@@ -19,6 +19,7 @@ pub const CLI_PROTOCOL: u32 = 7; // 2: Bash PreToolUse forwards command cues; 3:
 pub mod proposals;
 pub mod provenance;
 pub mod recall_stats;
+pub mod review;
 mod consolidate;
 mod docgen;
 mod init;

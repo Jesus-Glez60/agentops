@@ -923,6 +923,23 @@ pub struct SnippetUse {
     pub installed_from_repo: Option<String>,
 }
 
+/// A person's reaction to a code-review finding, keyed by the finding's
+/// fingerprint so it holds across runs, entry points and stores. Finding
+/// state lives here, never on a `Gotcha` node (gotchas are curated, not
+/// resolved: decision 54003).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReviewState {
+    pub fingerprint: String,
+    /// `decision`, `gotcha`, ...; empty when the reaction came in without it.
+    pub category: String,
+    /// `accepted`, `dismissed` or `resolved`.
+    pub state: String,
+    pub reason: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+pub const REVIEW_STATES: &[&str] = &["accepted", "dismissed", "resolved"];
+
 /// One use `record_snippet_use` stamps with the current time.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SnippetUseKind<'a> {
@@ -1404,6 +1421,13 @@ pub trait GraphStore {
     fn snippet_uses(&self, repo: &str) -> Result<Vec<SnippetUse>>;
     /// Writes a row as it was (migrate-graph).
     fn restore_snippet_use(&self, repo: &str, row: &SnippetUse) -> Result<()>;
+    /// Records a reaction to review finding `row.fingerprint`, replacing an
+    /// earlier one. An insert when the fingerprint was never seen here (a
+    /// bare UPDATE would silently do nothing, gotcha 54091); an empty
+    /// `category` keeps the stored one. Also migrate-graph's restore.
+    fn set_review_state(&self, repo: &str, row: &ReviewState) -> Result<()>;
+    /// Every review reaction in `repo`, by fingerprint.
+    fn review_states(&self, repo: &str) -> Result<Vec<ReviewState>>;
     /// Every event recorded for `repo` across *every* session_id, optionally
     /// filtered to one `event_kind` ("hit" or "activity") — unlike
     /// `session_events` above, not scoped to one caller-chosen session_id.

@@ -161,6 +161,7 @@ impl PostgresGraphStore {
             client.execute("DELETE FROM session_handoffs WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM repo_lifecycle WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM snippet_use WHERE repo = $1", &[&repo]).await?;
+            client.execute("DELETE FROM review_findings WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM session_usage WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM llm_usage WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM session_report WHERE repo = $1", &[&repo]).await?;
@@ -1034,6 +1035,29 @@ impl GraphStore for PostgresGraphStore {
             let n = client.execute("UPDATE consolidation_proposals SET state = $1 WHERE repo = $2 AND proposal_id = $3", &[&state, &repo, &proposal_id]).await?;
             anyhow::ensure!(n == 1, "no proposal {proposal_id}");
             Ok(())
+        })
+    }
+
+    fn set_review_state(&self, repo: &str, row: &agentops_graph::ReviewState) -> Result<()> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            client
+                .execute(
+                    "INSERT INTO review_findings (repo, fingerprint, category, state, reason) VALUES ($1, $2, $3, $4, $5) \
+                     ON CONFLICT (repo, fingerprint) DO UPDATE SET category = CASE WHEN EXCLUDED.category = '' THEN review_findings.category ELSE EXCLUDED.category END, \
+                     state = EXCLUDED.state, reason = EXCLUDED.reason, updated_at = now()",
+                    &[&repo, &row.fingerprint, &row.category, &row.state, &row.reason],
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn review_states(&self, repo: &str) -> Result<Vec<agentops_graph::ReviewState>> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            let rows = client.query("SELECT fingerprint, category, state, reason, updated_at::text AS updated_at FROM review_findings WHERE repo = $1 ORDER BY fingerprint", &[&repo]).await?;
+            Ok(rows.iter().map(|r| agentops_graph::ReviewState { fingerprint: r.get(0), category: r.get(1), state: r.get(2), reason: r.get(3), updated_at: r.get(4) }).collect())
         })
     }
 
@@ -2046,6 +2070,20 @@ mod tests {
     }
 
     #[test]
+    fn review_state_upserts_keep_a_known_category_and_read_timestamps_as_text() {
+        let store = require_store!();
+        let repo = unique_repo("pg-review");
+        store.set_review_state(&repo, &agentops_graph::ReviewState { fingerprint: "fp".into(), category: "gotcha".into(), state: "accepted".into(), ..Default::default() }).unwrap();
+        store.set_review_state(&repo, &agentops_graph::ReviewState { fingerprint: "fp".into(), state: "dismissed".into(), reason: Some("fine here".into()), ..Default::default() }).unwrap();
+        let rows = store.review_states(&repo).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].category.as_str(), rows[0].state.as_str(), rows[0].reason.as_deref()), ("gotcha", "dismissed", Some("fine here")));
+        assert!(rows[0].updated_at.is_some());
+        assert!(store.set_review_state(&repo, &agentops_graph::ReviewState { fingerprint: "x".into(), state: "open".into(), ..Default::default() }).is_err(), "only accepted, dismissed or resolved");
+        store.wipe_repo(&repo).unwrap();
+    }
+
+    #[test]
     fn wipe_repo_removes_only_its_own_llm_and_session_usage() {
         let store = require_store!();
         let (a, b) = (unique_repo("pg-wipe-a"), unique_repo("pg-wipe-b"));
@@ -2072,6 +2110,7 @@ mod tests {
             store.upsert_session_report(NewSessionReport { repo: repo.to_string(), session_id: "sess".into(), source: "transcript".into(), agent: "claude-code".into(), ..Default::default() }).unwrap();
             store.record_not_worth(repo, "m1-2", "digest").unwrap();
             store.set_repo_lifecycle(repo, agentops_graph::RepoLifecycle::Archived, Some("done")).unwrap();
+            store.set_review_state(repo, &agentops_graph::ReviewState { fingerprint: "fp".into(), state: "dismissed".into(), ..Default::default() }).unwrap();
         }
 
         store.wipe_repo(&a).unwrap();
@@ -2083,6 +2122,8 @@ mod tests {
         assert_eq!(store.session_reports_for_repo(&b).unwrap().len(), 1);
         assert!(store.llm_usage_for_repo(&a).unwrap().is_empty());
         assert!(store.session_usage_for_repo(&a).unwrap().is_empty(), "wipe_repo previously left session_usage behind");
+        assert!(store.review_states(&a).unwrap().is_empty());
+        assert_eq!(store.review_states(&b).unwrap().len(), 1);
         assert_eq!(store.llm_usage_for_repo(&b).unwrap().len(), 1);
         assert_eq!(store.session_usage_for_repo(&b).unwrap().len(), 1);
         store.wipe_repo(&b).unwrap();

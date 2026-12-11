@@ -475,3 +475,15 @@ CREATE TABLE IF NOT EXISTS snippet_use (
     installed_from_repo TEXT,
     PRIMARY KEY (repo, name)
 );
+
+-- Code review R1: a person's reaction to each finding, by fingerprint.
+-- Cleared by wipe_repo, copied by migrate-graph.
+CREATE TABLE IF NOT EXISTS review_findings (
+    repo        TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    category    TEXT NOT NULL DEFAULT '',
+    state       TEXT NOT NULL CHECK (state IN ('accepted', 'dismissed', 'resolved')),
+    reason      TEXT,
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (repo, fingerprint)
+);
