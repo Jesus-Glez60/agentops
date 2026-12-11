@@ -16,6 +16,12 @@ use serde_json::{json, Value};
 
 use crate::remote_marker::read_remote_marker;
 
+/// A hosted review in the hook gives up after this; the push goes on.
+pub(crate) const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
+/// What the installed hook runs, and how an existing hook is recognized.
+const HOOK_LINE: &str = "agentops review --hook || true";
+const ZERO_SHA: &str = "0000000000000000000000000000000000000000";
+
 fn git(root: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git").args(args).current_dir(root).output().context("running git")?;
     anyhow::ensure!(out.status.success(), "git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
@@ -158,4 +164,141 @@ pub(crate) fn measure(path: &Path, n: usize, local: bool) -> Result<()> {
     std::fs::write(base.with_extension("md"), md + "\nThe first row's time includes cold start.\n" + &findings_md)?;
     println!("Wrote {} and .jsonl", base.with_extension("md").display());
     Ok(())
+}
+
+/// `agentops review install-hook`: writes a pre-push hook that runs the
+/// review on every push, in the hooks directory git uses here
+/// (`core.hooksPath` included). An existing pre-push hook is left alone and
+/// the line to add is printed instead.
+pub(crate) fn install_hook(path: &Path) -> Result<()> {
+    let root = repo_root(path)?;
+    let dir = root.join(git(&root, &["rev-parse", "--git-path", "hooks"])?.trim());
+    let hook = dir.join("pre-push");
+    match std::fs::read_to_string(&hook) {
+        Ok(text) if text.contains("agentops review --hook") => println!("{} already runs the review.", hook.display()),
+        Ok(_) => println!("{} already exists, so it was left as it is. To review on push, add this line to it:\n\n    {HOOK_LINE}", hook.display()),
+        Err(_) => {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(&hook, format!("#!/bin/sh\n# AgentOps memory-grounded review: advisory, never blocks the push.\n# Skip it once with `git push --no-verify`.\n{HOOK_LINE}\n"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))?;
+            }
+            println!("Installed {}. Every push now prints the recorded decisions and gotchas behind the code it changes; it never blocks.", hook.display());
+        }
+    }
+    Ok(())
+}
+
+/// The base to review a pushed `local` sha against: what the remote has,
+/// or for a new branch (all-zero remote sha, or one not here) its
+/// merge-base with `origin/HEAD`.
+fn push_base(root: &Path, local: &str, remote: &str) -> Option<String> {
+    if remote != ZERO_SHA && git(root, &["cat-file", "-e", &format!("{remote}^{{commit}}")]).is_ok() {
+        return Some(remote.to_string());
+    }
+    ["origin/HEAD", "origin/main", "origin/master"].iter().find_map(|r| git(root, &["merge-base", local, r]).ok().map(|s| s.trim().to_string()))
+}
+
+/// The ranges a pre-push hook's stdin names
+/// (`<local ref> <local sha> <remote ref> <remote sha>` per line), as
+/// `(base, head)`; deletions and ranges with no base are skipped.
+fn pushed_ranges(root: &Path, stdin: &str) -> Vec<(String, String)> {
+    stdin
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let (local, remote) = (*f.get(1)?, *f.get(3)?);
+            if local == ZERO_SHA {
+                return None;
+            }
+            push_base(root, local, remote).filter(|base| base != local).map(|base| (base, local.to_string()))
+        })
+        .collect()
+}
+
+/// The hook's review of what `stdin` (git's pre-push lines) pushes, as the
+/// text to print.
+fn hook_on(path: &Path, stdin: &str) -> Result<String> {
+    let root = repo_root(path)?;
+    let mut out = String::new();
+    for (base, head) in pushed_ranges(&root, stdin) {
+        out.push_str(&render(&review(path, &review_input(&root, &base, &head)?, Some(HOOK_TIMEOUT), false)?));
+    }
+    Ok(out)
+}
+
+/// `agentops review --hook`, run by the pre-push hook: reviews each pushed
+/// range and prints the result to stderr. Fails open: any error, an
+/// unreachable server or a timeout is a one-line warning, never a blocked
+/// push, so it always returns Ok.
+pub(crate) fn hook(path: &Path) -> Result<()> {
+    let mut stdin = String::new();
+    let result = std::io::Read::read_to_string(&mut std::io::stdin(), &mut stdin).map_err(anyhow::Error::from).and_then(|_| hook_on(path, &stdin));
+    match result {
+        Ok(text) => eprint!("{text}"),
+        Err(e) => eprintln!("agentops review: skipped ({e:#}); the push goes on."),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let g = |args: &[&str]| {
+            let out = Command::new("git").args(args).current_dir(dir.path()).env_clear().env("PATH", std::env::var("PATH").unwrap()).env("HOME", dir.path()).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        g(&["init", "-q", "-b", "main"]);
+        g(&["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "one"]);
+        let first = g(&["rev-parse", "HEAD"]);
+        g(&["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "two"]);
+        let second = g(&["rev-parse", "HEAD"]);
+        (dir, first, second)
+    }
+
+    #[test]
+    fn pushed_ranges_use_the_remote_sha_and_skip_deletions() {
+        let (dir, first, second) = repo();
+        let stdin = format!("refs/heads/main {second} refs/heads/main {first}\n(delete) {ZERO_SHA} refs/heads/old {first}\n");
+        assert_eq!(pushed_ranges(dir.path(), &stdin), vec![(first, second)]);
+    }
+
+    #[test]
+    fn a_new_branch_with_no_origin_has_no_base_and_is_skipped() {
+        let (dir, _, second) = repo();
+        assert!(pushed_ranges(dir.path(), &format!("refs/heads/x {second} refs/heads/x {ZERO_SHA}\n")).is_empty());
+    }
+
+    #[test]
+    fn an_unreachable_server_fails_the_review_fast_so_the_hook_lets_the_push_go_on() {
+        let (dir, first, second) = repo();
+        std::fs::create_dir_all(dir.path().join(".context")).unwrap();
+        crate::remote_marker::write_remote_marker_file(&dir.path().join(".context/agentops-remote.json"), r#"{"server_url":"http://127.0.0.1:1","connection_id":"c","api_key":"k"}"#).unwrap();
+        let start = std::time::Instant::now();
+        assert!(hook_on(dir.path(), &format!("refs/heads/main {second} refs/heads/main {first}\n")).is_err());
+        assert!(start.elapsed() < HOOK_TIMEOUT);
+    }
+
+    #[test]
+    fn install_writes_an_executable_hook_and_never_touches_an_existing_one() {
+        let (dir, _, _) = repo();
+        install_hook(dir.path()).unwrap();
+        let hook = dir.path().join(".git/hooks/pre-push");
+        let text = std::fs::read_to_string(&hook).unwrap();
+        assert!(text.starts_with("#!/bin/sh") && text.contains(HOOK_LINE));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&hook).unwrap().permissions().mode() & 0o111, 0o111);
+        }
+        std::fs::write(&hook, "#!/bin/sh\nmy-own-check\n").unwrap();
+        install_hook(dir.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(&hook).unwrap(), "#!/bin/sh\nmy-own-check\n");
+    }
 }

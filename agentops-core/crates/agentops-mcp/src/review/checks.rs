@@ -81,7 +81,7 @@ mod tests {
     }
 
     fn touched(id: i64, name: &str) -> Touched {
-        Touched { node: node(id, NodeKind::Symbol, name, NodeProminence::Full), key: format!("a.rs||{name}|0"), source: String::new(), range: (1, 5), file_symbols: 1 }
+        Touched { node: node(id, NodeKind::Symbol, name, NodeProminence::Full), key: format!("a.rs||{name}|0"), source: String::new(), range: (1, 5), file_symbols: 1, test: false }
     }
 
     fn hit(id: i64, prominence: NodeProminence, age: Option<f64>) -> Hit {

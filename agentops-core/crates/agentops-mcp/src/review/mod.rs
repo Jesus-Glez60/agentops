@@ -30,8 +30,12 @@ pub use finding::{Evidence, Finding};
 pub struct ReviewConfig {
     pub per_symbol_cap: usize,
     pub per_run_cap: usize,
+    /// Also recall memories close in meaning to the added lines. Off by
+    /// default: at 0.75 it was 67 of 103 findings on the first hosted
+    /// measurement, mostly unrelated (gotcha 749723).
+    pub similarity: bool,
     /// Cosine floor for memories reached by similarity. 0.6 admitted
-    /// unrelated memories (gotcha 235643).
+    /// unrelated memories (gotcha 235643); at 0.75 most still were.
     pub similarity_floor: f32,
     /// Above this many added lines, only the summary runs.
     pub large_diff_lines: usize,
@@ -41,7 +45,7 @@ pub struct ReviewConfig {
 
 impl Default for ReviewConfig {
     fn default() -> Self {
-        ReviewConfig { per_symbol_cap: 3, per_run_cap: 15, similarity_floor: 0.75, large_diff_lines: 2000, ignore_paths: vec!["**/generated/**".into(), "**/*.lock".into()], pack_max_tokens: 60_000 }
+        ReviewConfig { per_symbol_cap: 3, per_run_cap: 15, similarity: false, similarity_floor: 0.80, large_diff_lines: 2000, ignore_paths: vec!["**/generated/**".into(), "**/*.lock".into()], pack_max_tokens: 60_000 }
     }
 }
 
@@ -106,8 +110,9 @@ fn ignore_matcher(patterns: &[String]) -> Result<ignore::gitignore::Gitignore> {
     Ok(builder.build()?)
 }
 
-/// Runs stages 1–5 and 8 for `input` against `repo`'s graph. `embedder`
-/// turns on similarity recall; `dismissed` holds fingerprints to hide.
+/// Runs stages 1–5 and 8 for `input` against `repo`'s graph. Similarity
+/// recall runs when `config.similarity` is on and an `embedder` is given,
+/// never for test symbols; `dismissed` holds fingerprints to hide.
 pub fn run_review(store: &dyn GraphStore, repo: &str, embedder: Option<&dyn Embedder>, input: &ReviewInput, config: &ReviewConfig, dismissed: &HashSet<String>) -> Result<ReviewReport> {
     let mut notices = Vec::new();
     let ignore = ignore_matcher(&config.ignore_paths)?;
@@ -134,7 +139,7 @@ pub fn run_review(store: &dyn GraphStore, repo: &str, embedder: Option<&dyn Embe
     let mut touched = Vec::new();
     for t in impact.touched {
         let mut hits: Vec<checks::Hit> = recall::affects(store, repo, &t.node, t.file_symbols, &today)?.into_iter().map(|m| checks::Hit { age_days: recall::age(store, &m), memory: m, via: "affects".into() }).collect();
-        if let Some(embedder) = embedder {
+        if let Some(embedder) = embedder.filter(|_| config.similarity && !t.test) {
             let path = t.node.path.as_deref().unwrap_or("");
             let lines: Vec<&str> = files.iter().filter(|f| f.path == path).flat_map(|f| f.added.iter()).filter(|(n, _)| (t.range.0..=t.range.1).contains(n)).map(|(_, l)| l.as_str()).collect();
             if let Some(query) = recall::content_query(&lines) {
@@ -148,7 +153,7 @@ pub fn run_review(store: &dyn GraphStore, repo: &str, embedder: Option<&dyn Embe
         }
         touched.push((t, hits));
     }
-    match embedder {
+    match embedder.filter(|_| config.similarity) {
         None => notices.push("similarity recall off: only memories linked to the touched symbols are used".into()),
         Some(_) if similarity_hits == 0 => notices.push(format!("similarity recall found nothing at cosine >= {} (the store may hold no memory vectors)", config.similarity_floor)),
         Some(_) => {}

@@ -554,6 +554,10 @@ enum Command {
         /// With --measure: use the local graph even when connected.
         #[arg(long, hide = true)]
         local: bool,
+        /// Run by the pre-push hook: reads git's pushed refs on stdin and
+        /// never fails the push.
+        #[arg(long, hide = true)]
+        hook: bool,
         #[command(subcommand)]
         action: Option<ReviewAction>,
     },
@@ -903,6 +907,13 @@ enum DoctorAction {
 
 #[derive(Subcommand)]
 enum ReviewAction {
+    /// Installs a pre-push hook that runs the review on every push. It
+    /// prints findings and never blocks; an existing pre-push hook is left
+    /// alone and the line to add is printed.
+    InstallHook {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
     /// Hides finding <fingerprint> from every later review of this repo.
     Dismiss {
         fingerprint: String,
@@ -1165,6 +1176,8 @@ fn main() -> Result<()> {
         Command::Doctor { action } => match action {
             DoctorAction::Hooks { path } => doctor_cmd::hooks(&path),
         },
+        Command::Review { action: Some(ReviewAction::InstallHook { path }), .. } => review_cmd::install_hook(&path),
+        Command::Review { path, hook: true, .. } => review_cmd::hook(&path),
         Command::Review { action: Some(ReviewAction::Dismiss { fingerprint, reason, path }), .. } => review_cmd::feedback(&path, &fingerprint, "dismissed", reason.as_deref()),
         Command::Review { action: Some(ReviewAction::Accept { fingerprint, path }), .. } => review_cmd::feedback(&path, &fingerprint, "accepted", None),
         Command::Review { action: Some(ReviewAction::Resolve { fingerprint, path }), .. } => review_cmd::feedback(&path, &fingerprint, "resolved", None),

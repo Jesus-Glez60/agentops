@@ -25,6 +25,9 @@ pub struct Touched {
     pub range: (i64, i64),
     /// How many indexed symbols its file holds.
     pub file_symbols: usize,
+    /// A test: similarity recall skips it (its words match unrelated
+    /// memories).
+    pub test: bool,
 }
 
 #[derive(Debug, Default)]
@@ -62,6 +65,26 @@ pub struct OutlineSymbol {
     pub start_line: i64,
     pub end_line: i64,
     pub source: Option<String>,
+    /// A test: a test attribute just above it, or a test file or name.
+    #[serde(default)]
+    pub test: bool,
+}
+
+/// A test by path or name alone: `tests/`, `*_test.*`, `*.test.*`,
+/// `*.spec.*`, `test_*.py`, or a symbol named `test...`.
+pub fn looks_like_test(path: &str, name: &str) -> bool {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    path.contains("/tests/") || path.starts_with("tests/") || file.contains("_test.") || file.contains(".test.") || file.contains(".spec.") || file.starts_with("test_") || name.starts_with("test")
+}
+
+/// Whether one of the three lines above 1-based `start_line` is a test
+/// attribute or decorator (`#[test]`, `#[tokio::test]`, `@pytest...`).
+fn test_attribute_above(lines: &[&str], start_line: i64) -> bool {
+    let start = (start_line - 1).max(0) as usize;
+    lines[start.saturating_sub(3)..start.min(lines.len())].iter().any(|l| {
+        let t = l.trim();
+        (t.starts_with("#[") && t.contains("test")) || t.starts_with("@pytest") || t.starts_with("@Test")
+    })
 }
 
 /// `content`'s outline for a diff touching `ranges`, or `None` for a
@@ -69,6 +92,7 @@ pub struct OutlineSymbol {
 pub fn outline(path: &str, content: &str, ranges: &[(i64, i64)]) -> Option<Outline> {
     let language = Path::new(path).extension().and_then(|e| e.to_str()).and_then(agentops_scanner::Language::from_extension)?;
     let (symbols, precise) = agentops_scanner::extract_symbols(language, content);
+    let lines: Vec<&str> = content.lines().collect();
     let symbols = symbols
         .into_iter()
         .map(|s| {
@@ -80,7 +104,8 @@ pub fn outline(path: &str, content: &str, ranges: &[(i64, i64)]) -> Option<Outli
                 }
                 s.source[..end].to_string()
             });
-            OutlineSymbol { name: s.name, container: s.container, start_line, end_line, source }
+            let test = looks_like_test(path, &s.name) || test_attribute_above(&lines, start_line);
+            OutlineSymbol { name: s.name, container: s.container, start_line, end_line, source, test }
         })
         .collect();
     Some(Outline { precise, symbols })
@@ -112,9 +137,9 @@ pub fn impact(store: &dyn GraphStore, repo: &str, files: &[FileHunks], outlines:
         let indexed: Vec<Node> = store.nodes_in_file(repo, &file.path)?.into_iter().filter(|n| n.kind == NodeKind::Symbol && n.name.is_some()).collect();
         let indexed_ordinals = ordinals(indexed.iter().map(|n| (n.container.as_deref(), n.name.as_deref().unwrap_or(""), n.start_line.unwrap_or(0))));
         let key_of = |i: usize| symbol_key(&file.path, indexed[i].container.as_deref(), indexed[i].name.as_deref().unwrap_or(""), indexed_ordinals[i]);
-        let mut push = |i: usize, source: String, range: (i64, i64), out: &mut Impact| {
+        let mut push = |i: usize, source: String, range: (i64, i64), test: bool, out: &mut Impact| {
             if seen.insert(indexed[i].id) {
-                out.touched.push(Touched { node: indexed[i].clone(), key: key_of(i), source, range, file_symbols: indexed.len() });
+                out.touched.push(Touched { node: indexed[i].clone(), key: key_of(i), source, range, file_symbols: indexed.len(), test });
             }
         };
 
@@ -131,7 +156,7 @@ pub fn impact(store: &dyn GraphStore, repo: &str, files: &[FileHunks], outlines:
                     // (`precise == false`): match it on the name alone.
                     let found = (0..indexed.len()).find(|&i| indexed[i].name.as_deref() == Some(symbol.name.as_str()) && (!precise || (indexed[i].container.as_deref() == symbol.container.as_deref() && indexed_ordinals[i] == new_ordinals[j])));
                     match found {
-                        Some(i) => push(i, symbol.source.clone().unwrap_or_default(), range, &mut out),
+                        Some(i) => push(i, symbol.source.clone().unwrap_or_default(), range, symbol.test, &mut out),
                         None => out.not_indexed.push(format!("{}::{}", file.path, symbol.name)),
                     }
                 }
@@ -140,7 +165,8 @@ pub fn impact(store: &dyn GraphStore, repo: &str, files: &[FileHunks], outlines:
                 for i in 0..indexed.len() {
                     let range = (indexed[i].start_line.unwrap_or(0), indexed[i].end_line.unwrap_or(0));
                     if overlaps(range, &file.ranges) {
-                        push(i, indexed[i].content.clone().unwrap_or_default(), range, &mut out);
+                        let test = looks_like_test(&file.path, indexed[i].name.as_deref().unwrap_or(""));
+                        push(i, indexed[i].content.clone().unwrap_or_default(), range, test, &mut out);
                     }
                 }
             }
@@ -197,6 +223,13 @@ mod tests {
         let o = outline("x.py", "def a():\n    pass\n\ndef b():\n    pass\n", &[(4, 4)]).unwrap();
         assert_eq!(o.symbols.iter().map(|s| (s.name.as_str(), s.source.is_some())).collect::<Vec<_>>(), vec![("a", false), ("b", true)]);
         assert_eq!(outline("notes.txt", "hi", &[(1, 1)]), None);
+    }
+
+    #[test]
+    fn tests_are_marked_by_attribute_path_or_name() {
+        let o = outline("src/a.rs", "fn real() {}\n\n#[test]\nfn checks_it() {}\n\n#[tokio::test]\nasync fn checks_async() {}\n", &[(1, 7)]).unwrap();
+        assert_eq!(o.symbols.iter().map(|s| (s.name.as_str(), s.test)).collect::<Vec<_>>(), vec![("real", false), ("checks_it", true), ("checks_async", true)]);
+        assert!(looks_like_test("apps/web/src/x.test.tsx", "render") && looks_like_test("pkg/test_db.py", "setup") && !looks_like_test("src/contest.rs", "run"));
     }
 
     #[test]
