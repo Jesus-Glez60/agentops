@@ -248,6 +248,10 @@ mod tests {
         let ponytail_skill = std::fs::read_to_string(dir.path().join(".ruler/skills/ponytail-audit/SKILL.md")).unwrap();
         assert!(!ponytail_skill.contains("@include"), "skills must resolve @include, same as agents do");
         assert!(ponytail_skill.contains("reuse-before-writing decision ladder"), "the shared body's actual content must be inlined: {ponytail_skill:?}");
+        // The plan skill carries the task-start flow's short path, which the
+        // ExitPlanMode check accepts (decision 722386).
+        let plan_skill = std::fs::read_to_string(dir.path().join(".ruler/skills/plan/SKILL.md")).unwrap();
+        assert!(plan_skill.contains("\"Trivial\nchange\"") || plan_skill.contains("\"Trivial change\""), "{plan_skill:?}");
     }
 
     #[test]

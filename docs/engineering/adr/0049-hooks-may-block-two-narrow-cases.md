@@ -36,3 +36,5 @@ Milestone 1 needs two rules that prose alone hasn't held:
 
 - `docs/engineering/spikes/m1-hooks.md` (Q3, Q5).
 - `check_presented_plan` and `pre_tool_use` in `agentops-core/crates/agentops-mcp/src/hooks.rs`.
+
+**Amended 2026-12-10 (decision 722386):** a plan whose heading starts with "Trivial change" (file path(s) and a rough line count under it) needs "Research performed" and that section instead of "Council verdict", and only the `plan` skill of the flow skills. Recall is still required, and the same once-per-episode nudge applies.

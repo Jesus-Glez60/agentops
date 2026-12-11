@@ -62,4 +62,9 @@ doesn't cover, gets re-derived live instead of trusted from cache.
 Before presenting the plan, run the `audit-plan` skill on it and keep its
 verdict in a "Council verdict" section next to "Research performed". Both
 are required headings: in plan mode, a plan presented without either is
-sent back once with the missing step named.
+sent back once with the missing step named. The one exception is the task-
+start flow's short path for a trivial change (one file, a handful of lines,
+nothing on an auth/payment/data path, no new dependency, never AgentOps's
+own enforcement): skip `library-docs` and `audit-plan`, and put the file
+path(s) and a rough line count under a heading that starts with "Trivial
+change" in place of "Council verdict".

@@ -790,7 +790,7 @@ fn agentops_path<'a>(payload: &'a Value, repo: &'a str) -> &'a str {
 
 /// Sent on every later prompt of a planning episode instead of the full
 /// directive: never restart the flow mid-episode.
-const PLAN_FLOW_REMINDER: &str = "AgentOps task-start flow: you're mid-flow. Carry on from the step you're on (recall, library-docs, pointed questions, audit-plan, then present with \"Research performed\" and \"Council verdict\"). Don't restart it.";
+const PLAN_FLOW_REMINDER: &str = "AgentOps task-start flow: you're mid-flow. Carry on from the step you're on, on the path you took: the full flow (recall, library-docs, pointed questions, audit-plan, then present with \"Research performed\" and \"Council verdict\"), or for a trivial change the short path (recall, pointed questions, then \"Research performed\" and \"Trivial change\"). Don't restart it.";
 
 /// Claude Code delivers a finished background task as a `UserPromptSubmit`
 /// whose prompt is the notification XML (spike, 2026-10-14), and a
@@ -1084,12 +1084,27 @@ fn is_memory_write(tool_name: &str, tool_input: &Value) -> bool {
 pub const PLAN_NUDGE: &str = "plan_nudge";
 pub const PLAN_PRESENTED_INCOMPLETE: &str = "plan_presented_incomplete";
 
+const RESEARCH_SECTION: (&str, &str) = ("Research performed", "recall first (the plan skill's gotcha/decision check) and record it under a \"Research performed\" heading");
+
 /// Sections every presented plan must carry (headings, matched
 /// case-insensitively), with what to do when one is missing.
-const REQUIRED_PLAN_SECTIONS: &[(&str, &str)] = &[
-    ("Research performed", "recall first (the plan skill's gotcha/decision check) and record it under a \"Research performed\" heading"),
-    ("Council verdict", "run the audit-plan skill and put its verdict under a \"Council verdict\" heading"),
-];
+const REQUIRED_PLAN_SECTIONS: &[(&str, &str)] = &[RESEARCH_SECTION, ("Council verdict", "run the audit-plan skill and put its verdict under a \"Council verdict\" heading")];
+
+/// The short path's sections and skills, for a trivial change
+/// (`is_short_path`): no library-docs, no audit-plan, no council.
+const SHORT_PATH_SECTIONS: &[(&str, &str)] = &[RESEARCH_SECTION, ("Trivial change", "list the file path(s) and a rough line count under a heading that starts with \"Trivial change\"")];
+const SHORT_PATH_SKILLS: &[&str] = &["plan"];
+
+/// Whether a plan takes the short path: a heading that starts with
+/// "trivial change" once its `#`s are stripped, with no "not" in it, and no
+/// "Council verdict" heading (a plan with both is judged as a full one).
+/// `headings` are the plan's heading lines, lowercased. Not
+/// `agentops_retrieval::trivial`, which classifies prompts, not plans.
+fn is_short_path(headings: &[String]) -> bool {
+    let text = |h: &String| h.trim_start().trim_start_matches('#').trim().to_string();
+    let trivial = headings.iter().map(text).any(|h| h.starts_with("trivial change") && !h.split(|c: char| !c.is_alphanumeric()).any(|w| w == "not"));
+    trivial && !headings.iter().any(|h| h.contains("council verdict"))
+}
 
 /// Soft enforcement of the task-start flow (milestone 1, item 6). On
 /// Claude Code 2.1.286 a `PreToolUse` deny on `ExitPlanMode` is obeyed: the
@@ -1107,7 +1122,8 @@ fn check_presented_plan(store: &dyn GraphStore, repo: &str, session_id: &str, to
         return Ok(None);
     };
     let headings: Vec<String> = plan.lines().filter(|l| l.trim_start().starts_with('#')).map(|l| l.to_lowercase()).collect();
-    let missing: Vec<&(&str, &str)> = REQUIRED_PLAN_SECTIONS.iter().filter(|(name, _)| !headings.iter().any(|h| h.contains(&name.to_lowercase()))).collect();
+    let (sections, skills) = if is_short_path(&headings) { (SHORT_PATH_SECTIONS, SHORT_PATH_SKILLS) } else { (REQUIRED_PLAN_SECTIONS, FLOW_SKILLS) };
+    let missing: Vec<&(&str, &str)> = sections.iter().filter(|(name, _)| !headings.iter().any(|h| h.contains(&name.to_lowercase()))).collect();
 
     // Evidence that the flow ran, from this episode only (after the last
     // ordinary-mode prompt). Headings alone let a plan that skipped recall
@@ -1118,7 +1134,7 @@ fn check_presented_plan(store: &dyn GraphStore, repo: &str, session_id: &str, to
     if !episode.iter().any(|e| e.event_kind == RECALL_CALL) {
         unrun.push("recall (related_context, get_symbol or list_gotchas)".to_string());
     }
-    for skill in FLOW_SKILLS {
+    for skill in skills {
         if !episode.iter().any(|e| e.event_kind == FLOW_SKILL && e.description == *skill) {
             unrun.push(format!("the {skill} skill"));
         }
@@ -2286,6 +2302,58 @@ mod tests {
         let kinds: Vec<String> = store.session_events(&repo, "s").unwrap().into_iter().map(|e| e.event_kind).collect();
         assert_eq!(kinds.iter().filter(|k| *k == RECALL_CALL).count(), 0, "{kinds:?}");
         assert_eq!(kinds.iter().filter(|k| *k == FLOW_SKILL).count(), 3, "{kinds:?}");
+    }
+
+    /// The short path for a trivial change (decision 722386): recall, the
+    /// plan skill, "Research performed" and a "Trivial change" heading are
+    /// enough; anything that isn't clearly that heading gets the full flow.
+    #[test]
+    fn a_trivial_change_plan_takes_the_short_path_and_nothing_else_does() {
+        const TRIVIAL: &str = "# P\n## Research performed\nx\n## Trivial change\nREADME.md, 1 line";
+        // (plan text, recall?, run every flow skill?, expected: None = passes, Some(words the reason names))
+        let cases: &[(&str, bool, bool, Option<&[&str]>)] = &[
+            (COMPLETE, true, true, None),
+            (TRIVIAL, true, false, None),
+            (TRIVIAL, false, false, Some(&["recall"])),
+            ("# P\n## Trivial change\nREADME.md, 1 line", true, false, Some(&["\"Research performed\""])),
+            ("# P\n## Research performed\nx\nThis is a trivial change.", true, false, Some(&["library-docs", "audit-plan"])),
+            ("# P\n## Research performed\nx\n## Why this is not a trivial change\n", true, false, Some(&["library-docs", "audit-plan"])),
+            ("# P\n## Research performed\nx\n## Trivial change\nx\n## Council verdict\nskipped", true, false, Some(&["library-docs", "audit-plan"])),
+        ];
+        for (plan, recall, full, expected) in cases {
+            let (_dir, store, repo) = store();
+            prompt(store.as_ref(), &repo, "plan a one-line edit", "plan");
+            if *recall {
+                tool_call(store.as_ref(), &repo, "mcp__agentops__list_gotchas", json!({ "path": "r" }), None);
+            }
+            let skills: &[&str] = if *full { &["plan", "library-docs", "audit-plan"] } else { &["plan"] };
+            for skill in skills {
+                tool_call(store.as_ref(), &repo, "Skill", json!({ "skill": skill }), None);
+            }
+            let out = present(store.as_ref(), &repo, Some(plan));
+            match expected {
+                None => assert!(out.is_none(), "{plan:?} should pass: {out:?}"),
+                Some(words) => {
+                    let reason = out.as_ref().and_then(|o| o["hookSpecificOutput"]["permissionDecisionReason"].as_str()).unwrap_or_else(|| panic!("{plan:?} should be sent back: {out:?}"));
+                    for word in *words {
+                        assert!(reason.contains(word), "{plan:?}: {reason}");
+                    }
+                }
+            }
+        }
+        // A trivial plan sent back once still never loops.
+        let (_dir, store, repo) = store();
+        prompt(store.as_ref(), &repo, "plan a one-line edit", "plan");
+        tool_call(store.as_ref(), &repo, "Skill", json!({ "skill": "plan" }), None);
+        assert_eq!(present(store.as_ref(), &repo, Some(TRIVIAL)).unwrap()["hookSpecificOutput"]["permissionDecision"], "deny");
+        let second = present(store.as_ref(), &repo, Some(TRIVIAL)).unwrap();
+        assert!(second["hookSpecificOutput"].get("permissionDecision").is_none() && second["systemMessage"].as_str().unwrap().contains("recall"), "{second}");
+    }
+
+    #[test]
+    fn the_flow_directive_offers_the_short_path() {
+        let text = plan_flow_directive("r");
+        assert!(text.contains("Trivial change") && text.contains("If you're not sure it qualifies, it doesn't"), "{text}");
     }
 
     #[test]
