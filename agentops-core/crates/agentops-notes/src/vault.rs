@@ -315,7 +315,11 @@ pub fn names_specifically(text: &str, symbol: &Node, file_symbols: usize) -> boo
     // path (`hook-capture`, `agentops-cli/src`), not the symbol.
     let in_code = |span: &str| unqualified(span).into_iter().any(|i| !span[..i].ends_with(['-', '/']) && !span[i + name.len()..].starts_with(['-', '/', '.']));
     let in_backticks = (name.chars().count() >= SHORT_NAME || named.contains(own_file)) && text.split('`').skip(1).step_by(2).any(in_code);
-    let qualified = symbol.container.as_deref().is_some_and(|c| text.contains(&format!("{c}::{name}")) || text.contains(&format!("{c}.{name}")));
+    // A top-level item has no container, but its crate (the directory
+    // above `src`) qualifies it too: `agentops_graph::Node` (gotcha 777504).
+    let krate = path.split('/').collect::<Vec<_>>().windows(2).find(|w| w[1] == "src").map(|w| w[0].replace('-', "_"));
+    let qualified = symbol.container.as_deref().is_some_and(|c| text.contains(&format!("{c}::{name}")) || text.contains(&format!("{c}.{name}")))
+        || krate.is_some_and(|k| text.contains(&format!("{k}::{name}")));
     let called = unqualified(text).into_iter().any(|i| text[i + name.len()..].starts_with('('));
     let file = !own_file.is_empty() && file_symbols <= SMALL_FILE_SYMBOLS && named.contains(own_file);
     in_backticks || qualified || called || file
@@ -814,6 +818,14 @@ mod tests {
         assert!(names_specifically("see src/hook.rs:20:4 where `run` spins", &run, 50));
         run.path = Some("src/other.rs".into());
         assert!(!names_specifically("The `run` loop in `hook.rs:20-31` never exits", &run, 50), "names only another file");
+    }
+
+    #[test]
+    fn a_crate_qualified_path_names_a_top_level_type() {
+        let node_type = agentops_graph::Node { id: 1, kind: NodeKind::Symbol, repo: "demo".into(), path: Some("agentops-core/crates/agentops-graph/src/lib.rs".into()), name: Some("Node".into()), container: None, start_line: None, end_line: None, content: None, curated: false, prominence: agentops_graph::NodeProminence::Full, curation_reason: None, last_touched_at: None, memory_class: Default::default(), class_until: None, applies_to: None, provenance: Default::default() };
+        // Gotcha 679157's own wording.
+        assert!(names_specifically("- `agentops_graph::Node` has no `created_at` field.", &node_type, 200));
+        assert!(!names_specifically("- `agentops_scanner::Node` has no `created_at` field.", &node_type, 200), "another crate's Node");
     }
 
     #[test]
