@@ -288,7 +288,7 @@ fn files_named(text: &str) -> std::collections::HashSet<&str> {
 /// Whether `text` means `symbol` rather than merely containing its name as
 /// a word, which is all an `Affects` edge proves (`WordBoundaryMatcher`).
 /// A distinctive name is enough. Otherwise a note that names source files,
-/// none of them the symbol's, is about other code; else any of: the name qualified by its own container; the
+/// none of them the symbol's, is about other code; else any of: the name qualified by its own container or crate; the
 /// name in backticks or called, not qualified by some other container; or
 /// the symbol's file named when that file is small. A gotcha saying
 /// "Command-only", one about cmdk's `Command` in `.tsx` files, or one about
@@ -318,8 +318,10 @@ pub fn names_specifically(text: &str, symbol: &Node, file_symbols: usize) -> boo
     // A top-level item has no container, but its crate (the directory
     // above `src`) qualifies it too: `agentops_graph::Node` (gotcha 777504).
     let krate = path.split('/').collect::<Vec<_>>().windows(2).find(|w| w[1] == "src").map(|w| w[0].replace('-', "_"));
-    let qualified = symbol.container.as_deref().is_some_and(|c| text.contains(&format!("{c}::{name}")) || text.contains(&format!("{c}.{name}")))
-        || krate.is_some_and(|k| text.contains(&format!("{k}::{name}")));
+    // As a whole path: `agentops_graph::NodeKind` doesn't name `Node`.
+    let whole = |q: String| text.match_indices(&q).any(|(i, _)| !text[..i].ends_with(is_ident) && !text[i + q.len()..].starts_with(is_ident));
+    let qualified = symbol.container.as_deref().is_some_and(|c| whole(format!("{c}::{name}")) || whole(format!("{c}.{name}")))
+        || krate.is_some_and(|k| whole(format!("{k}::{name}")));
     let called = unqualified(text).into_iter().any(|i| text[i + name.len()..].starts_with('('));
     let file = !own_file.is_empty() && file_symbols <= SMALL_FILE_SYMBOLS && named.contains(own_file);
     in_backticks || qualified || called || file
@@ -826,6 +828,8 @@ mod tests {
         // Gotcha 679157's own wording.
         assert!(names_specifically("- `agentops_graph::Node` has no `created_at` field.", &node_type, 200));
         assert!(!names_specifically("- `agentops_scanner::Node` has no `created_at` field.", &node_type, 200), "another crate's Node");
+        assert!(!names_specifically("match on `agentops_graph::NodeKind::Symbol`", &node_type, 200), "a sibling type");
+        assert!(!names_specifically("see `myagentops_graph::Node`", &node_type, 200), "a crate whose name ends the same");
     }
 
     #[test]
