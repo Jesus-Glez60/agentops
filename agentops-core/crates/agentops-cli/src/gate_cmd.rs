@@ -1,0 +1,190 @@
+//! The approval gate's local state (ADR 0059): whether the gate is on in
+//! this checkout, and each session's approved plan. Both live in
+//! `.context/`, so `hook-capture` decides without a server call. The plan
+//! cache is the authority; the Decision note written alongside it is the
+//! audit trail, and losing it never opens or closes the gate.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use agentops_mcp::gate::Scope;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::handoff_cmd::write_atomic;
+use crate::remote_marker::read_remote_marker;
+
+/// The approval note is written inside a hook, so it gets a short leash.
+const RECORD_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct GateState {
+    pub(crate) enabled: bool,
+    pub(crate) reason: String,
+    pub(crate) actor: String,
+    pub(crate) set_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct ApprovedPlan {
+    pub(crate) plan: String,
+    pub(crate) scope: Scope,
+    pub(crate) approved_at: u64,
+    pub(crate) permission_mode: Option<String>,
+}
+
+pub(crate) fn gate_path(root: &Path) -> PathBuf {
+    root.join(".context").join("agentops-gate.json")
+}
+
+fn plans_dir(root: &Path) -> PathBuf {
+    root.join(".context").join("agentops-plans")
+}
+
+/// The gate's state: `None` when there's no file (the gate is off), an
+/// error when the file can't be read or parsed (the hook then fails closed).
+pub(crate) fn read_gate(root: &Path) -> Result<Option<GateState>> {
+    read_json(&gate_path(root))
+}
+
+/// Whether the gate is on here; an unreadable file counts as on.
+pub(crate) fn gate_on(root: &Path) -> bool {
+    read_gate(root).map_or(true, |g| g.is_some_and(|g| g.enabled))
+}
+
+pub(crate) fn write_gate(root: &Path, state: &GateState) -> Result<()> {
+    std::fs::create_dir_all(root.join(".context"))?;
+    write_atomic(&gate_path(root), &serde_json::to_vec_pretty(state)?)
+}
+
+/// Session ids name files, so only Claude Code's own shape is accepted.
+pub(crate) fn valid_session(session: &str) -> bool {
+    !session.is_empty() && session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+fn plan_path(root: &Path, session: &str) -> Result<PathBuf> {
+    anyhow::ensure!(valid_session(session), "invalid session id {session:?}");
+    Ok(plans_dir(root).join(format!("{session}.json")))
+}
+
+/// The session's approved plan: `None` when none was approved, an error
+/// when the file can't be read or parsed.
+pub(crate) fn read_plan(root: &Path, session: &str) -> Result<Option<ApprovedPlan>> {
+    read_json(&plan_path(root, session)?)
+}
+
+/// Replaces the session's plan: an amended plan is presented whole.
+pub(crate) fn write_plan(root: &Path, session: &str, plan: &ApprovedPlan) -> Result<()> {
+    let path = plan_path(root, session)?;
+    std::fs::create_dir_all(plans_dir(root))?;
+    write_atomic(&path, &serde_json::to_vec_pretty(plan)?)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map(Some).with_context(|| format!("{} is unreadable; delete it or rewrite it with `agentops gate on|off`", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Who is at this machine, for the record.
+pub(crate) fn actor() -> String {
+    std::env::var("USER").unwrap_or_else(|_| "unknown".into())
+}
+
+/// Writes a never-recalled Decision note tagged `approval-gate`: through the
+/// server's `add_note` for a remote repo (with the session, so
+/// `get_session` shows it), else into the local graph.
+pub(crate) fn record_decision(root: &Path, session: Option<&str>, title: &str, body: &str) -> Result<()> {
+    if let Some(marker) = read_remote_marker(root) {
+        let mut args = json!({ "path": marker.connection_id, "title": title, "body": body, "note_type": "decision", "memory_class": "progress", "tags": ["approval-gate"] });
+        if let Some(session) = session {
+            args["session_id"] = json!(session);
+        }
+        let reply = crate::mcp_client::call_tool_within(&marker.server_url, &marker.api_key, "add_note", args, Some(RECORD_TIMEOUT))?;
+        anyhow::ensure!(reply.contains("\"written\":true") || reply.contains("\"already_exists\":true"), "the server didn't write it: {}", reply.lines().next().unwrap_or_default());
+        return Ok(());
+    }
+    let tags = vec!["approval-gate".to_string()];
+    let written = agentops_mcp::add_note(root, title, body, Some(agentops_notes::NoteType::Decision), &tags, None, false)?;
+    let node_id = written.node_id.context("the note wasn't written")?;
+    agentops_mcp::apply_memory_class(root, node_id, title, Some((agentops_graph::MemoryClass::Progress, None)), &[])?;
+    Ok(())
+}
+
+/// Whether `root` has never been connected: no remote marker and no
+/// AgentOps hook in its Claude settings. Not `is_connected`, which a
+/// leftover `graph.db` or `AGENTOPS_DATABASE_URL` alone makes true.
+pub(crate) fn never_connected(root: &Path) -> bool {
+    let hooked = ["settings.json", "settings.local.json"].iter().any(|f| std::fs::read_to_string(root.join(".claude").join(f)).is_ok_and(|t| t.contains(crate::AGENTOPS_HOOK_COMMAND)));
+    read_remote_marker(root).is_none() && !hooked
+}
+
+/// After a fresh connect that installed Claude Code hooks: the gate starts
+/// on (ADR 0059). An existing gate file, an earlier `gate off` included,
+/// is left alone.
+pub(crate) fn default_on(root: &Path, fresh: bool, agents: &[String], with_hooks: bool) -> Result<()> {
+    if !fresh || !with_hooks || !agents.iter().any(|a| a == "claude") || gate_path(root).exists() {
+        return Ok(());
+    }
+    write_gate(root, &GateState { enabled: true, reason: "on by default for a new connect".into(), actor: "agentops connect".into(), set_at: crate::recall_eval::unix_secs() })?;
+    println!("Approval gate: on. Claude Code here changes only what an accepted plan lists under `## Scope`. Turn it off with `agentops gate off --reason <why>`.");
+    Ok(())
+}
+
+/// `agentops gate on|off`: switches the gate here and records who did it.
+pub(crate) fn set(root: &Path, enabled: bool, reason: Option<String>) -> Result<()> {
+    let reason = match (enabled, reason) {
+        (false, None) => anyhow::bail!("turning the gate off needs --reason"),
+        (_, reason) => reason.unwrap_or_else(|| "turned on".into()),
+    };
+    let state = GateState { enabled, reason: reason.clone(), actor: actor(), set_at: crate::recall_eval::unix_secs() };
+    write_gate(root, &state)?;
+    let word = if enabled { "on" } else { "off" };
+    println!("approval gate: {word} in {}", root.display());
+    let title = format!("Approval gate turned {word} by {}", state.actor);
+    if let Err(e) = record_decision(root, None, &title, &format!("Reason: {reason}\nScope: this checkout ({})", root.display())) {
+        println!("warning: the change took effect, but no audit note was written: {e:#}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_gate_file_is_off_and_a_corrupt_one_is_an_error_that_counts_as_on() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_gate(dir.path()).unwrap(), None);
+        assert!(!gate_on(dir.path()));
+        std::fs::create_dir_all(dir.path().join(".context")).unwrap();
+        std::fs::write(gate_path(dir.path()), "{not json").unwrap();
+        assert!(read_gate(dir.path()).unwrap_err().to_string().contains("delete it"));
+        assert!(gate_on(dir.path()));
+        write_gate(dir.path(), &GateState { enabled: false, reason: "r".into(), actor: "a".into(), set_at: 1 }).unwrap();
+        assert!(!gate_on(dir.path()));
+    }
+
+    #[test]
+    fn plans_round_trip_per_session_and_a_crafted_session_id_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_plan(dir.path(), "abc-1").unwrap(), None);
+        let plan = ApprovedPlan { plan: "## Scope\n- src/a.rs".into(), scope: Scope::parse("## Scope\n- src/a.rs").unwrap(), approved_at: 5, permission_mode: Some("auto".into()) };
+        write_plan(dir.path(), "abc-1", &plan).unwrap();
+        assert_eq!(read_plan(dir.path(), "abc-1").unwrap(), Some(plan));
+        assert_eq!(read_plan(dir.path(), "abc-2").unwrap(), None);
+        for bad in ["", "../x", "a/b", "a.b"] {
+            assert!(read_plan(dir.path(), bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn turning_the_gate_off_needs_a_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(set(dir.path(), false, None).is_err());
+        assert_eq!(read_gate(dir.path()).unwrap(), None, "nothing written");
+    }
+}

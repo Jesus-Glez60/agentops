@@ -129,7 +129,7 @@ pub(crate) fn write_pending(path: &Path, pending: &PendingReceipt) -> Result<()>
 /// Writes `bytes` to `dest` whole or not at all: a torn receipt would read
 /// as none, and `--cancel` couldn't find it. Mode 0644, as `fs::write`
 /// leaves it under the usual umask.
-fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let mut tmp = tempfile::NamedTempFile::new_in(dest.parent().context("no parent directory")?)?;

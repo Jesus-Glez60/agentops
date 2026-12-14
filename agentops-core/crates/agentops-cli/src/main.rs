@@ -15,6 +15,7 @@ mod classify_scope;
 mod compress_output;
 mod consolidate_cmd;
 mod doctor_cmd;
+mod gate_cmd;
 mod handoff_cmd;
 mod librarian;
 mod import_memory;
@@ -580,6 +581,13 @@ enum Command {
         #[command(subcommand)]
         action: SnippetAction,
     },
+    /// The human approval gate (ADR 0059): while it's on, Claude Code
+    /// sessions here change only what a plan the human accepted lists
+    /// under `## Scope`.
+    Gate {
+        #[command(subcommand)]
+        action: GateAction,
+    },
     /// Checks this machine's setup for AgentOps (H8b). Changes nothing.
     Doctor {
         #[command(subcommand)]
@@ -963,6 +971,24 @@ enum ReviewAction {
 }
 
 #[derive(Subcommand)]
+enum GateAction {
+    /// Turns the gate on in this checkout.
+    On {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Turns the gate off in this checkout. Recorded with who and why.
+    Off {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum SnippetAction {
     /// Installs snippet <name> as a Claude Code skill in
     /// ~/.claude/skills/<name>/ (every repo loads it). Shows the skill and
@@ -1211,6 +1237,10 @@ fn main() -> Result<()> {
         Command::Review { action: Some(ReviewAction::Stats { path }), .. } => review_cmd::stats(&path),
         Command::Review { path, measure: Some(n), local, strict_dates, .. } => review_cmd::measure(&path, n, local, strict_dates),
         Command::Review { path, base, json, measure: None, .. } => review_cmd::run(&path, base.as_deref(), json),
+        Command::Gate { action } => match action {
+            GateAction::On { path, reason } => gate_cmd::set(&path, true, reason),
+            GateAction::Off { path, reason } => gate_cmd::set(&path, false, Some(reason)),
+        },
         Command::Snippet { action } => match action {
             SnippetAction::Install { name, path, yes } => snippet_cmd::install(&path, &name, yes),
             SnippetAction::Check { name, path, yes } => snippet_cmd::check(&path, &name, yes),
@@ -1771,6 +1801,8 @@ fn select_agents(mut agents: Vec<String>, yes: bool) -> Result<Vec<String>> {
 
 #[allow(clippy::too_many_arguments)]
 fn connect(path: &Path, agents: Vec<String>, access_mode: AccessModeArg, yes: bool, remote: Option<String>, api_key: Option<String>, device_login: bool, with_hooks: bool, compress_commands: bool, no_work_recall: bool, full: bool, verify_gate: bool) -> Result<()> {
+    // Before anything is written: the approval gate starts on only here.
+    let fresh = gate_cmd::never_connected(path);
     // Whether to use local/stdio vs. remote/HTTP is not inferable from
     // anything about this invocation on its own (a solo dev can self-host
     // on their own separate personal server too) -- ask directly rather
@@ -1809,7 +1841,8 @@ fn connect(path: &Path, agents: Vec<String>, access_mode: AccessModeArg, yes: bo
             maybe_install_codex_hooks(path, &agents, compress_commands)?;
             set_verify_gates(&path.join(".claude").join("settings.json"), &path.join(CODEX_HOOKS_PATH), &agents, verify_gate)?;
         }
-        return connect_remote(path, &server_url, api_key, &agents, yes, device_login);
+        connect_remote(path, &server_url, api_key, &agents, yes, device_login)?;
+        return gate_cmd::default_on(path, fresh, &agents, with_hooks);
     }
 
     let agents = select_agents(agents, yes)?;
@@ -1850,6 +1883,7 @@ fn connect(path: &Path, agents: Vec<String>, access_mode: AccessModeArg, yes: bo
         maybe_install_codex_hooks(path, &agents, compress_commands)?;
         set_verify_gates(&path.join(".claude").join("settings.json"), &path.join(CODEX_HOOKS_PATH), &agents, verify_gate)?;
     }
+    gate_cmd::default_on(path, fresh, &agents, with_hooks)?;
 
     println!("\nConnected: {}", agents.join(", "));
     for agent_id in &agents {

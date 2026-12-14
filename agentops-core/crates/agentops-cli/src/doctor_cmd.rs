@@ -140,6 +140,16 @@ pub(crate) fn codex_trust(codex_config: &str, repo: &Path) -> String {
 }
 
 /// `agentops doctor hooks`.
+/// The approval gate's state in `repo` (ADR 0059), on one line.
+fn gate_line(repo: &Path) -> String {
+    match crate::gate_cmd::read_gate(repo) {
+        Ok(Some(g)) if g.enabled => "approval gate: on".into(),
+        Ok(Some(_)) => "approval gate: off (`agentops gate on` turns it on)".into(),
+        Ok(None) => "approval gate: off (no file; `agentops gate on` turns it on)".into(),
+        Err(e) => format!("approval gate: {e:#}; Claude Code edits here are blocked until it's fixed"),
+    }
+}
+
 pub(crate) fn hooks(path: &Path) -> Result<()> {
     let repo = path.canonicalize().with_context(|| format!("resolving {}", path.display()))?;
     let claude_dir = repo.join(".claude");
@@ -206,6 +216,7 @@ pub(crate) fn hooks(path: &Path) -> Result<()> {
         None => println!("codex: no AgentOps hooks in {}", repo_codex_path.display()),
     }
     println!("CLI protocol: {} (the server warns at SessionStart when the CLI is behind it)", agentops_mcp::CLI_PROTOCOL);
+    println!("{}", gate_line(&repo));
     if agents.is_empty() {
         println!("\nNo AgentOps hooks are installed here. To install them: agentops connect --path {} --agents claude", repo.display());
         return Ok(());

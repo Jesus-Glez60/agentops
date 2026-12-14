@@ -166,6 +166,11 @@ pub fn hook_output(event_name: &str, additional_context: Option<&str>, system_me
 /// The payload field a remote CLI puts its `CLI_PROTOCOL` in.
 pub const CLI_PROTOCOL_FIELD: &str = "cli_protocol";
 
+/// The payload field the CLI puts its approval gate state in, on
+/// `ExitPlanMode`: the plan check asks a gated plan for its `## Scope`
+/// (ADR 0059). Absent from older CLIs, which have no gate.
+pub const GATE_ENABLED_FIELD: &str = "gate_enabled";
+
 /// On `sessionstart` from a CLI behind the server (`cli_protocol` below
 /// `CLI_PROTOCOL`; a CLI from before the field existed sends none and
 /// counts as 0), adds a reinstall warning as the output's top-level
@@ -1021,7 +1026,8 @@ fn pre_tool_use(store: &dyn GraphStore, repo: &str, payload: &Value, command_cue
     let tool_name = payload.get("tool_name").and_then(|v| v.as_str()).unwrap_or("");
     let tool_input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
     if tool_name == "ExitPlanMode" {
-        return check_presented_plan(store, repo, session_id(payload), &tool_input);
+        let gated = payload.get(GATE_ENABLED_FIELD).and_then(Value::as_bool).unwrap_or(false);
+        return check_presented_plan(store, repo, session_id(payload), &tool_input, gated);
     }
     if is_memory_write(tool_name, &tool_input) {
         let path = tool_input.get("file_path").and_then(|v| v.as_str()).unwrap_or_default();
@@ -1097,6 +1103,11 @@ const REQUIRED_PLAN_SECTIONS: &[(&str, &str)] = &[RESEARCH_SECTION, ("Council ve
 /// (`plan_path`): no library-docs, no audit-plan, no council.
 const SHORT_PATH_SECTIONS: &[(&str, &str)] = &[RESEARCH_SECTION, ("Trivial change", "list the file path(s) and a rough line count under a heading that starts with \"Trivial change\"")];
 const SHORT_PATH_SKILLS: &[&str] = &["plan"];
+
+/// Required on either path when the repo's approval gate is on (the CLI
+/// says so in `GATE_ENABLED_FIELD`): the files and commands the plan may
+/// change once accepted (ADR 0059).
+static SCOPE_SECTION: (&str, &str) = ("Scope", "list every file the plan changes (and `cmd: <command>` lines for commands it runs) under a heading that is exactly \"Scope\", because this repo's approval gate allows only those once the plan is accepted");
 
 /// The files a short-path plan may never touch: the flow's own enforcement
 /// (decision 722386). They're fixed names, so unlike the other criteria
@@ -1174,14 +1185,18 @@ fn plan_path(plan: &str, headings: &[String]) -> PlanPath {
 /// user, so this can never loop. An episode starts after the last
 /// ordinary-mode prompt. If `tool_input.plan` is missing (another Claude
 /// Code version), the plan goes through untouched.
-fn check_presented_plan(store: &dyn GraphStore, repo: &str, session_id: &str, tool_input: &Value) -> Result<Option<Value>> {
+fn check_presented_plan(store: &dyn GraphStore, repo: &str, session_id: &str, tool_input: &Value, gated: bool) -> Result<Option<Value>> {
     let Some(plan) = tool_input.get("plan").and_then(|v| v.as_str()) else {
         return Ok(None);
     };
     let headings = plan_headings(plan);
     let path = plan_path(plan, &headings);
     let (sections, skills) = if path == PlanPath::Short { (SHORT_PATH_SECTIONS, SHORT_PATH_SKILLS) } else { (REQUIRED_PLAN_SECTIONS, FLOW_SKILLS) };
-    let missing: Vec<&(&str, &str)> = sections.iter().filter(|(name, _)| !headings.iter().any(|h| h.contains(&name.to_lowercase()))).collect();
+    let mut missing: Vec<&(&str, &str)> = sections.iter().filter(|(name, _)| !headings.iter().any(|h| h.contains(&name.to_lowercase()))).collect();
+    // Matched exactly, not by `contains`: "Out of scope" isn't one.
+    if gated && !crate::gate::has_scope_heading(plan) {
+        missing.push(&SCOPE_SECTION);
+    }
 
     // Evidence that the flow ran, from this episode only (after the last
     // ordinary-mode prompt). Headings alone let a plan that skipped recall
@@ -2332,6 +2347,42 @@ mod tests {
     }
 
     const COMPLETE: &str = "# P\n## Research performed\nx\n## Council verdict\nclear";
+
+    /// ADR 0059: a gated repo's plan needs an exact `## Scope`, on either
+    /// path; an ungated one (or an older CLI, which sends no flag) doesn't.
+    #[test]
+    fn a_gated_plan_needs_an_exact_scope_heading_and_an_ungated_one_doesnt() {
+        let gated = |store: &dyn GraphStore, repo: &str, plan: &str, flag: Option<bool>| {
+            let mut payload = json!({ "session_id": "s", "tool_name": "ExitPlanMode", "tool_input": { "plan": plan } });
+            if let Some(flag) = flag {
+                payload[GATE_ENABLED_FIELD] = json!(flag);
+            }
+            handle(store, repo, "pretooluse", &payload).unwrap()
+        };
+        const TRIVIAL: &str = "# P\n## Research performed\nx\n## Trivial change\nREADME.md, 1 line";
+        let scoped = |plan: &str| format!("{plan}\n## Scope\n- README.md");
+        let cases: &[(String, Option<bool>, bool)] = &[
+            (COMPLETE.into(), None, true),
+            (COMPLETE.into(), Some(false), true),
+            (COMPLETE.into(), Some(true), false),
+            (format!("{COMPLETE}\n## Out of scope\n- docs/"), Some(true), false),
+            (scoped(COMPLETE), Some(true), true),
+            (TRIVIAL.into(), Some(true), false),
+            (scoped(TRIVIAL), Some(true), true),
+        ];
+        for (plan, flag, passes) in cases {
+            let (_dir, store, repo) = store();
+            prompt(store.as_ref(), &repo, "plan something", "plan");
+            run_flow(store.as_ref(), &repo);
+            let out = gated(store.as_ref(), &repo, plan, *flag);
+            if *passes {
+                assert!(out.is_none(), "{plan:?} {flag:?}: {out:?}");
+            } else {
+                let reason = out.as_ref().and_then(|o| o["hookSpecificOutput"]["permissionDecisionReason"].as_str()).unwrap_or_default();
+                assert!(reason.contains("\"Scope\"") && reason.contains("approval gate"), "{plan:?} {flag:?}: {out:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_plan_whose_episode_skipped_recall_or_a_flow_skill_is_sent_back_naming_what_is_missing() {

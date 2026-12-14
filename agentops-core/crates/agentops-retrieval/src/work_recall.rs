@@ -138,7 +138,7 @@ pub fn command_class(command: &str) -> Option<(CommandClass, Vec<String>)> {
 /// `command`, with leading `VAR=value`, `sudo`, `env`, `nice`, `command`,
 /// `exec` and `timeout N` skipped. `command_class` and `is_verify_command`
 /// read commands the same way.
-fn command_segments(command: &str) -> impl Iterator<Item = Vec<String>> + '_ {
+pub fn command_segments(command: &str) -> impl Iterator<Item = Vec<String>> + '_ {
     command.split("&&").flat_map(|s| s.split("||")).flat_map(|s| s.split(';')).flat_map(|s| s.split('|')).map(|segment| {
         let mut words = command_words(segment.trim());
         loop {

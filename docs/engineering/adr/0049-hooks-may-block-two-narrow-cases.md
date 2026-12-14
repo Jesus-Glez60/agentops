@@ -6,6 +6,8 @@ Milestone 1 of the cue-driven memory work (task-start flow), 2026-10-14. Approve
 
 Accepted, 2026-10-14.
 
+Superseded in part by [ADR 0059](0059-approval-gate.md), 2026-12-14: with a repo's approval gate on, `PreToolUse` also blocks tool calls that no accepted plan covers. The two cases below are unchanged.
+
 ## Context
 
 `agentops hook-capture --event pretooluse` has never blocked a tool call. Its secret-exposure warning and `--compress` rewrite change what the agent sees or runs, never whether it runs. That kept the hook safe to install by default.

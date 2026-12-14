@@ -29,7 +29,9 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::gate_cmd;
 use crate::remote_marker::{read_remote_marker, RemoteMcpMarker};
+use agentops_mcp::gate::{self, Decision, Tier, OFF_HINT};
 
 /// Per-HTTP-call timeout when forwarding a hook to the server. A prompt
 /// hook must never feel slow; Claude Code's own hook timeout (10 s for the
@@ -86,7 +88,10 @@ fn process_as(event: &str, compress: bool, agent: &str, input: &str) -> Result<O
         },
         event if hooks::STORE_EVENTS.contains(&event) => {
             let payload: Value = serde_json::from_str(input).with_context(|| format!("parsing {event} payload"))?;
-            dispatch(event, &payload, agent)
+            // Before `dispatch`, whose relevance filter would drop it.
+            let approval = (event == "posttooluse").then(|| capture_approval(&payload, agent)).flatten();
+            let output = dispatch(event, &payload, agent)?;
+            Ok(with_system_message(output, approval.as_deref(), "PostToolUse"))
         }
         other => anyhow::bail!("unknown hook event '{other}'"),
     }
@@ -113,6 +118,10 @@ fn dispatch(event: &str, payload: &Value, agent: &str) -> Result<Option<Value>> 
     // Worked out here because the server never sees the repo root.
     if let Some(rel) = touched_rel_path(&payload, Path::new(cwd), repo_path) {
         payload[hooks::REL_PATH_FIELD] = Value::String(rel);
+    }
+    // The server asks a gated plan for its `## Scope` (ADR 0059).
+    if event == "pretooluse" && payload.get("tool_name").and_then(Value::as_str) == Some("ExitPlanMode") {
+        payload[hooks::GATE_ENABLED_FIELD] = Value::Bool(gate_cmd::gate_on(repo_path));
     }
     // The verify gate counts only edits under the repo (H8c). Edits are
     // stored by the path the host gave, so both forms are sent: the root
@@ -329,6 +338,9 @@ struct PreToolUsePayload {
 /// only, never `permissionDecision`, so it changes *what* runs, never
 /// *whether* it runs. A failure to reach the store never drops the rewrite.
 fn process_pre_tool_use(input: &str, compress: bool, agent: &str) -> Result<Option<Value>> {
+    if let Some(output) = gate_check(input, agent) {
+        return Ok(Some(output));
+    }
     let value: Value = serde_json::from_str(input).context("parsing PreToolUse payload")?;
     let payload: PreToolUsePayload = serde_json::from_value(value.clone()).context("parsing PreToolUse payload")?;
     // A user-level hook (`connect --global --compress-commands`) leaves an
@@ -350,6 +362,146 @@ fn process_pre_tool_use(input: &str, compress: bool, agent: &str) -> Result<Opti
         output["hookSpecificOutput"]["updatedInput"] = serde_json::json!({ "command": new_command });
     }
     Ok(Some(output))
+}
+
+// ---------------------------------------------------------------------
+// The human approval gate (ADR 0059)
+// ---------------------------------------------------------------------
+
+/// The gate's answer for one PreToolUse, or `None` to let it through.
+/// Decided before the payload's own parse and the compress rewrite: an
+/// `Err` there would allow the call (`process_as`), and a deny must never
+/// carry a rewrite (gotcha 695377). Inert unless Claude Code runs it in a
+/// connected repo whose gate is on. Reads and planning stay open whatever
+/// state the files are in, so a corrupt file can't stop the re-planning
+/// that fixes it.
+fn gate_check(input: &str, agent: &str) -> Option<Value> {
+    if agent != hooks::CLAUDE_CODE_AGENT {
+        return None;
+    }
+    let project_dir = std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|d| !d.is_empty());
+    let Ok(payload) = serde_json::from_str::<Value>(input) else {
+        let root = project_dir.map(PathBuf::from).or_else(|| std::env::current_dir().ok())?;
+        let blocked = is_connected(&root) && gate_cmd::gate_on(&root);
+        return blocked.then(|| gate_output(Decision::Deny(format!("AgentOps approval gate: this hook's payload couldn't be parsed, so the call is blocked.{OFF_HINT}"))));
+    };
+    let cwd = payload.get("cwd").and_then(Value::as_str).map(PathBuf::from).or_else(|| std::env::current_dir().ok())?;
+    let root = hook_repo_root(&cwd, project_dir.as_deref());
+    if !is_connected(&root) {
+        return None;
+    }
+    let tool_name = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    let tool_input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
+    let edit_path = gate_edit_path(&tool_input, &cwd, &root);
+    let open = gate::classify(tool_name, &tool_input, edit_path.as_deref(), None) == Tier::Read;
+    let blocked = |why: String| (!open).then(|| gate_output(Decision::Deny(format!("AgentOps approval gate: {why}, so changes are blocked.{OFF_HINT}"))));
+    match gate_cmd::read_gate(&root) {
+        Ok(Some(state)) if state.enabled => {}
+        Ok(_) => return None,
+        Err(e) => return blocked(format!("{e:#}")),
+    }
+    let session = payload.get("session_id").and_then(Value::as_str).unwrap_or("");
+    if !gate_cmd::valid_session(session) {
+        return blocked("this call carries no valid session id to look its approved plan up by".into());
+    }
+    let plan = match gate_cmd::read_plan(&root, session) {
+        Ok(plan) => plan,
+        Err(e) => return blocked(format!("{e:#}")),
+    };
+    match gate::decide(tool_name, &tool_input, edit_path.as_deref(), plan.as_ref().map(|p| &p.scope)) {
+        Decision::Allow => None,
+        decision => Some(gate_output(decision)),
+    }
+}
+
+/// The PreToolUse output for a deny or an ask, the shape the plan check
+/// already uses.
+fn gate_output(decision: Decision) -> Value {
+    let (kind, reason) = match decision {
+        Decision::Deny(r) => ("deny", r),
+        Decision::Ask(r) => ("ask", r),
+        Decision::Allow => ("allow", String::new()),
+    };
+    serde_json::json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": kind, "permissionDecisionReason": reason } })
+}
+
+/// The file an edit-class tool touches: repo-relative inside `root`, else
+/// absolute. A new file (or directory) has no canonical form, so its
+/// nearest existing ancestor's is used (macOS reaches /tmp as /private/tmp).
+fn gate_edit_path(tool_input: &Value, cwd: &Path, root: &Path) -> Option<String> {
+    let raw = tool_input.get("file_path").or_else(|| tool_input.get("notebook_path")).and_then(Value::as_str)?;
+    let path = cwd.join(raw);
+    let canonical = path.ancestors().find_map(|a| Some(std::fs::canonicalize(a).ok()?.join(path.strip_prefix(a).ok()?))).unwrap_or_else(|| path.clone());
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    Some(match canonical.strip_prefix(&root) {
+        Ok(rel) => rel.to_string_lossy().into_owned(),
+        Err(_) => canonical.to_string_lossy().into_owned(),
+    })
+}
+
+/// On an accepted ExitPlanMode in a gated repo, saves the plan as this
+/// session's approved scope, then records the approval. The cache is the
+/// authority: a failed record leaves the approval standing and says so.
+/// Returns a message for the user, if any. Never fails the hook.
+fn capture_approval(payload: &Value, agent: &str) -> Option<String> {
+    if agent != hooks::CLAUDE_CODE_AGENT || payload.get("tool_name").and_then(Value::as_str) != Some("ExitPlanMode") {
+        return None;
+    }
+    let cwd = payload.get("cwd").and_then(Value::as_str)?;
+    let root = hook_repo_root(Path::new(cwd), std::env::var("CLAUDE_PROJECT_DIR").ok().as_deref());
+    if !is_connected(&root) || !gate_cmd::gate_on(&root) {
+        return None;
+    }
+    let say = |what: String| Some(format!("AgentOps approval gate: {what}"));
+    let session = payload.get("session_id").and_then(Value::as_str).unwrap_or("");
+    if !gate_cmd::valid_session(session) {
+        return say("the plan was accepted, but the hook carried no valid session id, so edits stay blocked.".into());
+    }
+    let Some(text) = approved_plan_text(payload) else {
+        return say("AgentOps saw the approval but no plan text, so edits stay blocked.".into());
+    };
+    let scope = gate::Scope::parse(&text);
+    let mode = payload.get("permission_mode").and_then(Value::as_str).map(String::from);
+    let approved = gate_cmd::ApprovedPlan { plan: text.clone(), scope: scope.clone().unwrap_or_default(), approved_at: crate::recall_eval::unix_secs(), permission_mode: mode.clone() };
+    if let Err(e) = gate_cmd::write_plan(&root, session, &approved) {
+        return say(format!("the plan was accepted but couldn't be saved ({e:#}), so edits stay blocked."));
+    }
+    let mut notes = Vec::new();
+    match &scope {
+        None => notes.push("this plan has no `## Scope` section, so edits stay blocked until a plan with one is accepted".to_string()),
+        Some(s) if !s.dropped.is_empty() => notes.push(format!("these Scope lines name the gate's own files or leave the repo and were left out: {}", s.dropped.join(", "))),
+        Some(_) => {}
+    }
+    let first = text.lines().map(|l| l.trim().trim_start_matches('#').trim()).find(|l| !l.is_empty()).unwrap_or("untitled plan");
+    let title = format!("Plan approved: {}", first.chars().take(80).collect::<String>());
+    let body = format!("Session: {session}\nApproved by: {} in Claude Code (permission mode after approval: {})\n\n{text}", gate_cmd::actor(), mode.as_deref().unwrap_or("unknown"));
+    if let Err(e) = gate_cmd::record_decision(&root, Some(session), &title, &body) {
+        notes.push(format!("the plan is approved, but no audit note was written: {e:#}"));
+    }
+    (!notes.is_empty()).then(|| format!("AgentOps approval gate: {}.", notes.join("; ")))
+}
+
+/// The accepted plan's text: `tool_response.plan` on Claude Code 2.1.311
+/// (gotcha 794278), else `tool_input.plan`.
+fn approved_plan_text(payload: &Value) -> Option<String> {
+    let response = payload.get("tool_response").unwrap_or(&Value::Null);
+    let plan_of = |v: &Value| v.get("plan").and_then(Value::as_str).map(String::from);
+    plan_of(response)
+        .or_else(|| serde_json::from_str::<Value>(hooks::render_tool_response(response).trim()).ok().as_ref().and_then(plan_of))
+        .or_else(|| payload.get("tool_input").and_then(plan_of))
+        .filter(|p| !p.trim().is_empty())
+}
+
+/// `output` with `message` added as its user-facing `systemMessage`.
+fn with_system_message(output: Option<Value>, message: Option<&str>, event_name: &str) -> Option<Value> {
+    let Some(message) = message else { return output };
+    let mut output = output.unwrap_or_else(|| hooks::hook_output(event_name, None, None));
+    let joined = match output.get("systemMessage").and_then(Value::as_str) {
+        Some(existing) => format!("{existing}\n{message}"),
+        None => message.to_string(),
+    };
+    output["systemMessage"] = Value::String(joined);
+    Some(output)
 }
 
 // ---------------------------------------------------------------------
@@ -519,6 +671,137 @@ mod tests {
         std::fs::create_dir(dir.path().join(".git")).unwrap();
         agentops_mcp::open_store(dir.path()).unwrap();
         dir
+    }
+
+    /// A connected repo with the approval gate switched `on` (ADR 0059).
+    fn gated_repo(on: bool) -> tempfile::TempDir {
+        let dir = local_repo();
+        gate_cmd::write_gate(dir.path(), &gate_cmd::GateState { enabled: on, reason: "test".into(), actor: "t".into(), set_at: 0 }).unwrap();
+        dir
+    }
+
+    fn pre(dir: &Path, compress: bool, tool: &str, input: Value) -> Option<Value> {
+        process("pretooluse", compress, &payload(dir, json!({ "tool_name": tool, "tool_input": input }))).unwrap()
+    }
+
+    fn decision(out: &Option<Value>) -> &str {
+        out.as_ref().and_then(|o| o["hookSpecificOutput"]["permissionDecision"].as_str()).unwrap_or("none")
+    }
+
+    fn accept(dir: &Path, plan: &str) -> Option<Value> {
+        process("posttooluse", false, &payload(dir, json!({ "tool_name": "ExitPlanMode", "tool_input": {}, "permission_mode": "default", "tool_response": { "plan": plan } }))).unwrap()
+    }
+
+    #[test]
+    fn the_gate_blocks_edits_until_a_plan_is_accepted_then_holds_them_to_its_scope() {
+        for compress in [false, true] {
+            let dir = gated_repo(true);
+            let file = |rel: &str| dir.path().join(rel).to_string_lossy().into_owned();
+            assert_eq!(decision(&pre(dir.path(), compress, "Read", json!({ "file_path": file("src/a.rs") }))), "none");
+            let before = pre(dir.path(), compress, "Edit", json!({ "file_path": file("src/a.rs") }));
+            assert_eq!(decision(&before), "deny");
+            assert!(before.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("no plan is approved"));
+            let tests = pre(dir.path(), compress, "Bash", json!({ "command": "cargo test" }));
+            assert_eq!(decision(&tests), "deny", "even checks wait for a plan");
+            assert!(tests.unwrap()["hookSpecificOutput"].get("updatedInput").is_none(), "a deny never carries the compress rewrite");
+
+            assert!(accept(dir.path(), "# Fix\n## Scope\n- src/a.rs\n- cmd: make gen").is_none(), "a clean approval says nothing");
+            let saved = gate_cmd::read_plan(dir.path(), "sess-1").unwrap().unwrap();
+            assert_eq!(saved.scope.paths, vec!["src/a.rs"]);
+            assert_eq!(saved.permission_mode.as_deref(), Some("default"));
+            assert_eq!(decision(&pre(dir.path(), compress, "Edit", json!({ "file_path": file("src/a.rs") }))), "none");
+            assert_eq!(decision(&pre(dir.path(), compress, "Write", json!({ "file_path": file("src/new/b.rs") }))), "deny");
+            assert_eq!(decision(&pre(dir.path(), compress, "Bash", json!({ "command": "make gen" }))), "none");
+            assert_eq!(decision(&pre(dir.path(), compress, "Bash", json!({ "command": "git push" }))), "ask");
+            assert_eq!(decision(&pre(dir.path(), compress, "Bash", json!({ "command": "echo '{}' > .context/agentops-gate.json" }))), "ask");
+        }
+    }
+
+    #[test]
+    fn an_approval_is_recorded_as_a_never_recalled_decision_and_a_plan_without_scope_says_so() {
+        let dir = gated_repo(true);
+        assert!(accept(dir.path(), "# Ship it\n## Scope\n- README.md").is_none());
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        let repo = agentops_mcp::repo_name(dir.path());
+        let decisions = store.nodes_by_kind(&repo, agentops_graph::NodeKind::Decision).unwrap();
+        let note = decisions.iter().find(|n| n.name.as_deref().is_some_and(|t| t.starts_with("Plan approved: Ship it"))).expect("the approval note");
+        assert!(note.content.as_deref().unwrap().contains("sess-1"));
+        assert_eq!(note.memory_class, agentops_graph::MemoryClass::Progress);
+
+        let out = accept(dir.path(), "# No scope here\n## Out of scope\n- docs/").unwrap();
+        assert!(out["systemMessage"].as_str().unwrap().contains("no `## Scope` section, so edits stay blocked"), "{out}");
+        let file = dir.path().join("README.md").to_string_lossy().into_owned();
+        assert_eq!(decision(&pre(dir.path(), false, "Edit", json!({ "file_path": file }))), "deny", "the new plan replaced the old one");
+        assert!(accept(dir.path(), "").unwrap()["systemMessage"].as_str().unwrap().contains("no plan text"));
+    }
+
+    #[test]
+    fn broken_gate_state_blocks_changes_but_never_reading_or_re_planning() {
+        let dir = gated_repo(true);
+        let file = dir.path().join("src/a.rs").to_string_lossy().into_owned();
+        std::fs::create_dir_all(dir.path().join(".context/agentops-plans")).unwrap();
+        std::fs::write(dir.path().join(".context/agentops-plans/sess-1.json"), "{broken").unwrap();
+        let out = pre(dir.path(), false, "Edit", json!({ "file_path": file }));
+        assert_eq!(decision(&out), "deny");
+        assert!(out.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("delete it"));
+        std::fs::write(gate_cmd::gate_path(dir.path()), "{broken").unwrap();
+        assert_eq!(decision(&pre(dir.path(), false, "Edit", json!({ "file_path": file }))), "deny");
+        assert_eq!(decision(&pre(dir.path(), false, "Read", json!({ "file_path": file }))), "none");
+        assert!(gate_check(&payload(dir.path(), json!({ "tool_name": "ExitPlanMode", "tool_input": { "plan": "x" } })), hooks::CLAUDE_CODE_AGENT).is_none(), "re-planning stays open");
+
+        let dir = gated_repo(true);
+        let no_session = json!({ "cwd": dir.path().to_string_lossy(), "tool_name": "Edit", "tool_input": { "file_path": file } }).to_string();
+        assert_eq!(decision(&process("pretooluse", false, &no_session).unwrap()), "deny");
+    }
+
+    #[test]
+    fn the_gate_is_inert_when_off_unconnected_or_not_claude_code() {
+        let edit = |dir: &Path| json!({ "tool_name": "Edit", "tool_input": { "file_path": dir.join("a.rs").to_string_lossy() } });
+        let off = gated_repo(false);
+        assert_eq!(decision(&process("pretooluse", false, &payload(off.path(), edit(off.path()))).unwrap()), "none");
+        let missing = local_repo();
+        assert_eq!(decision(&process("pretooluse", false, &payload(missing.path(), edit(missing.path()))).unwrap()), "none", "no gate file means off");
+        let on = gated_repo(true);
+        assert_eq!(decision(&process_as("pretooluse", false, "codex", &payload(on.path(), edit(on.path()))).unwrap()), "none");
+        assert!(gate_check("{not json", hooks::CLAUDE_CODE_AGENT).is_none(), "garbage outside any gated repo passes");
+    }
+
+    #[test]
+    fn exit_plan_mode_tells_the_server_whether_the_gate_is_on() {
+        let on = gated_repo(true);
+        let off = local_repo();
+        let plan = |dir: &Path| payload(dir, json!({ "tool_name": "ExitPlanMode", "tool_input": { "plan": "# P\n## Research performed\nx\n## Council verdict\nclear" } }));
+        // Local store: the server half runs in-process. No flow evidence, so
+        // both are sent back; only the gated one asks for a Scope.
+        let reason = |out: Option<Value>| out.and_then(|o| o["hookSpecificOutput"]["permissionDecisionReason"].as_str().map(String::from)).unwrap_or_default();
+        assert!(reason(process("pretooluse", false, &plan(on.path())).unwrap()).contains("\"Scope\""));
+        assert!(!reason(process("pretooluse", false, &plan(off.path())).unwrap()).contains("\"Scope\""));
+    }
+
+    #[test]
+    fn a_fresh_connect_turns_the_gate_on_and_nothing_else_does() {
+        let claude = vec!["claude".to_string()];
+        let dir = tempfile::tempdir().unwrap();
+        assert!(gate_cmd::never_connected(dir.path()));
+        gate_cmd::default_on(dir.path(), true, &claude, true).unwrap();
+        assert!(gate_cmd::gate_on(dir.path()));
+
+        let off = tempfile::tempdir().unwrap();
+        gate_cmd::write_gate(off.path(), &gate_cmd::GateState { enabled: false, reason: "r".into(), actor: "a".into(), set_at: 0 }).unwrap();
+        gate_cmd::default_on(off.path(), true, &claude, true).unwrap();
+        assert!(!gate_cmd::gate_on(off.path()), "an earlier gate off survives");
+
+        for (fresh, agents, hooks) in [(false, claude.clone(), true), (true, vec!["codex".to_string()], true), (true, claude.clone(), false)] {
+            let d = tempfile::tempdir().unwrap();
+            gate_cmd::default_on(d.path(), fresh, &agents, hooks).unwrap();
+            assert!(!gate_cmd::gate_path(d.path()).exists(), "{fresh} {agents:?} {hooks}");
+        }
+
+        let hooked = local_repo();
+        assert!(gate_cmd::never_connected(hooked.path()), "a leftover graph.db isn't a connect");
+        std::fs::create_dir_all(hooked.path().join(".claude")).unwrap();
+        std::fs::write(hooked.path().join(".claude/settings.json"), r#"{"hooks":{"Stop":[{"hooks":[{"command":"agentops hook-capture --event stop"}]}]}}"#).unwrap();
+        assert!(!gate_cmd::never_connected(hooked.path()));
     }
 
     /// Hooks from `~/.claude/settings.json` fire in every folder: one with no

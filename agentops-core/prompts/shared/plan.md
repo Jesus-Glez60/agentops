@@ -66,3 +66,12 @@ sent back once with the missing step named. The one exception is the
 task-start flow's short path for a trivial change, whose rules are in the
 flow's own instructions: it takes a "Trivial change" section in place of
 "Council verdict".
+
+If this repo's approval gate is on (`agentops doctor hooks` says so, and
+so does a plan sent back for a missing "Scope"), the plan also needs a
+heading that is exactly `## Scope`. Under it, list every file the plan
+changes (an exact path, or `dir/` for everything under it), plus a
+`cmd: <command>` line for each command it runs beyond reads, builds, tests
+and commits. Once the human accepts the plan, the gate allows only those.
+To change a file outside that list, the agent must present an amended plan,
+whether it would use Edit or a shell redirect.
