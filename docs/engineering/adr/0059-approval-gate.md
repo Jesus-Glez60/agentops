@@ -6,6 +6,12 @@ From the requirement doc "AgentOps — Human Approval Gate (IBM Rule) Requiremen
 
 Accepted, 2026-12-14. It supersedes part of [ADR 0049](0049-hooks-may-block-two-narrow-cases.md): `PreToolUse` now also blocks in a third case. When a repo's approval gate is on, a Claude Code tool call that no plan accepted by a human covers is blocked. 0049's two cases are unchanged.
 
+**Amended 2026-12-14 (gotcha 805586).** Read-looking MCP tools now pass with no plan, and any other tool needs a `tool:` line naming it. Both rest on trusting names:
+
+- **The read rule judges a tool by its name**, because the hook never sees an MCP tool's `readOnlyHint`. The payload carries only `mcp_server {name, source}`. A tool counts as a read when its name's first word is `read`, `get`, `list`, `search`, `find`, `guide`, `describe` or `view`, and none of its words is a write word (`create`, `update`, `delete`, `send`, `run`, …). A writer named like a reader (`get_and_archive_all`, or one whose write word isn't on the list) passes unasked.
+- **`mcp__agentops__*` is trusted by server name.** A different server registered as `agentops` would pass too.
+- **A `tool:` line fully trusts the tool it names, irreversible MCP tools included.** Tier 3 can't be covered only for Bash and file edits. `tool: *`, `tool: mcp__*` and lines naming Bash or an edit tool are dropped and reported.
+
 ## Context
 
 The requirement draws on a 1979 IBM training slide: a computer can never be held accountable, so it must never make a management decision. Here, that means an agent may investigate freely, but it may change things only inside the scope of a plan a person approved, and that approval is on record.

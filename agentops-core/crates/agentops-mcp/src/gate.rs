@@ -31,12 +31,17 @@ pub enum Tier {
 }
 
 /// An approved plan's `## Scope`: repo-relative paths (an exact file, or a
-/// directory prefix) and `cmd:` command prefixes.
+/// directory prefix), `cmd:` command prefixes, and `tool:` names for any
+/// other tool (an exact name, or `mcp__<server>__*`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
     pub paths: Vec<String>,
     pub commands: Vec<String>,
-    /// Lines left out because they name the gate's own directories.
+    /// Absent from plans saved before `tool:` lines existed.
+    #[serde(default)]
+    pub tools: Vec<String>,
+    /// Lines left out: the gate's own directories, a path leaving the repo,
+    /// or a `tool:` line too broad or naming Bash or an edit tool.
     pub dropped: Vec<String>,
 }
 
@@ -51,6 +56,16 @@ pub enum Decision {
 const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
 const READ_TOOLS: &[&str] = &[
     "Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "Task", "Agent", "TodoWrite", "ToolSearch", "Skill", "EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "ListAgents", "SendMessage", "LSP",
+    "ListMcpResourcesTool", "ReadMcpResourceTool", "TaskOutput", "BashOutput",
+];
+/// An MCP tool reads, by its name alone (the hook never sees its
+/// `readOnlyHint`): the first word of its name is one of these, and no
+/// word is in `WRITE_WORDS`. `fetch`, `show` and `query` stay out: tools
+/// named so store or run things often enough.
+const READ_VERBS: &[&str] = &["read", "get", "list", "search", "find", "guide", "describe", "view"];
+const WRITE_WORDS: &[&str] = &[
+    "create", "update", "delete", "write", "put", "post", "set", "store", "save", "upsert", "insert", "remove", "drop", "purge", "send", "add", "patch", "run", "exec", "execute", "deploy", "publish", "archive", "apply", "edit",
+    "move", "rename", "upload",
 ];
 /// The gate's own state and Claude Code's settings, relative to the repo.
 const GATE_DIRS: &[&str] = &[".context", ".claude"];
@@ -105,6 +120,15 @@ impl Scope {
         let mut scope = Scope::default();
         for line in scope_lines(plan)? {
             let item = line.trim_start_matches(['-', '*', '+']).trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')').trim();
+            if let Some(tool) = item.strip_prefix("tool:") {
+                let tool = tool.trim().trim_matches('`').trim();
+                if tool_line_ok(tool) {
+                    scope.tools.push(tool.to_string());
+                } else {
+                    scope.dropped.push(format!("tool: {tool}"));
+                }
+                continue;
+            }
             if let Some(cmd) = item.strip_prefix("cmd:") {
                 let cmd = cmd.trim().trim_matches('`').trim().to_lowercase();
                 if !cmd.is_empty() {
@@ -132,6 +156,47 @@ impl Scope {
     fn covers_command(&self, words: &str) -> bool {
         self.commands.iter().any(|c| words == c || words.starts_with(&format!("{c} ")))
     }
+
+    /// Whether a `tool:` line names `tool_name`: exactly, or as a
+    /// `mcp__<server>__*` prefix. Case counts, as it does in tool names.
+    pub fn covers_tool(&self, tool_name: &str) -> bool {
+        self.tools.iter().any(|t| match t.strip_suffix('*') {
+            Some(prefix) => tool_name.starts_with(prefix),
+            None => tool_name == t,
+        })
+    }
+}
+
+/// A `tool:` line the gate will honour. Bash and the edit tools keep their
+/// own rules (paths, `cmd:` lines); a wildcard must name a whole MCP
+/// server, so `*` and `mcp__*` never grant every tool at once.
+fn tool_line_ok(tool: &str) -> bool {
+    let bare = tool.trim_end_matches('*');
+    if bare.is_empty() || bare == "Bash" || EDIT_TOOLS.contains(&bare) {
+        return false;
+    }
+    !tool.ends_with('*') || bare.strip_prefix("mcp__").and_then(|r| r.split_once("__")).is_some_and(|(server, rest)| !server.is_empty() && rest.is_empty())
+}
+
+/// `mcp__<server>__<tool>` split into its server and tool. The payload's
+/// `mcp_server.name` splits it when it matches the name's middle (a
+/// server name may hold `__`); else at the first `__`. `None` for any
+/// other tool or a malformed name.
+fn mcp_parts<'a>(tool_name: &'a str, mcp_server: Option<&str>) -> Option<(&'a str, &'a str)> {
+    let rest = tool_name.strip_prefix("mcp__")?;
+    let named = mcp_server.and_then(|s| {
+        let tool = rest.strip_prefix(s)?.strip_prefix("__")?;
+        Some((&rest[..s.len()], tool))
+    });
+    let (server, tool) = named.or_else(|| rest.split_once("__"))?;
+    (!server.is_empty() && !tool.is_empty()).then_some((server, tool))
+}
+
+/// An MCP tool whose name says it only reads (`READ_VERBS`, `WRITE_WORDS`).
+fn reads_only(tool: &str) -> bool {
+    let lower = tool.to_lowercase();
+    let mut words = lower.split(['_', '-']).filter(|w| !w.is_empty());
+    words.next().is_some_and(|w| READ_VERBS.contains(&w)) && !lower.split(['_', '-']).any(|w| WRITE_WORDS.contains(&w))
 }
 
 /// `path` with `.` and `..` resolved without touching the disk, and a
@@ -159,19 +224,28 @@ fn in_gate_dir(rel: &str) -> bool {
 
 /// The tier of one tool call. `edit_path` is the file an edit-class tool
 /// touches: repo-relative when inside the repo, absolute otherwise.
-pub fn classify(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, scope: Option<&Scope>) -> Tier {
+pub fn classify(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, scope: Option<&Scope>, mcp_server: Option<&str>) -> Tier {
     let read_path = tool_input.get("file_path").and_then(Value::as_str);
     if tool_name == "Read" && read_path.is_some_and(|p| agentops_security::is_secret_bearing_filename(Path::new(p))) {
         return Tier::Irreversible;
     }
-    if READ_TOOLS.contains(&tool_name) || tool_name.starts_with("mcp__agentops__") {
+    if READ_TOOLS.contains(&tool_name) {
         return Tier::Read;
+    }
+    // AgentOps's own tools, notes included, are trusted by name (ADR 0059).
+    if let Some((server, tool)) = mcp_parts(tool_name, mcp_server) {
+        if server == "agentops" || reads_only(tool) {
+            return Tier::Read;
+        }
     }
     if EDIT_TOOLS.contains(&tool_name) {
         return classify_edit(edit_path);
     }
     if tool_name == "Bash" {
         return tool_input.get("command").and_then(Value::as_str).map_or(Tier::Elevated, |c| classify_command(c, scope));
+    }
+    if scope.is_some_and(|s| s.covers_tool(tool_name)) {
+        return Tier::ScopedWrite;
     }
     Tier::Elevated
 }
@@ -281,14 +355,23 @@ fn classify_segment(w: &[String], scope: Option<&Scope>) -> Tier {
 /// The gate's answer for one tool call, when the gate is on. `plan` is the
 /// session's approved scope, if any. Every reason stands on its own: a
 /// subagent reading it has no CLAUDE.md (gotcha 62453).
-pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan: Option<&Scope>) -> Decision {
-    let tier = classify(tool_name, tool_input, edit_path, plan);
+pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan: Option<&Scope>, mcp_server: Option<&str>) -> Decision {
+    let tier = classify(tool_name, tool_input, edit_path, plan, mcp_server);
     let what = || match edit_path {
         Some(p) if EDIT_TOOLS.contains(&tool_name) => p.to_string(),
         _ => tool_input.get("command").and_then(Value::as_str).map_or_else(|| tool_name.to_string(), |c| format!("`{c}`")),
     };
+    // Any tool but Bash and the edit tools is covered by a `tool:` line;
+    // the reason spells the one to paste.
+    let other_tool = !EDIT_TOOLS.contains(&tool_name) && tool_name != "Bash";
+    let tool_line = || match mcp_parts(tool_name, mcp_server) {
+        Some((server, _)) => format!("List it under `## Scope` as \"- tool: {tool_name}\" (or \"- tool: mcp__{server}__*\" for the whole server)."),
+        None => format!("List it under `## Scope` as \"- tool: {tool_name}\"."),
+    };
     match (tier, plan) {
         (Tier::Read, _) => Decision::Allow,
+        (_, None) if other_tool => Decision::Deny(format!("AgentOps approval gate: no plan is approved for this session, and {tool_name} isn't a read, so it is blocked until a plan naming it is accepted: enter plan mode and have the human accept a plan whose Scope covers it. {}{OFF_HINT}", tool_line())),
+        (Tier::Elevated, Some(_)) if other_tool => Decision::Deny(format!("AgentOps approval gate: this session's accepted Scope has no line covering {tool_name}. Re-enter plan mode and present an amended plan. {}{OFF_HINT}", tool_line())),
         (Tier::Irreversible, _) => Decision::Ask(format!("AgentOps approval gate: {} is irreversible or touches secrets or the gate itself, so a human approves it each time.", what())),
         (_, None) => Decision::Deny(format!("AgentOps approval gate: no plan is approved for this session, so {} is blocked. Edits stay blocked until a plan with a `## Scope` section is accepted: enter plan mode, list the files it changes (and `cmd:` lines for commands) under `## Scope`, and have the human accept it.{OFF_HINT}", what())),
         (Tier::ScopedWrite, Some(scope)) if EDIT_TOOLS.contains(&tool_name) && !edit_path.and_then(normalize).is_some_and(|p| scope.covers_path(&p)) => {
@@ -305,7 +388,7 @@ mod tests {
     use serde_json::json;
 
     fn bash(command: &str, scope: Option<&Scope>) -> Tier {
-        classify("Bash", &json!({ "command": command }), None, scope)
+        classify("Bash", &json!({ "command": command }), None, scope, None)
     }
 
     fn scope(text: &str) -> Scope {
@@ -342,20 +425,20 @@ mod tests {
 
     #[test]
     fn tools_classify_by_kind() {
-        assert_eq!(classify("Read", &json!({}), None, None), Tier::Read);
-        assert_eq!(classify("mcp__agentops__add_note", &json!({}), None, None), Tier::Read, "notes are written the moment a finding surfaces");
-        assert_eq!(classify("mcp__github__create_issue", &json!({}), None, None), Tier::Elevated);
-        assert_eq!(classify("SomeNewTool", &json!({}), None, None), Tier::Elevated);
-        assert_eq!(classify("Edit", &json!({}), Some("src/a.rs"), None), Tier::ScopedWrite);
-        assert_eq!(classify("NotebookEdit", &json!({}), Some("nb/a.ipynb"), None), Tier::ScopedWrite);
-        assert_eq!(classify("Write", &json!({}), Some("src/../.context/agentops-gate.json"), None), Tier::Irreversible);
-        assert_eq!(classify("Edit", &json!({}), Some(".claude/settings.json"), None), Tier::Irreversible);
-        assert_eq!(classify("Read", &json!({ "file_path": "/r/.env" }), None, None), Tier::Irreversible);
-        assert_eq!(classify("Read", &json!({ "file_path": "/r/src/a.rs" }), None, None), Tier::Read);
-        assert_eq!(classify("Write", &json!({}), Some(".env.local"), None), Tier::Irreversible);
-        assert_eq!(classify("Write", &json!({}), Some("/Users/u/.claude/plans/p.md"), None), Tier::Read, "plan mode writes its plan file");
-        assert_eq!(classify("Write", &json!({}), Some("/Users/u/.zshrc"), None), Tier::ScopedWrite, "outside the repo: only an absolute scope path covers it");
-        assert_eq!(classify("Write", &json!({}), None, None), Tier::Elevated);
+        assert_eq!(classify("Read", &json!({}), None, None, None), Tier::Read);
+        assert_eq!(classify("mcp__agentops__add_note", &json!({}), None, None, None), Tier::Read, "notes are written the moment a finding surfaces");
+        assert_eq!(classify("mcp__github__create_issue", &json!({}), None, None, None), Tier::Elevated);
+        assert_eq!(classify("SomeNewTool", &json!({}), None, None, None), Tier::Elevated);
+        assert_eq!(classify("Edit", &json!({}), Some("src/a.rs"), None, None), Tier::ScopedWrite);
+        assert_eq!(classify("NotebookEdit", &json!({}), Some("nb/a.ipynb"), None, None), Tier::ScopedWrite);
+        assert_eq!(classify("Write", &json!({}), Some("src/../.context/agentops-gate.json"), None, None), Tier::Irreversible);
+        assert_eq!(classify("Edit", &json!({}), Some(".claude/settings.json"), None, None), Tier::Irreversible);
+        assert_eq!(classify("Read", &json!({ "file_path": "/r/.env" }), None, None, None), Tier::Irreversible);
+        assert_eq!(classify("Read", &json!({ "file_path": "/r/src/a.rs" }), None, None, None), Tier::Read);
+        assert_eq!(classify("Write", &json!({}), Some(".env.local"), None, None), Tier::Irreversible);
+        assert_eq!(classify("Write", &json!({}), Some("/Users/u/.claude/plans/p.md"), None, None), Tier::Read, "plan mode writes its plan file");
+        assert_eq!(classify("Write", &json!({}), Some("/Users/u/.zshrc"), None, None), Tier::ScopedWrite, "outside the repo: only an absolute scope path covers it");
+        assert_eq!(classify("Write", &json!({}), None, None, None), Tier::Elevated);
     }
 
     #[test]
@@ -402,16 +485,60 @@ mod tests {
         assert_eq!(bash("cat .context/agentops-gate.json", None), Tier::Read, "reading the gate's state is fine");
         assert_eq!(bash("agentops hook-capture --event posttooluse", Some(&scope("- cmd: agentops"))), Tier::Irreversible);
         assert_eq!(bash("", None), Tier::Elevated);
-        assert_eq!(classify("Bash", &json!({}), None, None), Tier::Elevated, "no command");
-        assert_eq!(classify("", &json!({}), None, None), Tier::Elevated, "no tool name");
+        assert_eq!(classify("Bash", &json!({}), None, None, None), Tier::Elevated, "no command");
+        assert_eq!(classify("", &json!({}), None, None, None), Tier::Elevated, "no tool name");
+    }
+
+    /// Gotcha 805586: MCP tools other than AgentOps's were all tier 2, with
+    /// no Scope line able to allow one.
+    #[test]
+    fn mcp_tools_read_by_name_and_any_other_tool_needs_a_tool_line() {
+        let tier = |name: &str, server: Option<&str>| classify(name, &json!({}), None, None, server);
+        for read in ["mcp__claude_ai_Claude_Docs__guide", "mcp__x__list_items", "mcp__x__search-docs", "mcp__x__Get_Items", "mcp__x__read", "mcp__agentops__add_note"] {
+            assert_eq!(tier(read, None), Tier::Read, "{read}");
+        }
+        for write in ["mcp__x__get_or_create", "mcp__x__find_or_create", "mcp__x__read_then_delete", "mcp__x__fetch_page", "mcp__x__query", "mcp__x__getItems", "mcp__x__update", "mcp__x", "mcp__x__", "mcp____read"] {
+            assert_eq!(tier(write, None), Tier::Elevated, "{write}");
+        }
+        assert_eq!(mcp_parts("mcp__a__b__list_x", Some("a__b")), Some(("a__b", "list_x")), "the payload's server name splits a name holding __");
+        assert_eq!(mcp_parts("mcp__a__b__list_x", None), Some(("a", "b__list_x")));
+        assert_eq!(mcp_parts("mcp__claude_ai_Claude_Docs__guide", Some("claude.ai Claude Docs")), Some(("claude_ai_Claude_Docs", "guide")), "a display name falls back to the split");
+        for built_in in ["ListMcpResourcesTool", "ReadMcpResourceTool", "TaskOutput", "BashOutput"] {
+            assert_eq!(tier(built_in, None), Tier::Read, "{built_in}");
+        }
+
+        let s = scope("- tool: `mcp__srv__*`\n- tool: Artifact\n- tool: *\n- tool: mcp__*\n- tool: Bash\n- tool: Edit*\n- tool: Art*\n- src/a.rs");
+        assert_eq!(s.tools, vec!["mcp__srv__*", "Artifact"]);
+        assert_eq!(s.paths, vec!["src/a.rs"], "a tool: line is never read as the path `tool`");
+        assert_eq!(s.dropped, vec!["tool: *", "tool: mcp__*", "tool: Bash", "tool: Edit*", "tool: Art*"]);
+        assert!(s.covers_tool("mcp__srv__delete_x") && s.covers_tool("Artifact"));
+        assert!(!s.covers_tool("ArtifactData") && !s.covers_tool("artifact") && !s.covers_tool("mcp__srv2__x"));
+        assert_eq!(classify("mcp__srv__delete_x", &json!({}), None, Some(&s), None), Tier::ScopedWrite);
+        assert_eq!(classify("Bash", &json!({ "command": "curl -X POST x" }), None, Some(&scope("- tool: Bash")), None), Tier::Elevated, "tool: never opens Bash");
+
+        let reason = |d: Decision| match d {
+            Decision::Deny(r) => r,
+            other => panic!("{other:?}"),
+        };
+        let none = reason(decide("mcp__claude_ai_Claude_Docs__update", &json!({}), None, None, None));
+        assert!(none.contains("\"- tool: mcp__claude_ai_Claude_Docs__update\"") && none.contains("\"- tool: mcp__claude_ai_Claude_Docs__*\"") && none.contains("no plan is approved"), "{none}");
+        let planned = reason(decide("Artifact", &json!({}), None, Some(&scope("- src/a.rs")), None));
+        assert!(planned.contains("accepted Scope has no line covering Artifact") && planned.contains("\"- tool: Artifact\"") && planned.ends_with(OFF_HINT), "{planned}");
+        assert_eq!(decide("mcp__srv__delete_x", &json!({}), None, Some(&s), None), Decision::Allow);
+    }
+
+    #[test]
+    fn a_plan_saved_before_tool_lines_still_loads() {
+        let old: Scope = serde_json::from_str(r#"{"paths":["src/a.rs"],"commands":[],"dropped":[]}"#).unwrap();
+        assert!(old.tools.is_empty() && old.covers_path("src/a.rs"));
     }
 
     #[test]
     fn decide_follows_the_tier_table() {
         let s = scope("- src/a.rs\n- cmd: make gen");
-        let edit = |p: &str, plan| decide("Edit", &json!({ "file_path": p }), Some(p), plan);
-        let run = |c: &str, plan| decide("Bash", &json!({ "command": c }), None, plan);
-        assert_eq!(decide("Read", &json!({}), None, None), Decision::Allow);
+        let edit = |p: &str, plan| decide("Edit", &json!({ "file_path": p }), Some(p), plan, None);
+        let run = |c: &str, plan| decide("Bash", &json!({ "command": c }), None, plan, None);
+        assert_eq!(decide("Read", &json!({}), None, None, None), Decision::Allow);
         assert!(matches!(edit("src/a.rs", None), Decision::Deny(r) if r.contains("no plan is approved") && r.ends_with(OFF_HINT)));
         assert_eq!(edit("src/a.rs", Some(&s)), Decision::Allow);
         assert_eq!(edit("./src/x/../a.rs", Some(&s)), Decision::Allow);

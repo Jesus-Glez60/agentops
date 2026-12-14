@@ -72,6 +72,8 @@ so does a plan sent back for a missing "Scope"), the plan also needs a
 heading that is exactly `## Scope`. Under it, list every file the plan
 changes (an exact path, or `dir/` for everything under it), plus a
 `cmd: <command>` line for each command it runs beyond reads, builds, tests
-and commits. Once the human accepts the plan, the gate allows only those.
+and commits, and a `tool: <name>` line (or `tool: mcp__<server>__*` for a
+whole MCP server) for any other tool it uses that writes. MCP tools whose
+names say they read (`get_…`, `list_…`, `search_…`) need no line. Once the human accepts the plan, the gate allows only those.
 To change a file outside that list, the agent must present an amended plan,
 whether it would use Edit or a shell redirect.

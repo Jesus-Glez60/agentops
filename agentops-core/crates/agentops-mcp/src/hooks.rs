@@ -1107,7 +1107,7 @@ const SHORT_PATH_SKILLS: &[&str] = &["plan"];
 /// Required on either path when the repo's approval gate is on (the CLI
 /// says so in `GATE_ENABLED_FIELD`): the files and commands the plan may
 /// change once accepted (ADR 0059).
-static SCOPE_SECTION: (&str, &str) = ("Scope", "list every file the plan changes (and `cmd: <command>` lines for commands it runs) under a heading that is exactly \"Scope\", because this repo's approval gate allows only those once the plan is accepted");
+static SCOPE_SECTION: (&str, &str) = ("Scope", "list every file the plan changes, plus `cmd: <command>` lines for commands it runs and `tool: <name>` lines for other tools that write, under a heading that is exactly \"Scope\", because this repo's approval gate allows only those once the plan is accepted");
 
 /// The files a short-path plan may never touch: the flow's own enforcement
 /// (decision 722386). They're fixed names, so unlike the other criteria

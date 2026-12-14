@@ -393,7 +393,8 @@ fn gate_check(input: &str, agent: &str) -> Option<Value> {
     let tool_name = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
     let tool_input = payload.get("tool_input").cloned().unwrap_or(Value::Null);
     let edit_path = gate_edit_path(&tool_input, &cwd, &root);
-    let open = gate::classify(tool_name, &tool_input, edit_path.as_deref(), None) == Tier::Read;
+    let mcp_server = payload.pointer("/mcp_server/name").and_then(Value::as_str);
+    let open = gate::classify(tool_name, &tool_input, edit_path.as_deref(), None, mcp_server) == Tier::Read;
     let blocked = |why: String| (!open).then(|| gate_output(Decision::Deny(format!("AgentOps approval gate: {why}, so changes are blocked.{OFF_HINT}"))));
     match gate_cmd::read_gate(&root) {
         Ok(Some(state)) if state.enabled => {}
@@ -408,7 +409,7 @@ fn gate_check(input: &str, agent: &str) -> Option<Value> {
         Ok(plan) => plan,
         Err(e) => return blocked(format!("{e:#}")),
     };
-    match gate::decide(tool_name, &tool_input, edit_path.as_deref(), plan.as_ref().map(|p| &p.scope)) {
+    match gate::decide(tool_name, &tool_input, edit_path.as_deref(), plan.as_ref().map(|p| &p.scope), mcp_server) {
         Decision::Allow => None,
         decision => Some(gate_output(decision)),
     }
@@ -733,6 +734,21 @@ mod tests {
         let file = dir.path().join("README.md").to_string_lossy().into_owned();
         assert_eq!(decision(&pre(dir.path(), false, "Edit", json!({ "file_path": file }))), "deny", "the new plan replaced the old one");
         assert!(accept(dir.path(), "").unwrap()["systemMessage"].as_str().unwrap().contains("no plan text"));
+    }
+
+    /// Gotcha 805586: a read-only MCP tool passes with no plan; one that
+    /// writes passes once an accepted plan's Scope names it.
+    #[test]
+    fn mcp_reads_pass_and_mcp_writes_need_a_tool_line() {
+        let dir = gated_repo(true);
+        let mcp = |tool: &str| process("pretooluse", false, &payload(dir.path(), json!({ "tool_name": tool, "tool_input": {}, "mcp_server": { "name": "docs", "source": "user" } }))).unwrap();
+        assert_eq!(decision(&mcp("mcp__docs__read")), "none");
+        let denied = mcp("mcp__docs__update");
+        assert_eq!(decision(&denied), "deny");
+        assert!(denied.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("\"- tool: mcp__docs__*\""));
+        accept(dir.path(), "# Edit the doc\n## Scope\n- tool: mcp__docs__*");
+        assert_eq!(decision(&mcp("mcp__docs__update")), "none");
+        assert_eq!(decision(&mcp("mcp__other__update")), "deny");
     }
 
     #[test]
