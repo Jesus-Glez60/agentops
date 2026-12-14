@@ -1038,7 +1038,11 @@ async fn verify_repo(State(state): State<AppState>, user: Option<axum::Extension
 /// discarded either way.
 fn verify_ssh_connection(secrets: &dyn SecretsProvider, tenant: &str, repo_id: &str, encrypted_key: &str, repo_url: &str) -> anyhow::Result<()> {
     let unlocked = agentops_repo_access::UnlockedKey::unlock_for_repo(secrets, tenant, repo_id, encrypted_key)?;
-    let dest = std::env::temp_dir().join(format!("agentops-verify-{tenant}-{repo_id}-{}", std::process::id()));
+    // Unique per call, not just per pid: a container's server often gets the
+    // same pid after a restart, and one leftover dir then failed every verify
+    // with "destination path already exists" (gotcha 657769).
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dest = std::env::temp_dir().join(format!("agentops-verify-{tenant}-{repo_id}-{}-{nanos}", std::process::id()));
     let result = agentops_repo_access::clone_repo(repo_url, &dest, &unlocked, agentops_repo_access::GITHUB_KNOWN_HOSTS);
     let _ = std::fs::remove_dir_all(&dest);
     result
