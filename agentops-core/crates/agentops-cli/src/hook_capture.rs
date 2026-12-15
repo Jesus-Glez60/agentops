@@ -383,7 +383,7 @@ fn gate_check(input: &str, agent: &str) -> Option<Value> {
     let Ok(payload) = serde_json::from_str::<Value>(input) else {
         let root = project_dir.map(PathBuf::from).or_else(|| std::env::current_dir().ok())?;
         let blocked = is_connected(&root) && gate_cmd::gate_on(&root);
-        return blocked.then(|| gate_output(Decision::Deny(format!("AgentOps approval gate: this hook's payload couldn't be parsed, so the call is blocked.{OFF_HINT}"))));
+        return blocked.then(|| gate_output("deny", format!("AgentOps approval gate: this hook's payload couldn't be parsed, so the call is blocked.{OFF_HINT}")));
     };
     let cwd = payload.get("cwd").and_then(Value::as_str).map(PathBuf::from).or_else(|| std::env::current_dir().ok())?;
     let root = hook_repo_root(&cwd, project_dir.as_deref());
@@ -395,7 +395,7 @@ fn gate_check(input: &str, agent: &str) -> Option<Value> {
     let edit_path = gate_edit_path(&tool_input, &cwd, &root);
     let mcp_server = payload.pointer("/mcp_server/name").and_then(Value::as_str);
     let open = gate::classify(tool_name, &tool_input, edit_path.as_deref(), None, mcp_server) == Tier::Read;
-    let blocked = |why: String| (!open).then(|| gate_output(Decision::Deny(format!("AgentOps approval gate: {why}, so changes are blocked.{OFF_HINT}"))));
+    let blocked = |why: String| (!open).then(|| gate_output("deny", format!("AgentOps approval gate: {why}, so changes are blocked.{OFF_HINT}")));
     match gate_cmd::read_gate(&root) {
         Ok(Some(state)) if state.enabled => {}
         Ok(_) => return None,
@@ -409,20 +409,19 @@ fn gate_check(input: &str, agent: &str) -> Option<Value> {
         Ok(plan) => plan,
         Err(e) => return blocked(format!("{e:#}")),
     };
-    match gate::decide(tool_name, &tool_input, edit_path.as_deref(), plan.as_ref().map(|p| &p.scope), mcp_server) {
+    // A subagent's call carries its `agent_id` (gotcha 87441); it can't show
+    // the human a prompt, so `decide` turns its asks into denies.
+    let subagent = payload.get("agent_id").and_then(Value::as_str).is_some_and(|a| !a.is_empty());
+    match gate::decide(tool_name, &tool_input, edit_path.as_deref(), plan.as_ref().map(|p| &p.scope), mcp_server, subagent) {
         Decision::Allow => None,
-        decision => Some(gate_output(decision)),
+        Decision::Ask(reason) => Some(gate_output("ask", reason)),
+        Decision::Deny(reason) => Some(gate_output("deny", reason)),
     }
 }
 
 /// The PreToolUse output for a deny or an ask, the shape the plan check
 /// already uses.
-fn gate_output(decision: Decision) -> Value {
-    let (kind, reason) = match decision {
-        Decision::Deny(r) => ("deny", r),
-        Decision::Ask(r) => ("ask", r),
-        Decision::Allow => ("allow", String::new()),
-    };
+fn gate_output(kind: &str, reason: String) -> Value {
     serde_json::json!({ "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": kind, "permissionDecisionReason": reason } })
 }
 
@@ -459,7 +458,7 @@ fn capture_approval(payload: &Value, agent: &str) -> Option<String> {
         return say("the plan was accepted, but the hook carried no valid session id, so edits stay blocked.".into());
     }
     let Some(text) = approved_plan_text(payload) else {
-        return say("AgentOps saw the approval but no plan text, so edits stay blocked.".into());
+        return say("the approval was seen, but it carried no plan text, so edits stay blocked.".into());
     };
     let scope = gate::Scope::parse(&text);
     let mode = payload.get("permission_mode").and_then(Value::as_str).map(String::from);
@@ -470,7 +469,7 @@ fn capture_approval(payload: &Value, agent: &str) -> Option<String> {
     let mut notes = Vec::new();
     match &scope {
         None => notes.push("this plan has no `## Scope` section, so edits stay blocked until a plan with one is accepted".to_string()),
-        Some(s) if !s.dropped.is_empty() => notes.push(format!("these Scope lines name the gate's own files or leave the repo and were left out: {}", s.dropped.join(", "))),
+        Some(s) if !s.dropped.is_empty() => notes.push(format!("these Scope lines were left out because they name the gate's own files, leave the repo, or are tool: lines that are too broad or name Bash or an edit tool: {}", s.dropped.join(", "))),
         Some(_) => {}
     }
     let first = text.lines().map(|l| l.trim().trim_start_matches('#').trim()).find(|l| !l.is_empty()).unwrap_or("untitled plan");
@@ -694,24 +693,28 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_blocks_edits_until_a_plan_is_accepted_then_holds_them_to_its_scope() {
+    fn the_gate_denies_edits_until_a_plan_is_accepted_then_asks_outside_its_scope() {
         for compress in [false, true] {
             let dir = gated_repo(true);
             let file = |rel: &str| dir.path().join(rel).to_string_lossy().into_owned();
             assert_eq!(decision(&pre(dir.path(), compress, "Read", json!({ "file_path": file("src/a.rs") }))), "none");
             let before = pre(dir.path(), compress, "Edit", json!({ "file_path": file("src/a.rs") }));
             assert_eq!(decision(&before), "deny");
-            assert!(before.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("no plan is approved"));
+            assert!(before.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("no plan is accepted"));
+            assert_eq!(decision(&pre(dir.path(), compress, "Bash", json!({ "command": "echo x > src/a.rs" }))), "deny", "no plan: a shell write is an edit");
             let tests = pre(dir.path(), compress, "Bash", json!({ "command": "cargo test" }));
-            assert_eq!(decision(&tests), "deny", "even checks wait for a plan");
-            assert!(tests.unwrap()["hookSpecificOutput"].get("updatedInput").is_none(), "a deny never carries the compress rewrite");
+            assert_eq!(decision(&tests), "ask", "no plan: a check stops at the checkpoint");
+            assert!(tests.unwrap()["hookSpecificOutput"].get("updatedInput").is_none(), "an ask never carries the compress rewrite");
 
             assert!(accept(dir.path(), "# Fix\n## Scope\n- src/a.rs\n- cmd: make gen").is_none(), "a clean approval says nothing");
             let saved = gate_cmd::read_plan(dir.path(), "sess-1").unwrap().unwrap();
             assert_eq!(saved.scope.paths, vec!["src/a.rs"]);
             assert_eq!(saved.permission_mode.as_deref(), Some("default"));
             assert_eq!(decision(&pre(dir.path(), compress, "Edit", json!({ "file_path": file("src/a.rs") }))), "none");
-            assert_eq!(decision(&pre(dir.path(), compress, "Write", json!({ "file_path": file("src/new/b.rs") }))), "deny");
+            assert_eq!(decision(&pre(dir.path(), compress, "Write", json!({ "file_path": file("src/new/b.rs") }))), "ask", "outside Scope: a checkpoint");
+            let sub = process("pretooluse", compress, &payload(dir.path(), json!({ "tool_name": "Write", "tool_input": { "file_path": file("src/new/b.rs") }, "agent_id": "a1" }))).unwrap();
+            assert_eq!(decision(&sub), "deny", "a subagent can't show the prompt");
+            assert!(sub.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("A subagent can't show the human a prompt"));
             assert_eq!(decision(&pre(dir.path(), compress, "Bash", json!({ "command": "make gen" }))), "none");
             assert_eq!(decision(&pre(dir.path(), compress, "Bash", json!({ "command": "git push" }))), "ask");
             assert_eq!(decision(&pre(dir.path(), compress, "Bash", json!({ "command": "echo '{}' > .context/agentops-gate.json" }))), "ask");
@@ -732,7 +735,7 @@ mod tests {
         let out = accept(dir.path(), "# No scope here\n## Out of scope\n- docs/").unwrap();
         assert!(out["systemMessage"].as_str().unwrap().contains("no `## Scope` section, so edits stay blocked"), "{out}");
         let file = dir.path().join("README.md").to_string_lossy().into_owned();
-        assert_eq!(decision(&pre(dir.path(), false, "Edit", json!({ "file_path": file }))), "deny", "the new plan replaced the old one");
+        assert_eq!(decision(&pre(dir.path(), false, "Edit", json!({ "file_path": file }))), "ask", "the new plan, with an empty Scope, replaced the old one");
         assert!(accept(dir.path(), "").unwrap()["systemMessage"].as_str().unwrap().contains("no plan text"));
     }
 
@@ -743,12 +746,12 @@ mod tests {
         let dir = gated_repo(true);
         let mcp = |tool: &str| process("pretooluse", false, &payload(dir.path(), json!({ "tool_name": tool, "tool_input": {}, "mcp_server": { "name": "docs", "source": "user" } }))).unwrap();
         assert_eq!(decision(&mcp("mcp__docs__read")), "none");
-        let denied = mcp("mcp__docs__update");
-        assert_eq!(decision(&denied), "deny");
-        assert!(denied.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("\"- tool: mcp__docs__*\""));
+        let asked = mcp("mcp__docs__update");
+        assert_eq!(decision(&asked), "ask");
+        assert!(asked.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("\"- tool: mcp__docs__*\""));
         accept(dir.path(), "# Edit the doc\n## Scope\n- tool: mcp__docs__*");
         assert_eq!(decision(&mcp("mcp__docs__update")), "none");
-        assert_eq!(decision(&mcp("mcp__other__update")), "deny");
+        assert_eq!(decision(&mcp("mcp__other__update")), "ask");
     }
 
     /// Every way `capture_approval` can fall short says so, and only a

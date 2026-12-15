@@ -262,8 +262,12 @@ fn classify_edit(edit_path: Option<&str>) -> Tier {
         return Tier::Irreversible;
     }
     if path.starts_with('/') {
-        // Outside the repo: covered only by an absolute path in scope.
-        return if SESSION_DIRS.iter().any(|d| path.contains(d)) { Tier::Read } else { Tier::ScopedWrite };
+        // Outside the repo: covered only by an absolute path in scope. Claude
+        // Code's own settings and hooks (`~/.claude/`) ask every time.
+        if SESSION_DIRS.iter().any(|d| path.contains(d)) {
+            return Tier::Read;
+        }
+        return if path.contains("/.claude/") { Tier::Irreversible } else { Tier::ScopedWrite };
     }
     if in_gate_dir(&path) {
         return Tier::Irreversible;
@@ -271,15 +275,76 @@ fn classify_edit(edit_path: Option<&str>) -> Tier {
     Tier::ScopedWrite
 }
 
+/// `command` with the shell's separators and redirects made inert where
+/// they're quoted or escaped: inside `'…'`, `$'…'` or `"…"`, and after a
+/// backslash, `|`, `&`, `;`, `<` and `>` become spaces. So `grep "a\|b"`
+/// is one command and `grep '->'` writes nothing. Everything else is kept,
+/// byte for byte, so a quoted secret file name still counts.
+fn neutralize_quoted(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut chars = command.chars().peekable();
+    // `None` outside quotes, else the closing quote.
+    let mut quote: Option<char> = None;
+    let mut escapes = false;
+    let inert = |c: char| if matches!(c, '|' | '&' | ';' | '<' | '>') { ' ' } else { c };
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+                out.push(c);
+            }
+            Some(_) if c == '\\' && escapes => {
+                out.push(c);
+                if let Some(next) = chars.next() {
+                    out.push(inert(next));
+                }
+            }
+            Some(_) => out.push(inert(c)),
+            None if c == '\\' => {
+                out.push(c);
+                if let Some(next) = chars.next() {
+                    out.push(inert(next));
+                }
+            }
+            None if c == '\'' || c == '"' => {
+                escapes = c == '"' || out.ends_with('$');
+                quote = Some(c);
+                out.push(c);
+            }
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 /// Whether `command` can write somewhere through the shell itself: a
 /// redirection, heredoc, substitution, `tee`, a second line, or an output
-/// flag. Quoted text counts too, so `grep '->'` errs towards writing.
+/// flag. Substitution, heredocs and new lines are looked for in the raw
+/// text, quotes or not (`"$(curl …)"` still runs); redirects only outside
+/// quotes.
 fn shell_writes(command: &str) -> bool {
-    let mut stripped = command.to_string();
+    if command.contains("<<") || command.contains('`') || command.contains("$(") || command.contains('\n') {
+        return true;
+    }
+    let mut stripped = neutralize_quoted(command);
     for harmless in HARMLESS_REDIRECTS {
         stripped = stripped.replace(harmless, " ");
     }
-    stripped.contains('>') || stripped.contains("<<") || stripped.contains('`') || stripped.contains("$(") || stripped.contains('\n') || stripped.split_whitespace().any(|w| w == "tee" || w.starts_with("--output") || w.starts_with("--pre"))
+    stripped.contains('>') || stripped.split_whitespace().any(|w| w == "tee" || w.starts_with("--output") || w == "--pre" || w.starts_with("--pre="))
+}
+
+/// Interpreters that run code given on their command line.
+const INLINE_CODE: &[(&str, &str)] = &[("python", "-c"), ("python3", "-c"), ("node", "-e"), ("perl", "-e"), ("ruby", "-e"), ("sh", "-c"), ("bash", "-c"), ("zsh", "-c")];
+
+/// Whether a Bash `command` can change things by itself: a shell write, or
+/// an interpreter running inline code. With no plan these are denied like
+/// an edit, so plan-first can't be dodged through the shell.
+pub fn command_changes(command: &str) -> bool {
+    shell_writes(command)
+        || command_segments(&neutralize_quoted(command)).any(|w| {
+            let program = w.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_default();
+            INLINE_CODE.iter().any(|(p, flag)| program == *p && w.iter().skip(1).any(|a| a == flag || (a.starts_with('-') && !a.starts_with("--") && a.ends_with(&flag[1..]))))
+        })
 }
 
 fn classify_command(command: &str, scope: Option<&Scope>) -> Tier {
@@ -291,7 +356,7 @@ fn classify_command(command: &str, scope: Option<&Scope>) -> Tier {
     if ["drop table", "drop database", "drop schema", "truncate table"].iter().any(|s| lower.contains(s)) {
         return Tier::Irreversible;
     }
-    let tier = command_segments(command).map(|w| classify_segment(&w, scope)).max().unwrap_or(Tier::Read);
+    let tier = command_segments(&neutralize_quoted(command)).map(|w| classify_segment(&w, scope)).max().unwrap_or(Tier::Read);
     let tier = if writes { tier.max(Tier::Elevated) } else { tier };
     // The gate's own files, by any route but plain reading: `rm`, `cp`,
     // `python -c`, `sed -i` and a redirect alike, even under a `cmd:` line.
@@ -338,9 +403,10 @@ fn classify_segment(w: &[String], scope: Option<&Scope>) -> Tier {
         return Tier::Irreversible;
     }
     let read_only = match program {
-        "git" => matches!(sub, "status" | "log" | "diff" | "show" | "blame" | "rev-parse" | "ls-files"),
+        // `-c core.fsmonitor=<cmd>` and the like make git run a command.
+        "git" => matches!(sub, "status" | "log" | "diff" | "show" | "blame" | "rev-parse" | "ls-files") && !args.iter().any(|a| *a == "-c" || a.starts_with("--config-env")),
         "find" => args.iter().filter(|a| a.starts_with('-')).all(|a| FIND_READ_FLAGS.contains(a)),
-        "ls" | "cat" | "head" | "tail" | "wc" | "rg" | "grep" | "pwd" | "echo" | "which" => true,
+        "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "rg" | "grep" | "pwd" | "echo" | "which" => true,
         _ => false,
     };
     if read_only {
@@ -356,33 +422,59 @@ fn classify_segment(w: &[String], scope: Option<&Scope>) -> Tier {
     Tier::Elevated
 }
 
-/// The gate's answer for one tool call, when the gate is on. `plan` is the
-/// session's approved scope, if any. Every reason stands on its own: a
-/// subagent reading it has no CLAUDE.md (gotcha 62453).
-pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan: Option<&Scope>, mcp_server: Option<&str>) -> Decision {
+/// The gate's answer for one tool call, when the gate is on: a checkpoint
+/// (ADR 0059). What the plan covers passes; anything else stops and asks
+/// the human, who allows that one call. With no plan, a change by any route
+/// (an edit tool, a shell write, inline code) is denied instead, so the
+/// agent plans first. A subagent can't show a prompt, so its asks are
+/// denies. Every reason stands on its own: a subagent has no CLAUDE.md
+/// (gotcha 62453).
+pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan: Option<&Scope>, mcp_server: Option<&str>, subagent: bool) -> Decision {
     let tier = classify(tool_name, tool_input, edit_path, plan, mcp_server);
-    let what = || match edit_path {
-        Some(p) if EDIT_TOOLS.contains(&tool_name) => p.to_string(),
-        _ => tool_input.get("command").and_then(Value::as_str).map_or_else(|| tool_name.to_string(), |c| format!("`{c}`")),
+    let command = tool_input.get("command").and_then(Value::as_str);
+    let edit = EDIT_TOOLS.contains(&tool_name);
+    let what = || match (edit_path, command) {
+        (Some(p), _) if edit => p.to_string(),
+        (_, Some(c)) => format!("`{c}`"),
+        _ => tool_name.to_string(),
     };
-    // Any tool but Bash and the edit tools is covered by a `tool:` line;
-    // the reason spells the one to paste.
-    let other_tool = !EDIT_TOOLS.contains(&tool_name) && tool_name != "Bash";
-    let tool_line = || match mcp_parts(tool_name, mcp_server) {
-        Some((server, _)) => format!("List it under `## Scope` as \"- tool: {tool_name}\" (or \"- tool: mcp__{server}__*\" for the whole server)."),
-        None => format!("List it under `## Scope` as \"- tool: {tool_name}\"."),
+    let ask = |reason: String| match subagent {
+        true => Decision::Deny(format!("{reason} A subagent can't show the human a prompt, so this is denied; the parent session can do it, or the plan's Scope can list it.")),
+        false => Decision::Ask(reason),
+    };
+    // What stopped it, and the Scope line that would let it through.
+    let (trigger, line) = match command {
+        Some(c) if shell_writes(c) => ("it writes through the shell (a redirect, tee or substitution)".to_string(), None),
+        Some(c) => {
+            let words: Vec<String> = command_segments(&neutralize_quoted(c)).next().unwrap_or_default().into_iter().take(2).collect();
+            (format!("`{}` isn't known to be read-only", words.join(" ")), Some(format!("\"- cmd: {}\"", words.join(" "))))
+        }
+        None if edit => ("it changes a file".to_string(), edit_path.map(|p| format!("\"- {p}\""))),
+        None => (
+            format!("tool {tool_name} isn't in Scope"),
+            Some(match mcp_parts(tool_name, mcp_server) {
+                Some((server, _)) => format!("\"- tool: {tool_name}\" (or \"- tool: mcp__{server}__*\" for the whole server)"),
+                None => format!("\"- tool: {tool_name}\""),
+            }),
+        ),
+    };
+    let checkpoint = || {
+        let amend = line.as_ref().map(|l| format!(" To allow it for the rest of the plan, amend Scope with {l}.")).unwrap_or_default();
+        ask(format!("AgentOps checkpoint: {} isn't covered by this session's plan ({trigger}). Yes allows this one call.{amend}", what()))
     };
     match (tier, plan) {
         (Tier::Read, _) => Decision::Allow,
-        (_, None) if other_tool => Decision::Deny(format!("AgentOps approval gate: no plan is approved for this session, and {tool_name} isn't a read, so it is blocked until a plan naming it is accepted: enter plan mode and have the human accept a plan whose Scope covers it. {}{OFF_HINT}", tool_line())),
-        (Tier::Elevated, Some(_)) if other_tool => Decision::Deny(format!("AgentOps approval gate: this session's accepted Scope has no line covering {tool_name}. Re-enter plan mode and present an amended plan. {}{OFF_HINT}", tool_line())),
-        (Tier::Irreversible, _) => Decision::Ask(format!("AgentOps approval gate: {} is irreversible or touches secrets or the gate itself, so a human approves it each time.", what())),
-        (_, None) => Decision::Deny(format!("AgentOps approval gate: no plan is approved for this session, so {} is blocked. Edits stay blocked until a plan with a `## Scope` section is accepted: enter plan mode, list the files it changes (and `cmd:` lines for commands) under `## Scope`, and have the human accept it.{OFF_HINT}", what())),
-        (Tier::ScopedWrite, Some(scope)) if EDIT_TOOLS.contains(&tool_name) && !edit_path.and_then(normalize).is_some_and(|p| scope.covers_path(&p)) => {
-            Decision::Deny(format!("AgentOps approval gate: {} isn't in this session's approved plan scope. Re-enter plan mode and present an amended plan with it under `## Scope`.{OFF_HINT}", what()))
+        (Tier::Irreversible, _) => ask(format!("AgentOps approval gate: {} is irreversible or touches secrets or the gate itself, so a human approves it each time.", what())),
+        (_, None) if edit || command.is_some_and(command_changes) => Decision::Deny(format!(
+            "AgentOps approval gate: no plan is accepted for this session, so {} can't change anything yet. Enter plan mode, list what the plan changes under a heading that is exactly \"## Scope\", and have the human accept it.{OFF_HINT}",
+            what()
+        )),
+        (_, None) => checkpoint(),
+        (Tier::ScopedWrite, Some(scope)) if edit && !edit_path.and_then(normalize).is_some_and(|p| scope.covers_path(&p)) => {
+            ask(format!("AgentOps checkpoint: {} is outside this session's accepted Scope. Yes allows this one edit; add \"- {}\" to Scope to allow more.", what(), what()))
         }
         (Tier::ScopedWrite, Some(_)) => Decision::Allow,
-        (Tier::Elevated, Some(_)) => Decision::Deny(format!("AgentOps approval gate: {} is outside this session's approved plan. To change a file in scope, use the Edit or Write tool, not a shell redirect. Otherwise re-enter plan mode and present an amended plan that lists it under `## Scope` (a path, or a `cmd:` line for a command).{OFF_HINT}", what())),
+        (Tier::Elevated, Some(_)) => checkpoint(),
     }
 }
 
@@ -520,15 +612,15 @@ mod tests {
         assert_eq!(classify("mcp__srv__delete_x", &json!({}), None, Some(&s), None), Tier::ScopedWrite);
         assert_eq!(classify("Bash", &json!({ "command": "curl -X POST x" }), None, Some(&scope("- tool: Bash")), None), Tier::Elevated, "tool: never opens Bash");
 
-        let reason = |d: Decision| match d {
-            Decision::Deny(r) => r,
+        let asked = |d: Decision| match d {
+            Decision::Ask(r) => r,
             other => panic!("{other:?}"),
         };
-        let none = reason(decide("mcp__claude_ai_Claude_Docs__update", &json!({}), None, None, None));
-        assert!(none.contains("\"- tool: mcp__claude_ai_Claude_Docs__update\"") && none.contains("\"- tool: mcp__claude_ai_Claude_Docs__*\"") && none.contains("no plan is approved"), "{none}");
-        let planned = reason(decide("Artifact", &json!({}), None, Some(&scope("- src/a.rs")), None));
-        assert!(planned.contains("accepted Scope has no line covering Artifact") && planned.contains("\"- tool: Artifact\"") && planned.ends_with(OFF_HINT), "{planned}");
-        assert_eq!(decide("mcp__srv__delete_x", &json!({}), None, Some(&s), None), Decision::Allow);
+        let none = asked(decide("mcp__claude_ai_Claude_Docs__update", &json!({}), None, None, None, false));
+        assert!(none.contains("\"- tool: mcp__claude_ai_Claude_Docs__update\"") && none.contains("\"- tool: mcp__claude_ai_Claude_Docs__*\"") && none.contains("Yes allows this one call"), "{none}");
+        let planned = asked(decide("Artifact", &json!({}), None, Some(&scope("- src/a.rs")), None, false));
+        assert!(planned.contains("tool Artifact isn't in Scope") && planned.contains("\"- tool: Artifact\""), "{planned}");
+        assert_eq!(decide("mcp__srv__delete_x", &json!({}), None, Some(&s), None, false), Decision::Allow);
     }
 
     #[test]
@@ -537,24 +629,64 @@ mod tests {
         assert!(old.tools.is_empty() && old.covers_path("src/a.rs"));
     }
 
+    /// The checkpoint table (ADR 0059), one assert per row.
     #[test]
-    fn decide_follows_the_tier_table() {
+    fn decide_follows_the_checkpoint_table() {
         let s = scope("- src/a.rs\n- cmd: make gen");
-        let edit = |p: &str, plan| decide("Edit", &json!({ "file_path": p }), Some(p), plan, None);
-        let run = |c: &str, plan| decide("Bash", &json!({ "command": c }), None, plan, None);
-        assert_eq!(decide("Read", &json!({}), None, None, None), Decision::Allow);
-        assert!(matches!(edit("src/a.rs", None), Decision::Deny(r) if r.contains("no plan is approved") && r.ends_with(OFF_HINT)));
-        assert_eq!(edit("src/a.rs", Some(&s)), Decision::Allow);
-        assert_eq!(edit("./src/x/../a.rs", Some(&s)), Decision::Allow);
-        assert!(matches!(edit("src/b.rs", Some(&s)), Decision::Deny(r) if r.contains("src/b.rs isn't in") && r.contains("## Scope")));
-        assert_eq!(run("cargo test", Some(&s)), Decision::Allow);
-        assert_eq!(run("make gen", Some(&s)), Decision::Allow);
-        assert!(matches!(run("cargo test", None), Decision::Deny(_)));
-        assert!(matches!(run("curl -X POST https://x", Some(&s)), Decision::Deny(r) if r.contains("outside this session's approved plan")));
-        assert!(matches!(run("git push", Some(&s)), Decision::Ask(r) if r.contains("`git push`")));
-        assert!(matches!(run("git push", None), Decision::Ask(_)));
-        assert!(matches!(edit(".context/agentops-plans/s.json", Some(&s)), Decision::Ask(_)));
-        assert!(matches!(edit("/Users/u/.zshrc", Some(&s)), Decision::Deny(_)));
-        assert_eq!(edit("/Users/u/notes.md", Some(&scope("- /Users/u/notes.md"))), Decision::Allow);
+        let notes = scope("- /Users/u/notes.md");
+        let claude = scope("- /Users/u/.claude/settings.json");
+        let edit = |p: &str, plan, sub| decide("Edit", &json!({ "file_path": p }), Some(p), plan, None, sub);
+        let run = |c: &str, plan, sub| decide("Bash", &json!({ "command": c }), None, plan, None, sub);
+        let ask = |d: Decision| matches!(d, Decision::Ask(_));
+        let deny = |d: &Decision, words: &str| matches!(d, Decision::Deny(r) if r.contains(words));
+
+        // tier 0
+        assert_eq!(decide("Read", &json!({}), None, None, None, false), Decision::Allow);
+        // tier 3: always asks; a subagent is denied
+        assert!(matches!(run("git push", Some(&s), false), Decision::Ask(r) if r.contains("`git push`")));
+        assert!(ask(run("git push", None, false)));
+        assert!(deny(&run("git push", Some(&s), true), "A subagent can't show the human a prompt"));
+        assert!(ask(edit(".context/agentops-plans/s.json", Some(&s), false)));
+        // no plan + edit tool, or a shell write, or inline code: denied
+        let d = edit("src/a.rs", None, false);
+        assert!(deny(&d, "no plan is accepted") && deny(&d, "exactly \"## Scope\""), "{d:?}");
+        assert!(deny(&run("echo x > src/a.rs", None, false), "no plan is accepted"));
+        assert!(deny(&run("python -c \"open('src/a.rs','w')\"", None, false), "no plan is accepted"));
+        assert!(deny(&run("bash -lc 'touch x'", None, false), "no plan is accepted"));
+        // no plan + check or other tier 2: asks
+        assert!(ask(run("cargo test", None, false)));
+        assert!(matches!(run("python gen.py", None, false), Decision::Ask(r) if r.contains("`python gen.py` isn't known to be read-only") && r.contains("\"- cmd: python gen.py\"")));
+        // plan + covered: allowed
+        assert_eq!(edit("src/a.rs", Some(&s), false), Decision::Allow);
+        assert_eq!(edit("./src/x/../a.rs", Some(&s), false), Decision::Allow);
+        assert_eq!(run("cargo test", Some(&s), false), Decision::Allow);
+        assert_eq!(run("make gen", Some(&s), false), Decision::Allow);
+        // plan + edit outside Scope: asks; a subagent is denied
+        assert!(matches!(edit("src/b.rs", Some(&s), false), Decision::Ask(r) if r.contains("src/b.rs is outside") && r.contains("\"- src/b.rs\"")));
+        assert!(deny(&edit("src/b.rs", Some(&s), true), "A subagent can't"));
+        // plan + edit outside the repo: asks; ~/.claude always asks (tier 3)
+        assert!(ask(edit("/Users/u/.zshrc", Some(&s), false)));
+        assert_eq!(edit("/Users/u/notes.md", Some(&notes), false), Decision::Allow);
+        assert!(matches!(edit("/Users/u/.claude/settings.json", Some(&claude), false), Decision::Ask(r) if r.contains("irreversible")));
+        // plan + tier 2 not covered: asks, naming the trigger
+        assert!(matches!(run("curl -X POST https://x", Some(&s), false), Decision::Ask(r) if r.contains("`curl -x` isn't known to be read-only")));
+        assert!(matches!(run("ls > out.txt", Some(&s), false), Decision::Ask(r) if r.contains("writes through the shell")));
+    }
+
+    /// Wrap review: reads the gate refused, and what must stay gated.
+    #[test]
+    fn quoted_and_escaped_text_is_judged_by_what_the_shell_runs() {
+        assert_eq!(bash("grep -n \"a\\|b\" src/a.rs", None), Tier::Read);
+        assert_eq!(bash("grep '->' src", None), Tier::Read);
+        assert_eq!(bash("cd agentops-core && grep -rn x crates", None), Tier::Read);
+        assert_eq!(bash("git log --pretty=oneline", None), Tier::Read);
+        assert_eq!(bash("echo \"$(curl -X POST x)\"", None), Tier::Elevated, "a quoted substitution still runs");
+        assert_eq!(bash("echo \\\"; curl -X POST x; echo \\\"", None), Tier::Elevated, "an escaped quote opens no quote");
+        assert_eq!(bash("echo $'a\\'b' ; curl x", None), Tier::Elevated, "$'..' honours escapes");
+        assert_eq!(bash("cd x && rm -rf y", None), Tier::Irreversible);
+        assert_eq!(bash("git -c core.fsmonitor=x status", None), Tier::Elevated, "-c can make git run a command");
+        assert_eq!(bash("git diff --pre=x", None), Tier::Elevated);
+        assert_eq!(bash("cat \".env\"", None), Tier::Irreversible, "a quoted secret file still counts");
+        assert!(command_changes("echo x > f") && command_changes("python3 -c 'x'") && command_changes("node -e 1") && !command_changes("python gen.py") && !command_changes("grep '>' f"));
     }
 }
