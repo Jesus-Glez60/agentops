@@ -350,13 +350,18 @@ const INLINE_CODE: &[(&str, &str)] = &[("python", "-c"), ("python3", "-c"), ("no
 /// an interpreter running inline code. With no plan these are denied like
 /// an edit, so plan-first can't be dodged through the shell.
 pub fn command_changes(command: &str) -> bool {
-    shell_writes(command)
-        || command_segments(&neutralize_quoted(command)).any(|w| {
-            let program = w.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_default();
-            // `python3.12` is `python3`.
-            let base = program.split(|c: char| c.is_ascii_digit() || c == '.').next().unwrap_or(&program).to_string();
-            INLINE_CODE.iter().any(|(p, flag)| (program == *p || base == *p || base == p.trim_end_matches('3')) && w.iter().skip(1).any(|a| a == flag || (a.starts_with('-') && !a.starts_with("--") && a.ends_with(&flag[1..]))))
-        })
+    shell_writes(command) || command_segments(&segmentable(command)).any(|w| inline_code(&w).is_some())
+}
+
+/// The inline-code flag (`-c`, `-e`, `eval`) when the segment's words run
+/// an interpreter on code given right there; `python3.12` is `python3`.
+fn inline_code(w: &[String]) -> Option<&'static str> {
+    let program = w.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_default();
+    let base = program.split(|c: char| c.is_ascii_digit() || c == '.').next().unwrap_or(&program).to_string();
+    INLINE_CODE
+        .iter()
+        .find(|(p, flag)| (program == *p || base == *p || base == p.trim_end_matches('3')) && w.iter().skip(1).any(|a| a == flag || (a.starts_with('-') && !a.starts_with("--") && a.ends_with(&flag[1..]))))
+        .map(|(_, flag)| *flag)
 }
 
 /// `command` ready to split into commands: quoted text made inert, and a
@@ -453,7 +458,11 @@ fn classify_segment(w: &[String], scope: Option<&Scope>, git_config: bool) -> Ti
     let checks = is_verify_command(&joined)
         || (program == "cargo" && matches!(sub, "fmt" | "clippy"))
         || (program == "git" && matches!(sub, "add" | "commit"));
-    if checks || scope.is_some_and(|s| s.covers_command(&joined)) {
+    // A `cmd:` line covers inline code (`python -c …`) only when it names the
+    // flag itself: `- cmd: python` grants scripts, not whatever `-c` runs.
+    let inline = inline_code(w);
+    let covered = scope.is_some_and(|s| s.covers_command(&joined) && (inline.is_none() || inline.is_some_and(|flag| s.commands.iter().any(|c| joined.starts_with(c.as_str()) && c.split_whitespace().any(|t| t == flag)))));
+    if checks || covered {
         return Tier::ScopedWrite;
     }
     Tier::Elevated
@@ -588,6 +597,10 @@ mod tests {
         assert_eq!(bash("cargo fmt && git add -A && git commit -m x", None), Tier::ScopedWrite);
         assert_eq!(bash("python gen.py", None), Tier::Elevated);
         assert_eq!(bash("python gen.py", Some(&scope("- cmd: python gen.py"))), Tier::ScopedWrite);
+        // Wrap council follow-up 6: `cmd: python` grants scripts, not `-c`.
+        assert_eq!(bash("python -c \"open('x','w')\"", Some(&scope("- cmd: python"))), Tier::Elevated);
+        assert_eq!(bash("python3 -c 'print(1)'", Some(&scope("- cmd: python3 -c"))), Tier::ScopedWrite, "naming the flag grants it");
+        assert_eq!(bash("python script.py", Some(&scope("- cmd: python"))), Tier::ScopedWrite);
         assert_eq!(bash("cargo install foo", Some(&scope("- cmd: cargo"))), Tier::ScopedWrite, "a cmd: line covers what it names");
         assert_eq!(bash("git push", Some(&scope("- cmd: git"))), Tier::Irreversible, "tier 3 before cmd: lines");
         assert_eq!(bash("cargo build && git push origin main", None), Tier::Irreversible);
