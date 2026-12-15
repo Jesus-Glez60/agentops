@@ -135,26 +135,15 @@ pub fn command_class(command: &str) -> Option<(CommandClass, Vec<String>)> {
 }
 
 /// The lowercase words of each `&&`, `||`, `;` or `|` segment of
-/// `command`, with leading `VAR=value`, `sudo`, `env`, `nice`, `command`,
-/// `exec` and `timeout N` skipped. `command_class` and `is_verify_command`
-/// read commands the same way.
+/// `command`, with leading `VAR=value` and wrappers (`sudo`, `env`,
+/// `nohup`, `timeout N`, … from `wrappers::WRAPPERS`, the approval gate's
+/// table) skipped; a wrapper that runs a shell string reads as `sh -c`.
+/// `command_class` and `is_verify_command` read commands the same way.
 pub fn command_segments(command: &str) -> impl Iterator<Item = Vec<String>> + '_ {
     command.split("&&").flat_map(|s| s.split("||")).flat_map(|s| s.split(';')).flat_map(|s| s.split('|')).map(|segment| {
         let mut words = command_words(segment.trim());
-        loop {
-            match words.first().map(String::as_str) {
-                Some(w) if w.contains('=') && !w.starts_with('-') => {
-                    words.remove(0);
-                }
-                Some("sudo" | "env" | "nice" | "command" | "exec") => {
-                    words.remove(0);
-                }
-                Some("timeout") => {
-                    words.drain(..words.len().min(2));
-                }
-                _ => break,
-            }
-        }
+        // Before lowercasing: wrapper options are case-sensitive.
+        crate::wrappers::unwrap(&mut words);
         words.iter().map(|w| w.to_lowercase()).collect()
     })
 }
@@ -235,7 +224,7 @@ fn classify_words(w: &[String]) -> Option<CommandClass> {
         let mut rest = args.iter().copied();
         let mut words = Vec::new();
         while let Some(a) = rest.next() {
-            if matches!(a, "-i" | "-p" | "-o" | "-l" | "-F" | "-J" | "-L" | "-R" | "-D" | "-E" | "-c" | "-m" | "-b" | "-e" | "-S" | "-W" | "-w") {
+            if crate::wrappers::SSH_VALUE_OPTIONS.contains(&a) {
                 rest.next();
             } else if !a.starts_with('-') {
                 words.push(a);
@@ -585,6 +574,24 @@ pub fn clean_error(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Commands behind the shared wrappers (`wrappers::WRAPPERS`) give the
+    /// cue their command gives; a shell-string wrapper gives none.
+    #[test]
+    fn wrapped_commands_classify_as_what_they_run() {
+        let class = |c: &str| command_class(c).map(|(k, _)| k);
+        assert_eq!(class("nohup cargo run"), Some(CommandClass::LocalServer));
+        assert_eq!(class("time npm run dev"), Some(CommandClass::LocalServer));
+        assert_eq!(class("xargs kubectl apply -f x"), Some(CommandClass::Deploy));
+        assert_eq!(class("sudo --user root git push origin main"), Some(CommandClass::Deploy));
+        assert_eq!(class("setsid ssh h uptime"), Some(CommandClass::Remote));
+        assert_eq!(class("ssh -O check h uptime"), Some(CommandClass::Remote));
+        assert_eq!(class("RUST_LOG=x timeout 5 cargo run"), Some(CommandClass::LocalServer));
+        assert_eq!(class("su -c 'cargo run'"), None);
+        assert_eq!(class("nohup echo cargo run"), None);
+        assert!(is_verify_command("nohup cargo test"));
+        assert!(is_verify_command("env -u X cargo test"));
+    }
 
     #[test]
     fn command_classes_read_real_command_shapes() {
