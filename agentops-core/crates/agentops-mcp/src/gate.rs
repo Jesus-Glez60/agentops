@@ -511,7 +511,7 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
             (Some(l), None) => format!(" To stop being asked, have a plan accepted whose Scope has {l}."),
             (None, _) => String::new(),
         };
-        ask(format!("AgentOps checkpoint: {} isn't covered by this session's plan ({trigger}). Yes allows this one call.{amend}", what()))
+        ask(format!("AgentOps checkpoint: {} isn't covered by this session's accepted plan ({trigger}). Yes allows this one call.{amend}", what()))
     };
     match (tier, plan) {
         (Tier::Read, _) => Decision::Allow,

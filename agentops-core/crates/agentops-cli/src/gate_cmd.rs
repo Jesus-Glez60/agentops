@@ -92,7 +92,7 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 /// Each checkpoint stop, one JSON line: how often the gate asks, so its
 /// prompt rate can be watched (ADR 0059). Local only, like the rest of
 /// the gate's state.
-pub(crate) fn log_path(root: &Path) -> PathBuf {
+fn log_path(root: &Path) -> PathBuf {
     root.join(".context").join("agentops-gate-log.jsonl")
 }
 
@@ -176,11 +176,8 @@ pub(crate) fn default_on(root: &Path, fresh: bool, agents: &[String], with_hooks
 }
 
 /// `agentops gate on|off`: switches the gate here and records who did it.
-pub(crate) fn set(root: &Path, enabled: bool, reason: Option<String>) -> Result<()> {
-    let reason = match (enabled, reason) {
-        (false, None) => anyhow::bail!("turning the gate off needs --reason"),
-        (_, reason) => reason.unwrap_or_else(|| "turned on".into()),
-    };
+/// `off` always has a reason: clap requires `--reason` for it.
+pub(crate) fn set(root: &Path, enabled: bool, reason: String) -> Result<()> {
     let state = GateState { enabled, reason: reason.clone(), actor: actor(), set_at: crate::recall_eval::unix_secs() };
     write_gate(root, &state)?;
     let word = if enabled { "on" } else { "off" };
@@ -235,10 +232,4 @@ mod tests {
         assert_eq!(stops_since(dir.path(), u64::MAX), Stops::default());
     }
 
-    #[test]
-    fn turning_the_gate_off_needs_a_reason() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(set(dir.path(), false, None).is_err());
-        assert_eq!(read_gate(dir.path()).unwrap(), None, "nothing written");
-    }
 }

@@ -1238,8 +1238,8 @@ fn main() -> Result<()> {
         Command::Review { path, measure: Some(n), local, strict_dates, .. } => review_cmd::measure(&path, n, local, strict_dates),
         Command::Review { path, base, json, measure: None, .. } => review_cmd::run(&path, base.as_deref(), json),
         Command::Gate { action } => match action {
-            GateAction::On { path, reason } => gate_cmd::set(&path, true, reason),
-            GateAction::Off { path, reason } => gate_cmd::set(&path, false, Some(reason)),
+            GateAction::On { path, reason } => gate_cmd::set(&path, true, reason.unwrap_or_else(|| "turned on".into())),
+            GateAction::Off { path, reason } => gate_cmd::set(&path, false, reason),
         },
         Command::Snippet { action } => match action {
             SnippetAction::Install { name, path, yes } => snippet_cmd::install(&path, &name, yes),
