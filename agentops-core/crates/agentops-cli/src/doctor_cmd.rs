@@ -144,8 +144,10 @@ pub(crate) fn codex_trust(codex_config: &str, repo: &Path) -> String {
 fn gate_line(repo: &Path) -> String {
     match crate::gate_cmd::read_gate(repo) {
         Ok(Some(g)) if g.enabled => {
-            let (asks, denies) = crate::gate_cmd::stops_since(repo, crate::recall_eval::unix_secs().saturating_sub(7 * 86_400));
-            format!("approval gate: on ({asks} asks and {denies} denies in the last 7 days)")
+            let s = crate::gate_cmd::stops_since(repo, crate::recall_eval::unix_secs().saturating_sub(7 * 86_400));
+            // ADR 0059's target: at most one ask per 25 gated calls.
+            let rate = if s.asks == 0 { String::new() } else { format!(", 1 ask per {} calls; target 1 per 25", s.calls / s.asks) };
+            format!("approval gate: on (last 7 days: {} gated calls, {} asks, {} denies{rate})", s.calls, s.asks, s.denies)
         }
         Ok(Some(_)) => "approval gate: off (`agentops gate on` turns it on)".into(),
         Ok(None) => "approval gate: off (no file; `agentops gate on` turns it on)".into(),

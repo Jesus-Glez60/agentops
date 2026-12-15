@@ -395,13 +395,19 @@ fn gate_check(input: &str, agent: &str) -> Option<Value> {
     let edit_path = gate_edit_path(&tool_input, &cwd, &root);
     let mcp_server = payload.pointer("/mcp_server/name").and_then(Value::as_str);
     let open = gate::classify(tool_name, &tool_input, edit_path.as_deref(), None, mcp_server) == Tier::Read;
-    let blocked = |why: String| (!open).then(|| gate_output("deny", format!("AgentOps approval gate: {why}, so changes are blocked.{OFF_HINT}")));
+    let session = payload.get("session_id").and_then(Value::as_str).unwrap_or("");
+    // Broken state blocks changes, and is logged like any other stop.
+    let blocked = |why: String| {
+        (!open).then(|| {
+            gate_cmd::log_stop(&root, session, tool_name, "deny");
+            gate_output("deny", format!("AgentOps approval gate: {why}, so changes are blocked.{OFF_HINT}"))
+        })
+    };
     match gate_cmd::read_gate(&root) {
         Ok(Some(state)) if state.enabled => {}
         Ok(_) => return None,
         Err(e) => return blocked(format!("{e:#}")),
     }
-    let session = payload.get("session_id").and_then(Value::as_str).unwrap_or("");
     if !gate_cmd::valid_session(session) {
         return blocked("this call carries no valid session id to look its approved plan up by".into());
     }
@@ -412,13 +418,14 @@ fn gate_check(input: &str, agent: &str) -> Option<Value> {
     // A subagent's call carries its `agent_id` (gotcha 87441); it can't show
     // the human a prompt, so `decide` turns its asks into denies.
     let subagent = payload.get("agent_id").and_then(Value::as_str).is_some_and(|a| !a.is_empty());
+    // Allows are logged too, so the stop rate has a denominator (ADR 0059).
     let (kind, reason) = match gate::decide(tool_name, &tool_input, edit_path.as_deref(), plan.as_ref().map(|p| &p.scope), mcp_server, subagent) {
-        Decision::Allow => return None,
+        Decision::Allow => ("allow", String::new()),
         Decision::Ask(reason) => ("ask", reason),
         Decision::Deny(reason) => ("deny", reason),
     };
     gate_cmd::log_stop(&root, session, tool_name, kind);
-    Some(gate_output(kind, reason))
+    (kind != "allow").then(|| gate_output(kind, reason))
 }
 
 /// The PreToolUse output for a deny or an ask, the shape the plan check
@@ -750,7 +757,7 @@ mod tests {
         assert_eq!(decision(&mcp("mcp__docs__read")), "none");
         let asked = mcp("mcp__docs__update");
         assert_eq!(decision(&asked), "ask");
-        assert_eq!(gate_cmd::stops_since(dir.path(), 0), (1, 0), "each stop is logged");
+        assert_eq!(gate_cmd::stops_since(dir.path(), 0).asks, 1, "each stop is logged");
         assert!(asked.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("\"- tool: mcp__docs__*\""));
         accept(dir.path(), "# Edit the doc\n## Scope\n- tool: mcp__docs__*");
         assert_eq!(decision(&mcp("mcp__docs__update")), "none");
@@ -808,6 +815,7 @@ mod tests {
         let out = pre(dir.path(), false, "Edit", json!({ "file_path": file }));
         assert_eq!(decision(&out), "deny");
         assert!(out.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("delete it"));
+        assert_eq!(gate_cmd::stops_since(dir.path(), 0).denies, 1, "a broken-state deny is logged too");
         std::fs::write(gate_cmd::gate_path(dir.path()), "{broken").unwrap();
         assert_eq!(decision(&pre(dir.path(), false, "Edit", json!({ "file_path": file }))), "deny");
         assert_eq!(decision(&pre(dir.path(), false, "Read", json!({ "file_path": file }))), "none");

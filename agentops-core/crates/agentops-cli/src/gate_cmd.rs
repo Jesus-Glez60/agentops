@@ -106,14 +106,27 @@ pub(crate) fn log_stop(root: &Path, session: &str, tool: &str, decision: &str) {
     let _ = std::fs::OpenOptions::new().create(true).append(true).open(log_path(root)).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()));
 }
 
-/// Asks and denies logged since `since` (unix seconds).
-pub(crate) fn stops_since(root: &Path, since: u64) -> (usize, usize) {
+/// What the gate decided since some time: every gated call, and how many
+/// stopped at an ask or a deny.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Stops {
+    pub(crate) calls: usize,
+    pub(crate) asks: usize,
+    pub(crate) denies: usize,
+}
+
+/// The log's decisions since `since` (unix seconds).
+pub(crate) fn stops_since(root: &Path, since: u64) -> Stops {
     let text = std::fs::read_to_string(log_path(root)).unwrap_or_default();
     let recent = text.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter(|v| v["at"].as_u64().is_some_and(|t| t >= since));
-    recent.fold((0, 0), |(asks, denies), v| match v["decision"].as_str() {
-        Some("ask") => (asks + 1, denies),
-        Some("deny") => (asks, denies + 1),
-        _ => (asks, denies),
+    recent.fold(Stops::default(), |mut s, v| {
+        s.calls += 1;
+        match v["decision"].as_str() {
+            Some("ask") => s.asks += 1,
+            Some("deny") => s.denies += 1,
+            _ => {}
+        }
+        s
     })
 }
 
@@ -216,9 +229,10 @@ mod tests {
         log_stop(dir.path(), "s1", "Bash", "ask");
         log_stop(dir.path(), "s1", "Edit", "deny");
         log_stop(dir.path(), "s1", "Bash", "ask");
+        log_stop(dir.path(), "s1", "Read", "allow");
         log_stop(dir.path(), "recall-eval-1", "Bash", "ask");
-        assert_eq!(stops_since(dir.path(), 0), (2, 1));
-        assert_eq!(stops_since(dir.path(), u64::MAX), (0, 0));
+        assert_eq!(stops_since(dir.path(), 0), Stops { calls: 4, asks: 2, denies: 1 });
+        assert_eq!(stops_since(dir.path(), u64::MAX), Stops::default());
     }
 
     #[test]
