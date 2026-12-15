@@ -728,7 +728,7 @@ mod tests {
             assert_eq!(decision(&sub), "none", "a subagent too");
             assert_eq!(gate_cmd::stops_since(dir.path(), 0).drift, drift_before + 2, "both logged as drift");
             let sub_push = process("pretooluse", compress, &payload(dir.path(), json!({ "tool_name": "Bash", "tool_input": { "command": "git push" }, "agent_id": "a1" }))).unwrap();
-            assert!(sub_push.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("A subagent can't show the human a prompt"), "tier 3 still denies a subagent");
+            assert!(sub_push.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("can't show the human a prompt"), "tier 3 still denies a subagent");
             assert_eq!(decision(&pre(dir.path(), compress, "Bash", json!({ "command": "make gen" }))), "none");
             assert_eq!(decision(&pre(dir.path(), compress, "Bash", json!({ "command": "git push" }))), "ask");
             assert_eq!(decision(&pre(dir.path(), compress, "Bash", json!({ "command": "echo '{}' > .context/agentops-gate.json" }))), "ask");
@@ -763,7 +763,7 @@ mod tests {
         let asked = mcp("mcp__docs__update");
         assert_eq!(decision(&asked), "ask");
         assert_eq!(gate_cmd::stops_since(dir.path(), 0).asks, 1, "each stop is logged");
-        assert!(asked.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("\"- tool: mcp__docs__*\""));
+        assert!(asked.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("get a plan accepted"));
         accept(dir.path(), "# Edit the doc\n## Scope\n- tool: mcp__docs__*");
         assert_eq!(decision(&mcp("mcp__docs__update")), "none");
         assert_eq!(decision(&mcp("mcp__other__update")), "none", "an unlisted tool under a plan is drift");

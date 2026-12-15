@@ -17,10 +17,9 @@ pub struct Cmd {
     /// with quotes removed and static escapes decoded. Case is kept.
     pub name: String,
     pub args: Vec<String>,
-    /// The name or an argument holds an expansion (`$X`, `${…}`, `$(…)`),
-    /// so its value isn't known before it runs.
+    /// The name holds an expansion (`$X`, `${…}`, `$(…)`), so the program
+    /// isn't known before it runs.
     pub dynamic_name: bool,
-    pub dynamic_args: bool,
     /// Its input is a heredoc or herestring (`python <<EOF`).
     pub stdin_fed: bool,
 }
@@ -39,6 +38,22 @@ pub struct Shape {
     /// The grammar found an error or a missing token: the command can't be
     /// judged, so the gate treats it as unknown and changing.
     pub unparsed: bool,
+    /// Shell code runs whose source the gate never read: a shell fed by a
+    /// pipe or a process substitution (`curl … | sh`, `bash <(curl …)`), a
+    /// placeholder `-c` string (`xargs sh -c '{}'`), a program name that is
+    /// only an expansion (`$v -rf x`), or nesting past `MAX_DEPTH`.
+    pub opaque: bool,
+}
+
+/// What feeds a command's standard input.
+#[derive(Debug, Clone, Copy, Default)]
+struct Feed<'a> {
+    /// A heredoc or herestring (`python <<EOF`).
+    stdin_fed: bool,
+    /// The heredoc's text, when the grammar gives it.
+    body: Option<&'a str>,
+    /// An earlier command in a pipeline (`… | sh`).
+    piped: bool,
 }
 
 /// Programs that run the command after their own options.
@@ -71,43 +86,77 @@ fn walk_source(source: &str, depth: usize, out: &mut Shape) {
     if root.has_error() {
         out.unparsed = true;
     }
-    visit(root, source, depth, false, out);
+    visit(root, source, depth, Feed::default(), out);
 }
 
 fn text<'a>(node: Node, source: &'a str) -> &'a str {
     node.utf8_text(source.as_bytes()).unwrap_or("")
 }
 
-fn visit(node: Node, source: &str, depth: usize, stdin_fed: bool, out: &mut Shape) {
+fn visit<'a>(node: Node, source: &'a str, depth: usize, feed: Feed<'a>, out: &mut Shape) {
     match node.kind() {
         "command_substitution" | "process_substitution" => out.substitution = true,
-        "heredoc_redirect" | "herestring_redirect" => out.heredoc = true,
-        "file_redirect" => file_redirect(node, source, out),
-        "redirected_statement" => {
-            // A heredoc or herestring feeds the statement's command.
+        "herestring_redirect" => out.heredoc = true,
+        "heredoc_redirect" => {
+            out.heredoc = true;
+            // `cat <<EOF | sh`: the grammar puts the pipe inside the heredoc,
+            // so every command in it reads what the heredoc's command wrote.
             let mut cursor = node.walk();
-            let fed = node.children(&mut cursor).any(|c| matches!(c.kind(), "heredoc_redirect" | "herestring_redirect"));
-            let mut cursor = node.walk();
-            for child in node.children(&mut cursor) {
-                visit(child, source, depth, stdin_fed || fed, out);
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "pipeline" {
+                    let mut inner = child.walk();
+                    for stage in child.named_children(&mut inner) {
+                        visit(stage, source, depth, Feed { piped: true, ..Feed::default() }, out);
+                    }
+                } else {
+                    visit(child, source, depth, Feed::default(), out);
+                }
             }
             return;
         }
-        "command" => command(node, source, depth, stdin_fed, out),
+        "file_redirect" => file_redirect(node, source, out),
+        "pipeline" => {
+            // Every stage after the first reads the one before it.
+            let mut cursor = node.walk();
+            for (i, stage) in node.named_children(&mut cursor).enumerate() {
+                visit(stage, source, depth, Feed { piped: feed.piped || i > 0, ..feed }, out);
+            }
+            return;
+        }
+        "redirected_statement" => {
+            // A heredoc or herestring feeds the statement's body.
+            let mut cursor = node.walk();
+            let redirect = node.children(&mut cursor).find(|c| matches!(c.kind(), "heredoc_redirect" | "herestring_redirect"));
+            let body = redirect.and_then(|r| {
+                let mut cursor = r.walk();
+                let found = r.named_children(&mut cursor).find(|c| c.kind() == "heredoc_body");
+                found.map(|b| text(b, source))
+            });
+            let fed = Feed { stdin_fed: feed.stdin_fed || redirect.is_some(), body: body.or(feed.body), ..feed };
+            let target = node.child_by_field_name("body").map(|b| b.id());
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                visit(child, source, depth, if Some(child.id()) == target { fed } else { feed }, out);
+            }
+            return;
+        }
+        "command" => command(node, source, depth, feed, out),
         "declaration_command" | "unset_command" => {
             // `export X=$(…)`: the builtin itself, plus whatever its values run.
             let words: Vec<String> = text(node, source).split_whitespace().map(String::from).collect();
             if let Some((name, args)) = words.split_first() {
-                out.commands.push(Cmd { raw: text(node, source).to_string(), name: name.clone(), args: args.to_vec(), dynamic_name: false, dynamic_args: false, stdin_fed });
+                out.commands.push(Cmd { raw: text(node, source).to_string(), name: name.clone(), args: args.to_vec(), dynamic_name: false, stdin_fed: feed.stdin_fed });
             }
         }
         _ => {}
     }
+    // What a substitution runs isn't fed by the outer command's input.
+    let inner = if matches!(node.kind(), "command_substitution" | "process_substitution") { Feed::default() } else { feed };
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         // A command's own words are decoded by `command`; their
         // substitutions and redirects still need visiting, so recurse.
-        visit(child, source, depth, stdin_fed && node.kind() != "command_substitution", out);
+        visit(child, source, depth, inner, out);
     }
 }
 
@@ -127,16 +176,19 @@ fn file_redirect(node: Node, source: &str, out: &mut Shape) {
     }
 }
 
-fn command(node: Node, source: &str, depth: usize, stdin_fed: bool, out: &mut Shape) {
+fn command(node: Node, source: &str, depth: usize, feed: Feed, out: &mut Shape) {
     let Some(name_node) = node.child_by_field_name("name") else {
         // Only assignments (`X=1`): nothing runs, but their values may.
         return;
     };
     let (mut name, dynamic_name) = decode(name_node, source);
     let mut cursor = node.walk();
-    let decoded: Vec<(String, bool)> = node.children_by_field_name("argument", &mut cursor).map(|a| decode(a, source)).collect();
-    let dynamic_args = decoded.iter().any(|(_, d)| *d);
-    let mut args: Vec<String> = decoded.into_iter().map(|(a, _)| a).collect();
+    let mut args: Vec<String> = node.children_by_field_name("argument", &mut cursor).map(|a| decode(a, source).0).collect();
+    // A herestring hangs off the command itself: `sh <<< "…"`.
+    let mut cursor = node.walk();
+    let herestring = node.children_by_field_name("redirect", &mut cursor).find(|r| r.kind() == "herestring_redirect").and_then(|r| r.named_child(0)).map(|s| decode(s, source).0);
+    let stdin_fed = feed.stdin_fed || herestring.is_some();
+    let body = herestring.or_else(|| feed.body.map(String::from));
     // zsh's `=rm` runs `rm`.
     if let Some(stripped) = name.strip_prefix('=') {
         name = stripped.to_string();
@@ -144,29 +196,76 @@ fn command(node: Node, source: &str, depth: usize, stdin_fed: bool, out: &mut Sh
     unwrap(&mut name, &mut args);
     let raw = text(node, source).to_string();
     let base = name.rsplit('/').next().unwrap_or(&name).to_string();
+    // A name that is only an expansion (`$v`, `$(…)`) runs a program nobody
+    // can name ahead; `$DIR/run.sh` is a script file.
+    if dynamic_name && !name.contains('/') {
+        out.opaque = true;
+    }
     // `find -exec cmd … ;` runs `cmd`.
     if base == "find" {
         if let Some(i) = args.iter().position(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")) {
             let inner: Vec<String> = args[i + 1..].iter().take_while(|a| !matches!(a.as_str(), ";" | "+")).cloned().collect();
             if let Some((n, a)) = inner.split_first() {
-                out.commands.push(Cmd { raw: raw.clone(), name: n.clone(), args: a.to_vec(), dynamic_name, dynamic_args, stdin_fed: false });
+                nested(n.rsplit('/').next().unwrap_or(n), a, depth, false, None, out);
+                out.commands.push(Cmd { raw: raw.clone(), name: n.clone(), args: a.to_vec(), dynamic_name, stdin_fed: false });
             }
         }
     }
-    // `eval '…'` and `sh -c '…'` run their string as a command: parse it.
-    if depth < MAX_DEPTH && !dynamic_args {
-        let script = match base.as_str() {
-            "eval" => Some(args.join(" ")),
-            // `ssh host '<cmd>'` runs `<cmd>` on the other machine: judge it.
-            "ssh" => ssh_remote(&args),
-            b if SHELLS.contains(&b) => args.iter().position(|a| a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a.ends_with('c'))).and_then(|i| args.get(i + 1)).cloned(),
-            _ => None,
-        };
-        if let Some(script) = script {
-            walk_source(&script, depth + 1, out);
+    nested(&base, &args, depth, feed.piped, body.as_deref(), out);
+    out.commands.push(Cmd { raw, name, args, dynamic_name, stdin_fed });
+}
+
+/// Shell code a command runs from somewhere other than its own words: an
+/// `eval` or `-c` string, an ssh or `kubectl exec` remote command, a heredoc
+/// or herestring fed to a shell. Parsed when the gate can read it (an
+/// expansion inside stays as text: `rm -rf $DIR` is still `rm -rf`), opaque
+/// when it can't.
+fn nested(base: &str, args: &[String], depth: usize, piped: bool, body: Option<&str>, out: &mut Shape) {
+    let shell = SHELLS.contains(&base);
+    let short = |a: &String, letter: char| a.starts_with('-') && !a.starts_with("--") && a.contains(letter);
+    // `-c`, alone or in a cluster (`bash -ce '…'`).
+    let dash_c = if shell { args.iter().position(|a| a == "-c" || short(a, 'c')) } else { None };
+    let script = match base {
+        "eval" => Some(args.join(" ")),
+        // `ssh host '<cmd>'` runs `<cmd>` on the other machine: judge it.
+        "ssh" => ssh_remote(args),
+        "kubectl" if args.iter().any(|a| a == "exec") => args.iter().position(|a| a == "--").map(|i| args[i + 1..].join(" ")).filter(|s| !s.is_empty()),
+        _ => dash_c.and_then(|i| args.get(i + 1)).cloned(),
+    };
+    // A shell reading its script from stdin: `-s`, or no script file named.
+    // `-o`/`+o` take an option name, not a file.
+    let mut file = false;
+    let mut skip = false;
+    for a in args {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        if a == "-o" || a == "+o" {
+            skip = true;
+        } else if !a.starts_with(['-', '+']) {
+            file = true;
+            break;
         }
     }
-    out.commands.push(Cmd { raw, name, args, dynamic_name, dynamic_args, stdin_fed });
+    let reads_stdin = shell && dash_c.is_none() && (args.iter().any(|a| short(a, 's')) || !file);
+    // `ssh h bash -s <<EOF`: the remote shell reads the heredoc.
+    let remote_shell = base == "ssh" && script.as_deref().and_then(|s| s.split_whitespace().next()).is_some_and(|w| SHELLS.contains(&w.rsplit('/').next().unwrap_or(w)));
+    let substituted = (shell || matches!(base, "source" | ".")) && args.iter().any(|a| a.starts_with("<("));
+    let placeholder = dash_c.and_then(|i| args.get(i + 1)).is_some_and(|s| {
+        let s = s.trim();
+        !s.contains(char::is_whitespace) && s.starts_with(['{', '%', '$'])
+    });
+    if substituted || placeholder || (piped && (reads_stdin || remote_shell || (matches!(base, "source" | ".") && args.iter().any(|a| a == "/dev/stdin")))) {
+        out.opaque = true;
+    }
+    let fed = body.filter(|_| (reads_stdin || remote_shell) && !piped).map(String::from);
+    for s in [script, fed].into_iter().flatten() {
+        if depth < MAX_DEPTH {
+            walk_source(&s, depth + 1, out);
+        } else if !s.trim().is_empty() {
+            out.opaque = true;
+        }
+    }
 }
 
 /// The command `ssh` runs remotely: everything after the host, once its
@@ -380,3 +479,4 @@ fn parse_cost() {
     }
     eprintln!("shape(): {:?} per call", start.elapsed() / 10_000);
 }
+

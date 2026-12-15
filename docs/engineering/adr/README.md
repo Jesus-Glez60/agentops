@@ -64,7 +64,7 @@ Decisions with a recorded reason, one file each. A record exists only when its "
 | [0056](0056-consolidation-proposals.md) | Consolidation proposals | Milestone 4 |
 | [0057](0057-pins-every-prompt.md) | Pins are sent on every prompt | H8 |
 | [0058](0058-stop-may-turn-back-once.md) | The Stop hook may turn a stop back once (verify gate) | H8 |
-| [0059](0059-approval-gate.md) | The human approval gate: PreToolUse blocks what an accepted plan doesn't cover | Approval gate v1 |
+| [0059](0059-approval-gate.md) | The human approval gate: plan first, then only the approval tier asks | Approval gate v1 |
 
 ## Pending: rationale not recorded
 

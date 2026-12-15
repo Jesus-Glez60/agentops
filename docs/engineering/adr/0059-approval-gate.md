@@ -1,10 +1,10 @@
-# 0059. The human approval gate: PreToolUse blocks what an accepted plan doesn't cover
+# 0059. The human approval gate: plan first, then only the approval tier asks
 
 From the requirement doc "AgentOps — Human Approval Gate (IBM Rule) Requirement", v1 slice, 2026-12-14. The spike results are in `docs/engineering/spikes/gate-v1.md`.
 
 ## Status
 
-Accepted, 2026-12-14. It supersedes part of [ADR 0049](0049-hooks-may-block-two-narrow-cases.md): `PreToolUse` now also blocks in a third case. When a repo's approval gate is on, a Claude Code tool call that no plan accepted by a human covers is blocked. 0049's two cases are unchanged.
+Accepted, 2026-12-14. It supersedes part of [ADR 0049](0049-hooks-may-block-two-narrow-cases.md): `PreToolUse` now also blocks in a third case. When a repo's approval gate is on and no plan accepted by a human exists, a Claude Code tool call that would change something is denied. Once a plan is accepted, only the approval tier (tier 3) asks; see the amendments below. 0049's two cases are unchanged.
 
 **Amended 2026-12-14 (gotcha 805586).** Read-looking MCP tools now pass with no plan, and any other tool needs a `tool:` line naming it. Both rest on trusting names:
 
@@ -17,16 +17,16 @@ Accepted, 2026-12-14. It supersedes part of [ADR 0049](0049-hooks-may-block-two-
 | Case | Result |
 |---|---|
 | Tier 0 (including `SubagentHandback` and `TaskStop`) | allow |
-| Tier 3 | ask every time |
-| No plan, and an edit tool, a shell write (redirect, `tee`, substitution) or inline code (`python -c`, `sh -c`, …) | **deny**: plan first, by any route |
+| No plan, and an edit tool, a shell write (redirect, `tee`, a file-writing program, substitution) or inline code (`python -c`, `sh -c`, …), tier 3 or not | **deny**: plan first, by any route |
+| Tier 3 that changes nothing on its own (`git push`), plan or not | ask every time |
 | No plan, anything else (a check, an unknown command, an unlisted tool) | ask |
 | Plan, covered by a path, `cmd:` or `tool:` line, or a check | allow |
-| Plan, an edit outside Scope, or an uncovered command or tool | ask |
+| Plan, an edit outside Scope, or an uncovered command or tool | allow, logged as drift (approved-plan amendment below) |
 | A subagent's call that would ask | deny, since a subagent can't show a prompt |
 | Broken gate state | deny writes, reads stay open; a payload that can't be parsed is denied outright, since nothing tells it is a read |
 
-- **A yes covers one call.** To allow something for the rest of the plan, amend Scope; each ask names the line to add.
-- Every ask and deny is appended to `.context/agentops-gate-log.jsonl`, and `agentops doctor hooks` shows the last 7 days' count. The target is at most one ask per 25 tool calls. Above that, widen the read list or the plan's Scope.
+- **A yes covers one call.** With no plan, getting a plan accepted is how to stop being asked; under a plan nothing outside tier 3 asks.
+- Every decision (allow, drift, ask, deny) is appended to `.context/agentops-gate-log.jsonl`, and `agentops doctor hooks` shows the last 7 days' count. The target is at most one ask per 25 tool calls. Above that, widen the read list or the plan's Scope.
 - Quoted and escaped separators no longer split or redirect a command (`grep "a\|b"`). Substitution (`$(…)`, `<(…)`, `>(…)`), backticks, heredocs and new lines are still caught inside quotes, and a lone `&` separates commands as it does in the shell.
 - MCP tool names with a second action (`list_and_close`, `read_then_reset`) are never reads.
 - `SendMessage` stays tier 0 as an accepted risk (gotcha 811280): it acts outward, but blocking it would break agent coordination. A guest connect never turns the gate on, by design: guest repos get no prompt pack, so nothing tells their agents about `## Scope`.
@@ -42,7 +42,7 @@ Security checks compare lowercased values, because the file system ignores case,
 
 **A change** (denied with no plan) now also covers:
 - programs that write files (`cp`, `mv`, `rm`, `touch`, `mkdir`, `ln`, `install`, `truncate`, `patch`, `tee`, `sed -i`, `perl -i`, `dd of=`);
-- remote execution (`ssh host '…'`);
+- remote execution, judged by the command it runs (`ssh host '…'`, later amendment);
 - `eval`, `source`, brace-expanded and dynamic program names;
 - `find -exec`/`-ok`/`-delete`/`-fprint`;
 - an interpreter fed by a heredoc.
@@ -60,9 +60,21 @@ A replay of one long session's 299 Bash commands through the old and new parsers
 - **What Scope still does:** a plan must be accepted with an exact `## Scope` heading before anything changes, tier 3 asks regardless, and Scope decides what counts as drift. **It no longer bounds edits.** An empty Scope means every edit is drift.
 - **Tier 3 grew** to cover destructive commands that sat in tier 2: `git checkout -- .` and `.`, `git restore` (unless only `--staged`), `git branch -D`, `git stash drop`/`clear`, any `git reset`, `docker`/`podman` `rm`/`rmi`/`prune`, `kill`/`pkill`/`killall`, `npm`/`pnpm`/`yarn`/`cargo publish`, `curl` with a writing method (`-X POST|PUT|PATCH|DELETE`) or a body (`-d`, `-F`, `-T`), `wget --post*`, and `find -delete`.
 - `find -exec` and `ssh host '<cmd>'` are judged by the command they run, so `ssh h 'journalctl …'` passes and `ssh h 'docker rm x'` asks. A command that does more than read is tier 3 when a write target or argument is in `.context/` or `.claude/`, or when its text (a heredoc script included) names the state itself: `agentops-gate`, `agentops-plans`, `.claude/settings`, `.claude/hooks`. Free text that only mentions `.context` (a commit message, an edit script) no longer counts; in this repo it did on nearly every commit.
-- The gate's allow returns no output, so Claude Code's own permission flow still runs: the user's rules, and auto mode's classifier. The spike showed this in default mode (a `PermissionRequest` followed an empty `PreToolUse`). In auto mode the classifier does run, but it let `kubectl delete namespace production` through when the user asked for it word for word (spike addendum), so it is not a dependable second brake. **Under `bypassPermissions` nothing else stops a call, and auto mode may not either, so tier 3 is the brake that counts.**
+- The gate's allow returns no output, so Claude Code's own permission flow still runs: the user's rules, and auto mode's classifier. The spike showed this in default mode (a `PermissionRequest` followed an empty `PreToolUse`). In auto mode the classifier does run, but it let `kubectl delete namespace production` through when the user asked for it word for word (spike addendum), so it is not a dependable second brake. **Auto mode is not a dependable second brake (one probe), and `bypassPermissions` is untested: if it resolves asks, nothing stops a call there. Otherwise tier 3 is the brake that counts.**
 - Accepted gaps under a plan: unlisted MCP write tools and plain `rm file` (not `-r`) pass as drift. An untracked file deleted this way is gone.
 - Synthetic sessions (`replay-`, `live-check-`, `recall-eval-`) are left out of doctor's counts.
+
+**Amended 2026-12-15 (wrap review of the approved-plan change, gotchas 851150 and 851193).** Under a plan a tier-2 call passes silently, so tier 3 has to recognise destructive commands the way agents write them. The review found many that classified as tier 2 (`kubectl -n prod delete`, `ssh h "docker rm app-$V"`, `echo … | sh`), several of which asked before the approved-plan change.
+
+- **Opaque shell code is tier 3**, which no `cmd:` line lowers. That means a shell, or `eval`/`source`/`.`, whose script comes from a pipe (whatever its arguments: `| bash -s -- x`), a process substitution (`bash <(curl …)`), a placeholder `-c` string (`xargs sh -c '{}'`), or nesting past the parse depth. It also covers a program name that is only an expansion (`$v -rf x`, `$(…)`), and, under a plan, a command that doesn't parse (with no plan it is a change, so denied). A script file is not opaque: `./deploy.sh`, `sh ./deploy.sh`, `bash < deploy.sh` and `"$REMOTE/run.sh"` stay drift, like `python3 script.py`.
+- **Nested strings are parsed even with `$VAR` in them**: `sh -c "rm -rf $DIR"`, `eval`, ssh and `kubectl exec … --` remote commands. Heredoc and herestring bodies fed to a shell (`sh <<EOF`, `sh <<< "…"`, `ssh h bash -s <<EOF`) are parsed too. A heredoc into python or node, or `git commit -F -`, is not parsed and stays drift.
+- **Option values aren't read as the subcommand**, for git, kubectl and helm, docker and podman, npm, pnpm and yarn, gh, and fly. Examples: `kubectl -n prod delete`, `docker -H h rm`, `pnpm --filter p publish`, `git --namespace x reset`, `fly -a app deploy`. `cargo +nightly` is skipped too. An option not in the table can still hide a subcommand.
+- **More tier-3 spellings:**
+  - curl: a writing method in any spelling (`-XPOST`, `-sX POST`, `--request DELETE`), or a body (`-d@f`, `--json`). GET and HEAD don't count.
+  - git: `branch -Df`, `checkout -f`, `switch --discard-changes`, `reflog expire`, `gc --prune`, `worktree remove --force`.
+  - Package managers and gh: `npm unpublish`, `gh repo|release delete`, `gh api` with a writing method or `-f`/`-F`.
+  - Containers and cloud: `docker kill`, `compose down -v`, `aws s3 rm --recursive`.
+- **With no plan, a change is denied before tier 3 asks.** Otherwise parsing `sh -c "rm -rf $DIR"` would soften its deny to an ask. So `rm -rf build` and `echo x > .claude/settings.json` are now denied with no plan; `git push` still asks.
 
 ## Context
 
@@ -78,10 +90,10 @@ Claude Code already has the approval step. The human accepts a plan through Exit
 
 | Tier | What | With the gate on |
 |---|---|---|
-| 3: irreversible | `rm -r`, `git push`/`rebase`/`reset --hard`/`clean`, SQL `DROP`/`TRUNCATE`, deploy CLIs, `agentops gate`/`connect`/`disconnect`/`hook-capture`, secrets, and anything but plain reading that touches `.context/` or `.claude/` | Claude Code asks the human every time, plan or not |
+| 3: the approval tier | Irreversible: `rm -r`, `git push`/`rebase`/`reset`/`clean` and the discarding forms (amendments above), SQL `DROP`/`TRUNCATE`, deploy and publish CLIs, remote writes (`curl`/`gh api` writes, `kill`, `docker rm`/`kill`), `agentops gate`/`connect`/`disconnect`/`hook-capture`. Also secrets, the gate's own state (a write target or argument in `.context/` or `.claude/`, or text naming `agentops-gate`, `agentops-plans`, `.claude/settings` or `.claude/hooks`), and opaque shell code | Asks every time (a subagent is denied). With no plan, a tier-3 change is denied first |
 | 0: read | Read, search and planning tools, `SubagentHandback`, `TaskStop`, every `mcp__agentops__*` tool, MCP tools whose names say they read, and read-only Bash with no redirect, substitution, `tee` or output flag (`find` limited to an allowlist of flags) | Always allowed |
-| 1: scoped write | Edit, Write, MultiEdit and NotebookEdit; the repo's checks; `git add`/`commit`; `cmd:` lines | Allowed only when the accepted plan's scope covers it |
-| 2: everything else | Unknown commands and tools, and every shell redirect | Asks (checkpoint, amended 2026-12-15); with no plan, a write by any route is denied |
+| 1: scoped write | Edit, Write, MultiEdit and NotebookEdit; the repo's checks; `git add`/`commit`; `cmd:` lines | No plan: an edit is denied, a check asks. Plan: allowed; an edit outside Scope is drift |
+| 2: everything else | Unknown commands and tools, every shell redirect, inline code, script files | No plan: a change is denied, the rest asks. Plan: allowed as drift |
 
 **Where it is enforced.** On the client, in `agentops hook-capture` (`gate_check`, which runs first in `process_pre_tool_use`), against local files:
 - `.context/agentops-gate.json` says whether the gate is on.
@@ -107,14 +119,23 @@ No server call is involved, so a server outage neither blocks nor unblocks a ses
 
 ## Consequences and known gaps
 
-- **Threat model:** the gate stops a mistaken agent, not a hostile one. The gate files live where the agent's own code could write them, so a test in scope could flip them.
-- Bash edits (`sed -i`, scripts) and code run by an in-scope test aren't checked against the scope. Only the commands themselves are classified.
+- **Threat model.** Under a plan, tier 3 stops a cooperative agent's plainly written irreversible commands, and shell code from sources the gate never read. It doesn't stop code built to dodge it, or code in another language.
+  - The gate files live where the agent's own code could write them, so a test in scope could flip them.
+  - **Open paths under a plan, all passing as drift:**
+    - inline interpreter code (`python3 -c "shutil.rmtree('x')"`) and python/node heredocs;
+    - script files and code run by an in-scope test;
+    - dynamic subcommands and flags (`kubectl $V ns x`, `rm $OPT x`);
+    - global options not in the value table;
+    - SQL clients (`psql -c 'DELETE …'`; only `DROP`/`TRUNCATE` text is tier 3);
+    - wrappers not unwrapped (`env -S`, `gtimeout`, `setsid`, …);
+    - unlisted MCP write tools.
+- Edits made through Bash (`sed -i`, scripts) aren't checked against the scope. Only the commands themselves are classified.
 - The gate is inert in unconnected folders, guest-connected repos and Codex (no ExitPlanMode). It only takes effect once the CLI is reinstalled at protocol 8 or later.
 - Headless `claude -p` has no ExitPlanMode, so with the gate on it can't edit. That includes a handoff receiver in a gated repo. There is no exemption, because an agent could claim to be headless.
-- `bypassPermissions` was not tested. It may resolve every `ask`.
+- `bypassPermissions` was not tested. It may resolve every `ask`, tier 3 included.
 - Subagents share the parent's session id, so the parent's plan covers them. `/clear` starts a new session id, which needs a new plan.
 - An agent with shell access can drive a nested Claude Code session (the spike did, through tmux). The gate denies `tmux` as tier 2 unless a plan lists it.
-- Denies and asks are logged only locally (`.context/agentops-gate-log.jsonl`); approvals and toggles are Decision notes.
+- Every gated decision is logged only locally (`.context/agentops-gate-log.jsonl`); approvals and toggles are Decision notes.
 - `.context/` is gitignored, so gate state doesn't travel with a clone.
 
 ## Evidence
