@@ -18,8 +18,8 @@ Index and field definitions: [02-crate-reference.md](../02-crate-reference.md).
 - **Invariants**:
   - No networking dependency. It is linked into `agentops-scanner`, which must keep zero runtime network egress (module doc; `deny.toml`).
   - API keys are stored only as hashes; the raw key is shown once (`agentops api-key generate`).
-- **Known history**: gotcha 54063, "agentops_security::redact's generic-credential-assignment rule required quotes, missing unquoted env-dump style secrets".
-- **Tests**: 13 (`src/lib.rs` 8, `src/api_key.rs` 5).
+- **Known history**: gotcha 54063, "agentops_security::redact's generic-credential-assignment rule required quotes, missing unquoted env-dump style secrets". Gotcha 862669: no rule existed for Anthropic or OpenAI keys or `Bearer` tokens. Gotcha 657636: `API_KEY=<value> run` slipped through, for two reasons: the name class needed a character before the keyword, and the rule ended in `\s*$`. Both are fixed (December 2026), with vendor-prefix, header, URL-credential and `curl -u` rules. `rule_hits` gives per-rule counts without the text, for audits (`agentops redaction-scan`).
+- **Tests**: 16 (`src/lib.rs` 10, `src/api_key.rs` 6).
 
 ## agentops-sqlite-support
 

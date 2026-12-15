@@ -1864,6 +1864,16 @@ mod tests {
         assert_eq!(events[0].event_kind, "secret_exposure_warning");
     }
 
+    /// The redactor's newer rules feed the same warning (gotcha 862669).
+    #[test]
+    fn pre_tool_use_warns_on_an_anthropic_key_in_a_command() {
+        let (_dir, store, repo) = store();
+        let command = format!("curl -H 'x-api-key: sk-ant-api03-{}' https://api.anthropic.com", "a".repeat(40));
+        let out = handle(store.as_ref(), &repo, "pretooluse", &json!({ "tool_name": "Bash", "tool_input": {"command": command}, "session_id": "sess-10" })).unwrap().unwrap();
+        assert!(out["hookSpecificOutput"].get("permissionDecision").is_none(), "{out}");
+        assert_eq!(store.session_events(&repo, "sess-10").unwrap()[0].event_kind, "secret_exposure_warning");
+    }
+
     fn pre(store: &dyn GraphStore, repo: &str, command: &str, session: &str) -> Option<Value> {
         pre_tool_use(store, repo, &json!({ "tool_name": "Bash", "tool_input": {"command": command}, "session_id": session }), true).unwrap()
     }

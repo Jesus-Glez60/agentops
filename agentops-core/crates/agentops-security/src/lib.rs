@@ -22,26 +22,50 @@ struct Rule {
 }
 
 const RULES: &[Rule] = &[
-    Rule { name: "aws-access-key-id", pattern: r"AKIA[0-9A-Z]{16}" },
+    Rule { name: "aws-access-key-id", pattern: r"(?:AKIA|ASIA)[0-9A-Z]{16}" },
     Rule { name: "github-token", pattern: r"gh[pousr]_[A-Za-z0-9]{36,}" },
     Rule { name: "slack-token", pattern: r"xox[baprs]-[A-Za-z0-9-]{10,}" },
     Rule { name: "google-api-key", pattern: r"AIza[0-9A-Za-z_\-]{35}" },
     Rule { name: "private-key-header", pattern: r"-----BEGIN [A-Z ]*PRIVATE KEY-----" },
     Rule { name: "jwt", pattern: r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}" },
+    // Vendor keys by prefix (gotcha 862669). A prefix plus a length floor
+    // keeps them off ordinary words; `sk-` also needs a non-word character
+    // before it, so `.btn-sk-primary-…` isn't a key.
+    Rule { name: "anthropic-api-key", pattern: r"sk-ant-[A-Za-z0-9_\-]{20,}" },
+    Rule { name: "openai-api-key", pattern: r"(?P<pre>^|[^A-Za-z0-9_\-.])sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_\-]{20,}" },
+    Rule { name: "stripe-key", pattern: r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}" },
+    Rule { name: "github-fine-grained-pat", pattern: r"github_pat_[A-Za-z0-9_]{22,}" },
+    Rule { name: "gitlab-token", pattern: r"glpat-[A-Za-z0-9_\-]{20,}" },
+    Rule { name: "npm-token", pattern: r"\bnpm_[A-Za-z0-9]{36,}" },
+    Rule { name: "huggingface-token", pattern: r"\bhf_[A-Za-z0-9]{30,}" },
+    // Credentials in requests: the header or flag stays readable, only the
+    // secret goes (`pre`/`post` are kept by `apply`).
+    Rule { name: "bearer-token", pattern: r"(?i)(?P<pre>\bbearer\s+)[A-Za-z0-9._~+/\-]{16,}=*" },
+    Rule { name: "basic-auth-header", pattern: r#"(?i)(?P<pre>authorization["']?\s*:\s*["']?basic\s+)[A-Za-z0-9+/]{8,}={0,2}"# },
+    Rule { name: "api-key-header", pattern: r#"(?i)(?P<pre>\b(?:x-api-key|api-key|x-auth-token|private-token)["']?\s*:\s*["']?)[A-Za-z0-9_\-./+=]{16,}"# },
+    // `scheme://user:password@host`; a `${PASSWORD}` placeholder isn't one,
+    // and neither is a marker an earlier rule left (`[REDACTED:…]`).
+    Rule { name: "url-credentials", pattern: r#"(?P<pre>\b[a-z][a-z0-9+.\-]*://[^\s:/@'"\[\]]+:)[^\s@/'"${}\[\]]{3,}(?P<post>@)"# },
+    // `curl -u user:secret`, `--user=…`, `-uuser:secret` (gotcha 450213).
+    Rule { name: "curl-user-credentials", pattern: r#"(?P<pre>\bcurl\b[^\n]*?\s(?:-u|--user)(?:\s+|=)?['"]?[^\s:'"\[\]]+:)[^\s'"\[\]]{4,}"# },
     // Generic "key/token/secret/password = <long opaque string>" assignment — deliberately
     // broad since specific-vendor patterns above can't cover every custom secret shape.
     Rule {
         name: "generic-credential-assignment",
-        pattern: r#"(?i)(api[_-]?key|secret|token|password|passwd)\s*[:=]\s*['"][A-Za-z0-9_\-/+=]{16,}['"]"#,
+        // `["']?` after the name: JSON writes `"api_key": "…"`, which the
+        // redaction scan of `.context/` found unmatched.
+        pattern: r#"(?i)(api[_-]?key|secret|token|password|passwd)["']?\s*[:=]\s*['"][A-Za-z0-9_\-/+=]{16,}['"]"#,
     },
-    // Same shape as generic-credential-assignment but for *unquoted*
-    // `KEY=value` lines — the format `env`/`printenv` output and shell
-    // debug dumps actually use, which the quoted rule above never matches.
-    // Anchored per-line (`(?m)^...$`) to avoid matching a credential-named
-    // identifier used mid-expression in ordinary code.
+    // *Unquoted* `KEY=value`, as `env`/`printenv` output, `.env` lines and
+    // shell commands write it (gotchas 54063, 657636). Still anchored to
+    // the line start, so a credential-named identifier mid-expression in
+    // code isn't matched: the line may open with `export ` or `env …` and
+    // earlier `NAME=value ` words, and `=` has no spaces around it (shell
+    // syntax; code usually spaces it). The name may be the bare keyword
+    // (`API_KEY`), and other words may follow the value (`API_KEY=… run`).
     Rule {
         name: "unquoted-env-credential-assignment",
-        pattern: r"(?im)^\s*[A-Za-z_][A-Za-z0-9_]*(api[_-]?key|secret|token|password|passwd)[A-Za-z0-9_]*\s*=\s*[A-Za-z0-9_\-/+=]{16,}\s*$",
+        pattern: r"(?im)(?P<pre>^[ \t]*(?:export[ \t]+|env[ \t]+(?:-\S+[ \t]+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+[ \t]+)*[A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd)[A-Za-z0-9_]*=)[A-Za-z0-9_\-/+=.]{16,}(?P<post>[ \t]|$)",
     },
 ];
 
@@ -55,23 +79,51 @@ pub struct RedactionResult {
     pub redacted_count: usize,
 }
 
+/// Runs every rule over `text` in table order. Each match becomes
+/// `[REDACTED:<rule>]`, keeping the rule's `pre`/`post` groups (a group a
+/// rule doesn't define expands to nothing). A rule repeats until the text
+/// stops changing, since a `post` that takes a separator hides the next
+/// match (`A_KEY=… B_TOKEN=…`). A marker never matches again, so where
+/// rules overlap the earlier one wins and the secret counts once.
+fn apply(text: &str) -> (String, Vec<(&'static str, usize)>) {
+    let mut out = text.to_string();
+    let mut hits = Vec::new();
+    for (name, re) in COMPILED.iter() {
+        let marker = format!("${{pre}}[REDACTED:{name}]${{post}}");
+        let mut n = 0;
+        for _ in 0..8 {
+            let found = re.find_iter(&out).count();
+            if found == 0 {
+                break;
+            }
+            n += found;
+            out = re.replace_all(&out, marker.as_str()).into_owned();
+        }
+        if n > 0 {
+            hits.push((*name, n));
+        }
+    }
+    (out, hits)
+}
+
 /// Scans `text` for credential-shaped strings and replaces each match with
 /// `[REDACTED:<rule-name>]`. Never silently drops content without marking it.
 /// Mandatory for anything about to be written into the graph store or a
 /// generated document.
 pub fn redact(text: &str) -> RedactionResult {
-    let mut out = text.to_string();
-    let mut count = 0;
+    let (text, hits) = apply(text);
+    RedactionResult { text, redacted_count: hits.iter().map(|(_, n)| n).sum() }
+}
 
-    for (name, re) in COMPILED.iter() {
-        if re.is_match(&out) {
-            let replaced = re.replace_all(&out, format!("[REDACTED:{name}]"));
-            count += re.find_iter(&out).count();
-            out = replaced.into_owned();
-        }
-    }
+/// How many secrets each rule finds in `text`, without the text: for audits
+/// that must report where credentials are, never what they are.
+pub fn rule_hits(text: &str) -> Vec<(&'static str, usize)> {
+    apply(text).1
+}
 
-    RedactionResult { text: out, redacted_count: count }
+/// Every rule's name, in the order rules run.
+pub fn rule_names() -> impl Iterator<Item = &'static str> {
+    RULES.iter().map(|r| r.name)
 }
 
 /// Filenames that should never even be read into memory for chunking —
@@ -155,6 +207,95 @@ mod tests {
         let r = redact(src);
         assert_eq!(r.redacted_count, 0);
         assert_eq!(r.text, src);
+    }
+
+    /// Each rule against exact inputs and outputs (gotchas 862669, 657636,
+    /// 450213). Fake keys are built at run time, so this file holds no
+    /// literal credential. Every rule needs a positive row here.
+    #[test]
+    fn every_rule_redacts_its_shape_and_keeps_its_context() {
+        let a = |n: usize| "a".repeat(n);
+        let aws = format!("ASIA{}", "B".repeat(16));
+        let anthropic = format!("sk-ant-api03-{}", a(40));
+        let openai = format!("sk-proj-{}", a(40));
+        let stripe = format!("sk_live_{}", a(24));
+        let pat = format!("github_pat_{}", a(30));
+        let gitlab = format!("glpat-{}", a(20));
+        let npm = format!("npm_{}", a(36));
+        let hf = format!("hf_{}", a(34));
+        let bearer = a(40);
+        let rows: Vec<(&str, String, String)> = vec![
+            ("aws-access-key-id", format!("key {aws} here"), "key [REDACTED:aws-access-key-id] here".into()),
+            ("anthropic-api-key", format!("curl -H 'x-api: {anthropic}'"), "curl -H 'x-api: [REDACTED:anthropic-api-key]'".into()),
+            ("openai-api-key", format!("OPENAI={openai} run"), "OPENAI=[REDACTED:openai-api-key] run".into()),
+            ("stripe-key", format!("charge with {stripe}"), "charge with [REDACTED:stripe-key]".into()),
+            ("github-fine-grained-pat", format!("git clone https://{pat}@github.com/o/r"), "git clone https://[REDACTED:github-fine-grained-pat]@github.com/o/r".into()),
+            ("gitlab-token", format!("token {gitlab}"), "token [REDACTED:gitlab-token]".into()),
+            ("npm-token", format!("//registry/:_authToken {npm}"), "//registry/:_authToken [REDACTED:npm-token]".into()),
+            ("huggingface-token", format!("hf login {hf}"), "hf login [REDACTED:huggingface-token]".into()),
+            ("bearer-token", format!("curl -H 'Authorization: Bearer {bearer}' https://x"), "curl -H 'Authorization: Bearer [REDACTED:bearer-token]' https://x".into()),
+            ("basic-auth-header", "Authorization: Basic dXNlcjpwYXNzd29yZA==".into(), "Authorization: Basic [REDACTED:basic-auth-header]".into()),
+            ("basic-auth-header", r#"{"Authorization": "Basic dXNlcjpwYXNzd29yZA=="}"#.into(), r#"{"Authorization": "Basic [REDACTED:basic-auth-header]"}"#.into()),
+            ("api-key-header", r#"{"X-Api-Key": "AbCdEfGhIjKlMnOp/QrStUvWx+YzAb=="}"#.into(), r#"{"X-Api-Key": "[REDACTED:api-key-header]"}"#.into()),
+            ("url-credentials", "postgres://app:hunter2secret@db:5432/x".into(), "postgres://app:[REDACTED:url-credentials]@db:5432/x".into()),
+            ("curl-user-credentials", "curl -u 'deploy:s3cretpass' https://x".into(), "curl -u 'deploy:[REDACTED:curl-user-credentials]' https://x".into()),
+            ("curl-user-credentials", "curl --user=deploy:s3cretpass https://x".into(), "curl --user=deploy:[REDACTED:curl-user-credentials] https://x".into()),
+            ("curl-user-credentials", "curl -udeploy:s3cretpass https://x".into(), "curl -udeploy:[REDACTED:curl-user-credentials] https://x".into()),
+            ("generic-credential-assignment", format!(r#"const password = "{}";"#, a(20)), "const [REDACTED:generic-credential-assignment];".into()),
+            ("generic-credential-assignment", format!(r#"{{"server_url": "https://x", "api_key": "ao_{}"}}"#, a(64)), r#"{"server_url": "https://x", "[REDACTED:generic-credential-assignment]}"#.into()),
+            ("unquoted-env-credential-assignment", format!("API_KEY={} run", a(32)), "API_KEY=[REDACTED:unquoted-env-credential-assignment] run".into()),
+            ("unquoted-env-credential-assignment", format!("export TOKEN={}", a(20)), "export TOKEN=[REDACTED:unquoted-env-credential-assignment]".into()),
+            ("unquoted-env-credential-assignment", format!("PASSWORD={}.x", a(20)), "PASSWORD=[REDACTED:unquoted-env-credential-assignment]".into()),
+        ];
+        for (rule, input, expected) in &rows {
+            let r = redact(input);
+            assert_eq!(&r.text, expected, "{rule}");
+            assert!(r.redacted_count >= 1, "{rule}");
+        }
+        for name in rule_names().filter(|n| !matches!(*n, "github-token" | "slack-token" | "google-api-key" | "private-key-header" | "jwt")) {
+            assert!(rows.iter().any(|(rule, _, _)| *rule == name), "rule {name} has no row in this table");
+        }
+        // Adjacent assignments: both go, counted twice.
+        let r = redact(&format!("env MY_API_KEY={} B_TOKEN={} cmd", a(20), "z".repeat(20)));
+        assert_eq!(r.text, "env MY_API_KEY=[REDACTED:unquoted-env-credential-assignment] B_TOKEN=[REDACTED:unquoted-env-credential-assignment] cmd");
+        assert_eq!(r.redacted_count, 2);
+        // The earlier rule wins and counts once.
+        let r = redact(&format!(r#"api_key = "{anthropic}""#));
+        assert_eq!(r.text, r#"api_key = "[REDACTED:anthropic-api-key]""#);
+        assert_eq!(r.redacted_count, 1);
+        assert_eq!(rule_hits(&format!("{anthropic} {npm}")), vec![("anthropic-api-key", 1), ("npm-token", 1)]);
+        // A marker never matches a later rule: the token in a URL's user
+        // slot stays one marker, not a url-credentials match on the marker.
+        assert_eq!(redact(&format!("https://{pat}@github.com/o/r")).redacted_count, 1);
+    }
+
+    /// Text that only looks close: code identifiers (gotcha 54063),
+    /// placeholders, CSS names, ordinary words, publishable keys.
+    #[test]
+    fn near_misses_are_left_alone() {
+        for text in [
+            "let my_token = fetch_long_identifier_name_here and more",
+            "access_token = fetch_access_token_default",
+            "let api_key = cfg.key;",
+            "token = getToken();",
+            ".btn-sk-primary-button-large { color: red }",
+            "disk-usage-report-for-the-quarter",
+            "Bearer $TOKEN",
+            "Bearer ${TOKEN}",
+            "Authorization: Bearer <token>",
+            "basic configuration of the server",
+            "https://github.com/org/repo",
+            "postgres://app@db/x",
+            "postgres://${USER}:${PASSWORD}@db/x",
+            "git@github.com:org/repo.git",
+            "docker run -u 1000:1000 img",
+            "chown www-data:www-data f",
+        ] {
+            let r = redact(text);
+            assert_eq!((r.text.as_str(), r.redacted_count), (text, 0), "{text}");
+        }
+        let publishable = format!("pk_live_{}", "a".repeat(24));
+        assert_eq!(redact(&publishable).redacted_count, 0, "publishable keys aren't secret");
     }
 
     #[test]

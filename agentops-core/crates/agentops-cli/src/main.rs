@@ -751,6 +751,14 @@ enum Command {
         #[arg(long, value_enum)]
         kind: compress_output::CompressKind,
     },
+    /// Internal audit: where credential-shaped strings sit in files (or
+    /// stdin), one `rule<TAB>path<TAB>line<TAB>count` per hit, by the same
+    /// rules as the redaction gate. Never prints the text it matched.
+    #[command(hide = true)]
+    RedactionScan {
+        /// Files to scan; stdin when none.
+        paths: Vec<PathBuf>,
+    },
     /// One-off: copy one repo's entire local SQLite graph store into a
     /// Postgres-backed `PostgresGraphStore` (e.g. a server-hosted
     /// deployment). Not part of normal operation — `AGENTOPS_DATABASE_URL`
@@ -1287,6 +1295,7 @@ fn main() -> Result<()> {
         }
         Command::HookCapture { event, compress, agent } => hook_capture::run(&event, compress, &agent),
         Command::CompressOutput { kind } => compress_output::run(kind),
+        Command::RedactionScan { paths } => redaction_scan(&paths, &mut std::io::stdout().lock()),
         Command::MigrateGraph { from, to, repo, wipe_target } => migrate_graph(&from, &to, &repo, wipe_target),
     }
 }
@@ -4232,3 +4241,47 @@ mod tests {
     }
 }
 
+/// `agentops redaction-scan`: each credential-shaped hit as
+/// `rule<TAB>path<TAB>line<TAB>count`, through
+/// `agentops_security::rule_hits`, so an audit says where secrets are and
+/// never what they are. A file it can't read prints `path<TAB>unreadable`.
+fn redaction_scan(paths: &[PathBuf], out: &mut impl std::io::Write) -> Result<()> {
+    fn scan(out: &mut impl std::io::Write, label: &str, bytes: &[u8]) -> Result<()> {
+        for (i, line) in String::from_utf8_lossy(bytes).lines().enumerate() {
+            for (rule, n) in agentops_security::rule_hits(line) {
+                writeln!(out, "{rule}\t{label}\t{}\t{n}", i + 1)?;
+            }
+        }
+        Ok(())
+    }
+    if paths.is_empty() {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)?;
+        return scan(out, "-", &bytes);
+    }
+    for path in paths {
+        match std::fs::read(path) {
+            Ok(bytes) => scan(out, &path.display().to_string(), &bytes)?,
+            Err(_) => writeln!(out, "{}\tunreadable", path.display())?,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod redaction_scan_tests {
+    /// The scan names the rule, file, line and count, and never the key.
+    #[test]
+    fn a_scan_reports_where_a_key_is_and_never_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = format!("sk-ant-api03-{}", "a".repeat(40));
+        let file = dir.path().join("log.txt");
+        std::fs::write(&file, format!("fine\ncurl -H 'x: {key}' https://x\n")).unwrap();
+        let missing = dir.path().join("missing.txt");
+        let mut out = Vec::new();
+        super::redaction_scan(&[file.clone(), missing.clone()], &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out, format!("anthropic-api-key\t{}\t2\t1\n{}\tunreadable\n", file.display(), missing.display()));
+        assert!(!out.contains(&key));
+    }
+}

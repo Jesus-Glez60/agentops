@@ -204,7 +204,16 @@ Credentials are encrypted, not hashed, because AgentOps must send the plaintext 
 
 ### Redaction
 
-Repo content passes `agentops_security::redact` before it is stored or shown. Credential-shaped strings become `[REDACTED:<rule>]` markers. The scanner also skips secret-bearing files entirely (`is_secret_bearing_filename`). An unquoted `KEY=value` once slipped past the generic rule (gotcha 54063). `wrap_repo_content` frames untrusted repo text before it reaches a prompt.
+Repo content passes `agentops_security::redact` before it is stored or shown. Credential-shaped strings become `[REDACTED:<rule>]` markers. The scanner also skips secret-bearing files entirely (`is_secret_bearing_filename`). An unquoted `KEY=value` once slipped past the generic rule (gotcha 54063). The rules cover:
+- vendor keys by prefix: AWS `AKIA`/`ASIA`, GitHub `gh*_` and `github_pat_`, Slack, Google, Anthropic `sk-ant-`, OpenAI `sk-`, Stripe `sk_`/`rk_`, GitLab `glpat-`, npm, Hugging Face;
+- private-key headers and JWTs;
+- `Authorization: Bearer`/`Basic` and API-key headers (quoted JSON keys included);
+- `scheme://user:password@` URLs and `curl -u user:password`;
+- quoted credential assignments, and unquoted `KEY=value` at the start of a line (after `export`/`env` or other assignments; the bare keyword counts).
+
+Headers, flags and names stay readable (`Bearer [REDACTED:bearer-token]`), and rules repeat until stable, so adjacent secrets don't hide each other.
+
+Known gaps: a raw `@` inside a URL password, URL passwords under 3 characters, placeholder prose (`api-key: your-api-key-here`), and shell assignments written with spaces around `=`. `wrap_repo_content` frames untrusted repo text before it reaches a prompt.
 
 ## Repository access
 
