@@ -175,6 +175,17 @@ pub(crate) fn default_on(root: &Path, fresh: bool, agents: &[String], with_hooks
     Ok(())
 }
 
+/// `agentops gate explain`: prints how the gate judges `command`, against
+/// `session`'s accepted plan when given.
+pub(crate) fn explain(root: &Path, command: &str, session: Option<&str>) -> Result<()> {
+    let plan = match session {
+        Some(s) => read_plan(root, s)?,
+        None => None,
+    };
+    print!("{}", agentops_mcp::gate::explain(command, plan.as_ref().map(|p| &p.scope)));
+    Ok(())
+}
+
 /// `agentops gate on|off`: switches the gate here and records who did it.
 /// `off` always has a reason: clap requires `--reason` for it.
 pub(crate) fn set(root: &Path, enabled: bool, reason: String) -> Result<()> {

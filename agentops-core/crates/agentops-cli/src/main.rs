@@ -979,6 +979,16 @@ enum GateAction {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// Shows how the gate judges a Bash command: the commands it runs,
+    /// where they write, the tier, and the answer. Changes nothing.
+    Explain {
+        command: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        /// Judge it against this session's accepted plan.
+        #[arg(long)]
+        session: Option<String>,
+    },
     /// Turns the gate off in this checkout. Recorded with who and why.
     Off {
         #[arg(long, default_value = ".")]
@@ -1240,6 +1250,7 @@ fn main() -> Result<()> {
         Command::Gate { action } => match action {
             GateAction::On { path, reason } => gate_cmd::set(&path, true, reason.unwrap_or_else(|| "turned on".into())),
             GateAction::Off { path, reason } => gate_cmd::set(&path, false, reason),
+            GateAction::Explain { command, path, session } => gate_cmd::explain(&path, &command, session.as_deref()),
         },
         Command::Snippet { action } => match action {
             SnippetAction::Install { name, path, yes } => snippet_cmd::install(&path, &name, yes),

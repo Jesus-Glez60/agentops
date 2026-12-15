@@ -15,6 +15,8 @@ serde.workspace = true
 serde_json.workspace = true
 agentops-graph = { path = "../agentops-graph" }
 agentops-scanner = { path = "../agentops-scanner" }
+tree-sitter.workspace = true
+tree-sitter-bash.workspace = true
 agentops-docgen = { path = "../agentops-docgen" }
 agentops-notes = { path = "../agentops-notes" }
 agentops-agents-md = { path = "../agentops-agents-md" }

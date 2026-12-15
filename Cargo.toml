@@ -76,6 +76,10 @@ tree-sitter = "0.26"
 # `dynamic-loading`, which the *loading* step needs regardless of where the .dylib came
 # from.
 tree-sitter-language-pack = { version = "1", default-features = false, features = ["dynamic-loading"] }
+# The approval gate's shell parser (ADR 0059): compiled into the binary at
+# build time, so a gate that runs on every tool call never loads a grammar
+# at runtime (unlike the language pack above, which loads from OUT_DIR).
+tree-sitter-bash = "0.25.1"
 clap = { version = "4", features = ["derive"] }
 dialoguer = "0.11"
 indicatif = "0.17"

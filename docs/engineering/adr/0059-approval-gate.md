@@ -31,6 +31,24 @@ Accepted, 2026-12-14. It supersedes part of [ADR 0049](0049-hooks-may-block-two-
 - MCP tool names with a second action (`list_and_close`, `read_then_reset`) are never reads.
 - `SendMessage` stays tier 0 as an accepted risk (gotcha 811280): it acts outward, but blocking it would break agent coordination. A guest connect never turns the gate on, by design: guest repos get no prompt pack, so nothing tells their agents about `## Scope`.
 
+**Amended 2026-12-15: Bash commands are judged from a syntax tree.** The hand-written splitting and scanning (`command_segments`, quote neutralising, redirect scans) caused every bypass found after shipping: `find -fprint`, a lone `&`, `<(…)`, an escaped `\$`, `cmd: python` covering `-c`, and `git -C` read as `-c`. `gate/shell.rs` now parses each command with `tree-sitter-bash`, compiled into the binary (no runtime grammar loading; about 11 µs per command), and the gate judges:
+
+- **every command the shell runs**, anywhere: substitutions, subshells, control flow, function bodies, and the strings given to `eval` or `sh -c`;
+- **names and arguments decoded**, with quotes removed and escapes resolved (`\rm`, `"r""m"`, `$'\x72m'`, zsh `=rm`);
+- **wrappers unwrapped**: `command`, `builtin`, `exec`, `env`, `nohup`, `time`, `timeout`, `sudo`, `nice`, `xargs`, `parallel`. `find -exec` and `-ok` add the command they run;
+- **writing redirects**: `>`, `>>`, `&>`, `>|`, `>&file`. `2>&1`, `>&-` and `/dev/null` don't count.
+
+Security checks compare lowercased values, because the file system ignores case, so `.ENV` and `.Context/` are caught. git's `-c` is told from `-C` on the words as typed. A command the grammar can't parse (an `ERROR` or `MISSING` node, including `<>`) is unknown and counts as a change.
+
+**A change** (denied with no plan) now also covers:
+- programs that write files (`cp`, `mv`, `rm`, `touch`, `mkdir`, `ln`, `install`, `truncate`, `patch`, `tee`, `sed -i`, `perl -i`, `dd of=`);
+- remote execution (`ssh host '…'`);
+- `eval`, `source`, brace-expanded and dynamic program names;
+- `find -exec`/`-ok`/`-delete`/`-fprint`;
+- an interpreter fed by a heredoc.
+
+A replay of one long session's 299 Bash commands through the old and new parsers found no relaxation except multi-line `git commit -m` going from deny to ask. That deny was an artifact (any newline counted as a write), and a commit with no plan asks under the checkpoint table. `agentops gate explain '<cmd>'` prints how a command is judged.
+
 ## Context
 
 The requirement draws on a 1979 IBM training slide: a computer can never be held accountable, so it must never make a management decision. Here, that means an agent may investigate freely, but it may change things only inside the scope of a plan a person approved, and that approval is on record.

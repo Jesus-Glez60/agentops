@@ -13,7 +13,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use agentops_retrieval::work_recall::{command_segments, is_verify_command};
+use agentops_retrieval::work_recall::is_verify_command;
+
+pub mod shell;
 
 /// A tool call's risk tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -79,8 +81,6 @@ const GATE_DIRS: &[&str] = &[".context", ".claude"];
 const FIND_READ_FLAGS: &[&str] = &["-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth", "-newer", "-size", "-print", "-print0", "-not", "-o", "-a", "-and", "-or"];
 /// How every deny ends: the human's way out.
 pub const OFF_HINT: &str = " Or ask the human to run `agentops gate off --reason <why>`.";
-/// Redirections that write nowhere.
-const HARMLESS_REDIRECTS: &[&str] = &["2>&1", "1>&2", ">&2", "&>/dev/null", "2>/dev/null", ">/dev/null"];
 
 /// Whether `plan` has a heading that is exactly "Scope" once its `#`s are
 /// stripped ("Out of scope" isn't one), outside fenced code.
@@ -279,82 +279,38 @@ fn classify_edit(edit_path: Option<&str>) -> Tier {
     Tier::ScopedWrite
 }
 
-/// `command` with the shell's separators and redirects made inert where
-/// they're quoted or escaped: inside `'…'`, `$'…'` or `"…"`, and after a
-/// backslash, `|`, `&`, `;`, `<` and `>` become spaces. So `grep "a\|b"`
-/// is one command and `grep '->'` writes nothing. Everything else is kept,
-/// byte for byte, so a quoted secret file name still counts.
-fn neutralize_quoted(command: &str) -> String {
-    let mut out = String::with_capacity(command.len());
-    let mut chars = command.chars().peekable();
-    // `None` outside quotes, else the closing quote.
-    let mut quote: Option<char> = None;
-    let mut escapes = false;
-    // The last character came from a backslash escape outside quotes: an
-    // escaped `$` doesn't open a `$'…'` quote.
-    let mut escaped = false;
-    let inert = |c: char| if matches!(c, '|' | '&' | ';' | '<' | '>') { ' ' } else { c };
-    while let Some(c) = chars.next() {
-        let was_escaped = std::mem::take(&mut escaped);
-        match quote {
-            Some(q) if c == q => {
-                quote = None;
-                out.push(c);
-            }
-            Some(_) if c == '\\' && escapes => {
-                out.push(c);
-                if let Some(next) = chars.next() {
-                    out.push(inert(next));
-                }
-            }
-            Some(_) => out.push(inert(c)),
-            None if c == '\\' => {
-                out.push(c);
-                if let Some(next) = chars.next() {
-                    out.push(inert(next));
-                    escaped = true;
-                    continue;
-                }
-            }
-            None if c == '\'' || c == '"' => {
-                escapes = c == '"' || (out.ends_with('$') && !was_escaped);
-                quote = Some(c);
-                out.push(c);
-            }
-            None => out.push(c),
-        }
-    }
-    out
-}
-
-/// Whether `command` can write somewhere through the shell itself: a
-/// redirection, heredoc, substitution, `tee`, a second line, or an output
-/// flag. Substitution, heredocs and new lines are looked for in the raw
-/// text, quotes or not (`"$(curl …)"` still runs); redirects only outside
-/// quotes.
-fn shell_writes(command: &str) -> bool {
-    if command.contains("<<") || command.contains('`') || command.contains("$(") || command.contains("<(") || command.contains(">(") || command.contains('\n') {
-        return true;
-    }
-    let mut stripped = neutralize_quoted(command);
-    for harmless in HARMLESS_REDIRECTS {
-        stripped = stripped.replace(harmless, " ");
-    }
-    stripped.contains('>') || stripped.split_whitespace().any(|w| w == "tee" || w.starts_with("--output") || w == "--pre" || w.starts_with("--pre="))
-}
-
 /// Interpreters that run code given on their command line.
 const INLINE_CODE: &[(&str, &str)] = &[("python", "-c"), ("python3", "-c"), ("node", "-e"), ("perl", "-e"), ("ruby", "-e"), ("sh", "-c"), ("bash", "-c"), ("zsh", "-c"), ("dash", "-c"), ("nu", "-c"), ("fish", "-c"), ("deno", "eval")];
 
-/// Whether a Bash `command` can change things by itself: a shell write, or
-/// an interpreter running inline code. With no plan these are denied like
-/// an edit, so plan-first can't be dodged through the shell.
-pub fn command_changes(command: &str) -> bool {
-    shell_writes(command) || command_segments(&segmentable(command)).any(|w| inline_code(&w).is_some())
+/// A command's words as `classify_segment` reads them, name first,
+/// lowercased: the file system ignores case, so `.ENV` is `.env`.
+fn words(cmd: &shell::Cmd) -> Vec<String> {
+    std::iter::once(&cmd.name).chain(cmd.args.iter()).map(|w| w.to_lowercase()).collect()
 }
 
-/// The inline-code flag (`-c`, `-e`, `eval`) when the segment's words run
-/// an interpreter on code given right there; `python3.12` is `python3`.
+/// git's `-c` (run with a config value), told from `-C` (in a directory)
+/// in the words as typed.
+fn git_config(cmd: &shell::Cmd) -> bool {
+    cmd.args.iter().any(|a| a == "-c" || a.starts_with("--config-env"))
+}
+
+/// Programs whose job is to write or remove files.
+const FILE_WRITERS: &[&str] = &["tee", "cp", "mv", "rm", "rmdir", "touch", "mkdir", "ln", "install", "truncate", "patch", "shred", "unlink"];
+
+/// A program's own way of writing a file: a file writer, `sed -i`,
+/// `perl -i`, `dd of=`, or an output flag. The replay of this repo's
+/// commands found `sed -i` asking where the hand parser had denied it.
+fn arg_writes(w: &[String]) -> bool {
+    let program = w.first().map(|p| p.rsplit('/').next().unwrap_or(p)).unwrap_or("");
+    let in_place = |a: &String| a == "--in-place" || a.starts_with("--in-place=") || (a.starts_with('-') && !a.starts_with("--") && a.contains('i'));
+    FILE_WRITERS.contains(&program)
+        || (matches!(program, "sed" | "perl") && w.iter().skip(1).any(in_place))
+        || (program == "dd" && w.iter().any(|a| a.starts_with("of=")))
+        || w.iter().skip(1).any(|a| a.starts_with("--output") || a == "--pre" || a.starts_with("--pre="))
+}
+
+/// The inline-code flag (`-c`, `-e`, `eval`) when the words run an
+/// interpreter on code given right there; `python3.12` is `python3`.
 fn inline_code(w: &[String]) -> Option<&'static str> {
     let program = w.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_default();
     let base = program.split(|c: char| c.is_ascii_digit() || c == '.').next().unwrap_or(&program).to_string();
@@ -364,21 +320,30 @@ fn inline_code(w: &[String]) -> Option<&'static str> {
         .map(|(_, flag)| *flag)
 }
 
-/// `command` ready to split into commands: quoted text made inert, and a
-/// lone `&` (run in the background, then go on) made a separator, as the
-/// shell treats it. `&&`, `2>&1` and `&>` are kept.
-fn segmentable(command: &str) -> String {
-    let n = neutralize_quoted(command);
-    let chars: Vec<char> = n.chars().collect();
-    chars
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| {
-            let prev = i.checked_sub(1).map(|j| chars[j]);
-            let next = chars.get(i + 1).copied();
-            if c == '&' && prev != Some('&') && next != Some('&') && prev != Some('>') && next != Some('>') { ';' } else { c }
-        })
-        .collect()
+/// Whether one command runs code the gate can't read ahead: inline code,
+/// an interpreter fed by a heredoc, `eval`/`source`, `find -exec`, or a
+/// program name only known when it runs.
+fn runs_code(cmd: &shell::Cmd) -> bool {
+    let w = words(cmd);
+    let program = w[0].rsplit('/').next().unwrap_or(&w[0]).to_string();
+    let interpreter = INLINE_CODE.iter().any(|(p, _)| program == *p || program.starts_with(p));
+    cmd.dynamic_name
+        || inline_code(&w).is_some()
+        || (cmd.stdin_fed && interpreter)
+        || matches!(program.as_str(), "eval" | "source" | ".")
+        // `ssh host '…'` runs its text on another machine.
+        || program == "ssh"
+        || (program == "find" && w.iter().any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fls") || a.starts_with("-fprint")))
+}
+
+/// Whether a Bash `command` can change things by itself: a redirect that
+/// writes, a program that writes through its options, code the gate can't
+/// read ahead (`runs_code`), a substitution, or a command that can't be
+/// parsed. With no plan these are denied like an edit, so plan-first can't
+/// be dodged through the shell.
+pub fn command_changes(command: &str) -> bool {
+    let shape = shell::shape(command);
+    shape.unparsed || !shape.writes.is_empty() || shape.substitution || shape.heredoc || shape.commands.iter().any(|c| runs_code(c) || arg_writes(&words(c)))
 }
 
 fn classify_command(command: &str, scope: Option<&Scope>) -> Tier {
@@ -386,20 +351,27 @@ fn classify_command(command: &str, scope: Option<&Scope>) -> Tier {
         return Tier::Elevated;
     }
     let lower = command.to_lowercase();
-    let writes = shell_writes(command);
     if ["drop table", "drop database", "drop schema", "truncate table"].iter().any(|s| lower.contains(s)) {
         return Tier::Irreversible;
     }
-    // Words reach `classify_segment` lowercased, so git's `-c` (run with a
-    // config value) is told from `-C` (in a directory) here, in the raw text.
-    let git_config = command.split_whitespace().any(|w| w == "-c" || w.starts_with("--config-env"));
-    let tier = command_segments(&segmentable(command)).map(|w| classify_segment(&w, scope, git_config)).max().unwrap_or(Tier::Read);
+    // The tree, not the text (ADR 0059): every command the shell would run,
+    // its quotes and escapes resolved and its wrappers unwrapped.
+    let shape = shell::shape(command);
+    let tier = shape.commands.iter().map(|c| classify_segment(&words(c), scope, git_config(c))).max().unwrap_or(Tier::Read);
+    // Inline code with its flag is left to `classify_segment`, where a
+    // `cmd:` line that names the flag (`- cmd: python -c`) can cover it.
+    let writes = shape.unparsed
+        || !shape.writes.is_empty()
+        || shape.substitution
+        || shape.heredoc
+        || shape.commands.iter().any(|c| arg_writes(&words(c)) || (runs_code(c) && inline_code(&words(c)).is_none()));
     let tier = if writes { tier.max(Tier::Elevated) } else { tier };
-    // The gate's own files, by any route but plain reading: `rm`, `cp`,
-    // `python -c`, `sed -i` and a redirect alike, even under a `cmd:` line;
-    // `.con""text` is still `.context` to the shell.
+    // The gate's own files, by any route but plain reading: a write target,
+    // an argument, or anywhere in the command (`cd .context && rm …`), even
+    // under a `cmd:` line; `.con""text` is still `.context` to the shell.
     let dequoted: String = lower.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect();
-    if tier > Tier::Read && GATE_DIRS.iter().any(|d| dequoted.contains(d)) {
+    let touches_gate = GATE_DIRS.iter().any(|d| dequoted.contains(d) || shape.writes.iter().chain(shape.commands.iter().flat_map(|c| c.args.iter())).any(|w| w.to_lowercase().contains(d)));
+    if tier > Tier::Read && touches_gate {
         return Tier::Irreversible;
     }
     tier
@@ -431,7 +403,7 @@ fn classify_segment(w: &[String], scope: Option<&Scope>, git_config: bool) -> Ti
         "rm" => args.iter().any(|a| a.starts_with("--recursive") || (a.starts_with('-') && !a.starts_with("--") && a.contains(['r', 'R']))),
         "git" => matches!(sub, "push" | "rebase" | "clean") || (sub == "reset" && args.contains(&"--hard")),
         // `hook-capture` fed a made-up payload could forge an approval.
-        "agentops" => matches!(sub, "gate" | "connect" | "disconnect" | "hook-capture"),
+        "agentops" => (sub == "gate" && positional.get(1) != Some(&"explain")) || matches!(sub, "connect" | "disconnect" | "hook-capture"),
         "kubectl" | "helm" => matches!(sub, "apply" | "delete" | "install" | "upgrade" | "uninstall" | "rollout"),
         "terraform" | "tofu" => matches!(sub, "apply" | "destroy"),
         "fly" | "flyctl" | "netlify" | "render" | "railway" => sub == "deploy",
@@ -445,7 +417,7 @@ fn classify_segment(w: &[String], scope: Option<&Scope>, git_config: bool) -> Ti
         // `-c core.fsmonitor=<cmd>` and the like make git run a command.
         "git" => matches!(sub, "status" | "log" | "diff" | "show" | "blame" | "rev-parse" | "ls-files") && !git_config,
         // Gotcha 822675: read-only agentops calls asked.
-        "agentops" => matches!(sub, "doctor" | "status") || (sub.is_empty() && args.iter().all(|a| matches!(*a, "--version" | "-v" | "--help" | "-h"))),
+        "agentops" => matches!(sub, "doctor" | "status") || (sub == "gate" && positional.get(1) == Some(&"explain")) || (sub.is_empty() && args.iter().all(|a| matches!(*a, "--version" | "-v" | "--help" | "-h"))),
         "sort" => !args.iter().any(|a| *a == "-o" || a.starts_with("--output") || (a.starts_with('-') && !a.starts_with("--") && a.contains('o'))),
         "find" => args.iter().filter(|a| a.starts_with('-')).all(|a| FIND_READ_FLAGS.contains(a)),
         "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "rg" | "grep" | "pwd" | "echo" | "which" | "cut" | "jq" | "diff" | "tr" | "stat" => true,
@@ -455,7 +427,10 @@ fn classify_segment(w: &[String], scope: Option<&Scope>, git_config: bool) -> Ti
         return Tier::Read;
     }
     let joined = w.join(" ");
-    let checks = is_verify_command(&joined)
+    // The parsed words, minus any that hold separator characters as text,
+    // so a quoted `;` can't make a check out of an echo.
+    let plain: Vec<&str> = w.iter().map(String::as_str).filter(|a| !a.contains([';', '|', '&'])).collect();
+    let checks = is_verify_command(&plain.join(" "))
         || (program == "cargo" && matches!(sub, "fmt" | "clippy"))
         || (program == "git" && matches!(sub, "add" | "commit"));
     // A `cmd:` line covers inline code (`python -c …`) only when it names the
@@ -490,11 +465,20 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
     };
     // What stopped it, and the Scope line that would let it through.
     let (trigger, line) = match command {
-        Some(c) if shell_writes(c) => ("it writes through the shell (a redirect, tee or substitution)".to_string(), None),
         Some(c) => {
-            // The first two words as typed, so the suggested line is a grant.
-            let words: Vec<&str> = c.split_whitespace().take(2).collect();
-            (format!("`{}` isn't known to be read-only", words.join(" ")), Some(format!("\"- cmd: {}\"", words.join(" "))))
+            let shape = shell::shape(c);
+            if shape.unparsed {
+                ("it couldn't be parsed, so it can't be listed in Scope".to_string(), None)
+            } else if let Some(target) = shape.writes.first() {
+                (format!("it writes to `{target}`"), None)
+            } else if shape.substitution || shape.heredoc || shape.commands.iter().any(runs_code) {
+                ("it runs code the gate can't read ahead (a substitution, eval or inline code)".to_string(), None)
+            } else {
+                let unknown = shape.commands.iter().find(|cmd| classify_segment(&words(cmd), plan, git_config(cmd)) > Tier::Read).map_or("", |cmd| cmd.name.as_str()).to_string();
+                // The first two words as typed, so the suggested line is a grant.
+                let first: Vec<&str> = c.split_whitespace().take(2).collect();
+                (format!("`{unknown}` isn't known to be read-only"), Some(format!("\"- cmd: {}\"", first.join(" "))))
+            }
         }
         None if edit => ("it changes a file".to_string(), edit_path.map(|p| format!("\"- {p}\""))),
         None => (
@@ -527,6 +511,46 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
         (Tier::ScopedWrite, Some(_)) => Decision::Allow,
         (Tier::Elevated, Some(_)) => checkpoint(),
     }
+}
+
+/// How the gate judges a Bash `command` under `plan`, for
+/// `agentops gate explain`: the commands it found, where they write, the
+/// tier, and the answer a main session would get.
+pub fn explain(command: &str, plan: Option<&Scope>) -> String {
+    let shape = shell::shape(command);
+    let mut out = String::new();
+    for cmd in &shape.commands {
+        let tier = classify_segment(&words(cmd), plan, git_config(cmd));
+        let mut notes = Vec::new();
+        if cmd.dynamic_name {
+            notes.push("name known only when it runs");
+        }
+        if runs_code(cmd) {
+            notes.push("runs code the gate can't read ahead");
+        }
+        let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
+        out.push_str(&format!("command: {} {}  -> {tier:?}{notes}\n", cmd.name, cmd.args.join(" ")));
+    }
+    for target in &shape.writes {
+        out.push_str(&format!("writes: {target}\n"));
+    }
+    if shape.substitution {
+        out.push_str("substitution: yes\n");
+    }
+    if shape.heredoc {
+        out.push_str("heredoc: yes\n");
+    }
+    if shape.unparsed {
+        out.push_str("parse: FAILED (treated as unknown and changing)\n");
+    }
+    out.push_str(&format!("tier: {:?}\nchange: {}\n", classify_command(command, plan), command_changes(command)));
+    let answer = match decide("Bash", &serde_json::json!({ "command": command }), None, plan, None, false) {
+        Decision::Allow => "allow".to_string(),
+        Decision::Ask(r) => format!("ask: {r}"),
+        Decision::Deny(r) => format!("deny: {r}"),
+    };
+    out.push_str(&format!("{} plan: {answer}\n", if plan.is_some() { "with this session's" } else { "with no" }));
+    out
 }
 
 #[cfg(test)]
@@ -614,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_writes_never_pass_as_reads() {
+    fn writes_never_pass_as_reads() {
         assert_eq!(bash("cat a > b", None), Tier::Elevated);
         assert_eq!(bash("cat <<EOF\nx\nEOF", None), Tier::Elevated);
         assert_eq!(bash("echo $(rm x)", None), Tier::Elevated);
@@ -715,7 +739,7 @@ mod tests {
         assert!(deny(&run("bash -lc 'touch x'", None, false), "no plan is accepted"));
         // no plan + check or other tier 2: asks
         assert!(ask(run("cargo test", None, false)));
-        assert!(matches!(run("python gen.py", None, false), Decision::Ask(r) if r.contains("`python gen.py` isn't known to be read-only") && r.contains("have a plan accepted whose Scope has \"- cmd: python gen.py\"")));
+        assert!(matches!(run("python gen.py", None, false), Decision::Ask(r) if r.contains("`python` isn't known to be read-only") && r.contains("have a plan accepted whose Scope has \"- cmd: python gen.py\"")));
         assert!(matches!(run("find /Users/u -newerXY x", Some(&s), false), Decision::Ask(r) if r.contains("\"- cmd: find /Users/u\"")), "the suggested line keeps its case");
         // plan + covered: allowed
         assert_eq!(edit("src/a.rs", Some(&s), false), Decision::Allow);
@@ -730,8 +754,82 @@ mod tests {
         assert_eq!(edit("/Users/u/notes.md", Some(&notes), false), Decision::Allow);
         assert!(matches!(edit("/Users/u/.claude/settings.json", Some(&claude), false), Decision::Ask(r) if r.contains("irreversible")));
         // plan + tier 2 not covered: asks, naming the trigger
-        assert!(matches!(run("curl -X POST https://x", Some(&s), false), Decision::Ask(r) if r.contains("`curl -X` isn't known to be read-only")));
-        assert!(matches!(run("ls > out.txt", Some(&s), false), Decision::Ask(r) if r.contains("writes through the shell")));
+        assert!(matches!(run("curl -X POST https://x", Some(&s), false), Decision::Ask(r) if r.contains("`curl` isn't known to be read-only") && r.contains("\"- cmd: curl -X\"")));
+        assert!(matches!(run("ls > out.txt", Some(&s), false), Decision::Ask(r) if r.contains("it writes to `out.txt`")));
+    }
+
+    /// The tree-sitter parser swap (ADR 0059): every past bypass, case on a
+    /// case-insensitive file system, wrappers, decoding, evaluated strings,
+    /// control flow, and what can't be parsed.
+    #[test]
+    fn the_parsed_shape_is_judged_not_the_text() {
+        let rm = scope("- cmd: rm");
+        let cp = scope("- cmd: cp");
+        let cases: &[(&str, Option<&Scope>, Tier, bool)] = &[
+            // (command, plan, tier, counts as a change)
+            ("ls & rm -rf src", None, Tier::Irreversible, true),
+            ("cat <(curl -X POST x)", None, Tier::Elevated, true),
+            ("echo \\$'a\\' ; curl -X POST https://x ; echo 'x'", None, Tier::Elevated, false),
+            ("find src -name x -fprint out", None, Tier::Elevated, true),
+            ("git -C /Users/u/repo diff a..b --stat", None, Tier::Read, false),
+            ("cat .ENV", None, Tier::Irreversible, false),
+            ("cp x .Context/agentops-gate.json", Some(&cp), Tier::Irreversible, true),
+            ("cp x .CONTEXT/agentops-gate.json", Some(&cp), Tier::Irreversible, true),
+            ("cd .context && rm agentops-gate.json", Some(&rm), Tier::Irreversible, true),
+            ("xargs rm -rf", None, Tier::Irreversible, true),
+            ("env A=1 rm -rf x", None, Tier::Irreversible, true),
+            ("sudo -u root rm -rf x", None, Tier::Irreversible, true),
+            ("timeout 5 rm -rf x", None, Tier::Irreversible, true),
+            ("command rm -rf x", None, Tier::Irreversible, true),
+            ("\\rm -rf x", None, Tier::Irreversible, true),
+            ("\"r\"\"m\" -rf x", None, Tier::Irreversible, true),
+            ("$'\\x72m' -rf x", None, Tier::Irreversible, true),
+            ("=rm -rf x", None, Tier::Irreversible, true),
+            ("{rm,-rf,x}", None, Tier::Elevated, true), // brace expansion: the name is only known when it runs
+            ("find . -exec rm -rf {} +", None, Tier::Irreversible, true),
+            ("find . -name x -exec rm {} \\;", None, Tier::Elevated, true),
+            ("eval 'rm -rf x'", None, Tier::Irreversible, true),
+            ("bash -c \"rm -rf x\"", None, Tier::Irreversible, true),
+            ("source ./setup.sh", None, Tier::Elevated, true),
+            ("$CMD x", None, Tier::Elevated, true),
+            ("python <<EOF\nprint(1)\nEOF", None, Tier::Elevated, true),
+            ("ls >&f", None, Tier::Elevated, true),
+            ("exec 3>f", None, Tier::Elevated, true),
+            ("f(){ rm -rf x; }; f", None, Tier::Irreversible, true),
+            ("(cd x && rm -rf y)", None, Tier::Irreversible, true),
+            ("if true; then rm -rf x; fi", None, Tier::Irreversible, true),
+            ("for f in a b; do rm -rf $f; done", None, Tier::Irreversible, true),
+            ("x=$(curl -X POST y)", None, Tier::Elevated, true),
+            ("echo 'unbalanced", None, Tier::Elevated, true),
+            ("git commit -m \"$(cat <<'EOF'\nSubject\nEOF\n)\"", None, Tier::Elevated, true),
+            // The replay of this session's commands: writes the hand parser
+            // only denied by accident, and remote execution.
+            ("sed -i '' 's/a/b/' f.rs", None, Tier::Elevated, true),
+            ("sed -n '1,5p' f.rs", None, Tier::Elevated, false),
+            ("cp a b", None, Tier::Elevated, true),
+            ("dd if=a of=b", None, Tier::Elevated, true),
+            ("ssh host 'ls -t ~/x | head -3; f=$(ls -td ~/x/*)'", None, Tier::Elevated, true),
+        ];
+        for (command, plan, tier, changes) in cases {
+            assert_eq!(bash(command, *plan), *tier, "{command}");
+            assert_eq!(command_changes(command), *changes, "{command}: counts as a change");
+        }
+        assert!(!shell::shape("git commit -m \"$(cat <<'EOF'\nSubject\nEOF\n)\"").unparsed, "the repo's commit pattern parses");
+    }
+
+    /// The parser swap's behaviour by session state (plan: "Behaviour by
+    /// session state"): two tightenings, no relaxations.
+    #[test]
+    fn behaviour_by_session_state() {
+        let s = scope("- src/a.rs");
+        let run = |c: &str, plan, sub| decide("Bash", &json!({ "command": c }), None, plan, None, sub);
+        for command in ["python <<EOF\nprint(1)\nEOF", "$CMD x", "eval 'rm x'", "find . -exec rm {} \\;", "echo 'unbalanced"] {
+            assert!(matches!(run(command, None, false), Decision::Deny(r) if r.contains("no plan is accepted")), "{command}: no plan");
+            assert!(matches!(run(command, Some(&s), false), Decision::Ask(_)), "{command}: plan");
+            assert!(matches!(run(command, Some(&s), true), Decision::Deny(r) if r.contains("A subagent can't")), "{command}: subagent");
+        }
+        assert!(matches!(run("echo 'unbalanced", Some(&s), false), Decision::Ask(r) if r.contains("couldn't be parsed") && !r.contains("- cmd:")), "no suggestion for an unparsed command");
+        assert!(matches!(run("xargs rm -rf", Some(&s), false), Decision::Ask(r) if r.contains("irreversible")));
     }
 
     /// Wrap review: reads the gate refused, and what must stay gated.
@@ -763,6 +861,8 @@ mod tests {
         assert_eq!(bash("echo \\$'a\\' ; curl -X POST https://x ; echo 'x'", None), Tier::Elevated, "an escaped $ opens no $'..' quote");
         assert_eq!(bash("cp /tmp/x .con\"\"text/agentops-gate.json", Some(&scope("- cmd: cp"))), Tier::Irreversible, ".con\"\"text is .context");
         assert_eq!(bash("agentops gate off --reason x", None), Tier::Irreversible);
+        assert_eq!(bash("agentops gate explain 'rm -rf x'", None), Tier::Read, "explaining reads nothing");
+        assert!(explain("ls & rm -rf src", None).contains("command: rm -rf src  -> Irreversible"));
         assert_eq!(bash("git diff --pre=x", None), Tier::Elevated);
         assert_eq!(bash("cat \".env\"", None), Tier::Irreversible, "a quoted secret file still counts");
         assert!(command_changes("echo x > f") && command_changes("python3 -c 'x'") && command_changes("node -e 1") && !command_changes("python gen.py") && !command_changes("grep '>' f"));
