@@ -69,13 +69,11 @@ const READ_TOOLS: &[&str] = &[
 const READ_VERBS: &[&str] = &["read", "get", "list", "search", "find", "guide", "describe", "view"];
 const WRITE_WORDS: &[&str] = &[
     "create", "update", "delete", "write", "put", "post", "set", "store", "save", "upsert", "insert", "remove", "drop", "purge", "send", "add", "patch", "run", "exec", "execute", "deploy", "publish", "archive", "apply", "edit",
-    "move", "rename", "upload",
+    "move", "rename", "upload", "replace", "reset", "close", "merge", "commit", "push", "submit", "revoke", "kill", "cancel", "approve", "assign", "transfer", "invite", "grant",
+    "restore", "clear", "enable", "disable", "start", "stop", "trigger", "import", "sync", "mark", "resolve",
 ];
 /// The gate's own state and Claude Code's settings, relative to the repo.
 const GATE_DIRS: &[&str] = &[".context", ".claude"];
-/// Where Claude Code writes its own plan files and session scratch: outside
-/// the repo, and written in plan mode, before any approval.
-const SESSION_DIRS: &[&str] = &["/.claude/plans/", "/tmp/claude-", "/private/tmp/claude-"];
 /// `find` flags that only select or print. Any other flag (`-fprint`,
 /// `-exec`, `-delete`, `-ok`, ...) can write or run something.
 const FIND_READ_FLAGS: &[&str] = &["-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth", "-newer", "-size", "-print", "-print0", "-not", "-o", "-a", "-and", "-or"];
@@ -199,6 +197,10 @@ fn mcp_parts<'a>(tool_name: &'a str, mcp_server: Option<&str>) -> Option<(&'a st
 /// An MCP tool whose name says it only reads (`READ_VERBS`, `WRITE_WORDS`).
 fn reads_only(tool: &str) -> bool {
     let lower = tool.to_lowercase();
+    // `list_and_close`, `read_then_reset`: a second action rides along.
+    if lower.split(['_', '-']).any(|w| matches!(w, "and" | "then" | "or")) {
+        return false;
+    }
     let mut words = lower.split(['_', '-']).filter(|w| !w.is_empty());
     words.next().is_some_and(|w| READ_VERBS.contains(&w)) && !lower.split(['_', '-']).any(|w| WRITE_WORDS.contains(&w))
 }
@@ -265,7 +267,8 @@ fn classify_edit(edit_path: Option<&str>) -> Tier {
     if path.starts_with('/') {
         // Outside the repo: covered only by an absolute path in scope. Claude
         // Code's own settings and hooks (`~/.claude/`) ask every time.
-        if SESSION_DIRS.iter().any(|d| path.contains(d)) {
+        let session_dir = path.contains("/.claude/plans/") || ["/tmp/claude-", "/private/tmp/claude-"].iter().any(|d| path.starts_with(d));
+        if session_dir {
             return Tier::Read;
         }
         return if path.contains("/.claude/") { Tier::Irreversible } else { Tier::ScopedWrite };
@@ -287,8 +290,12 @@ fn neutralize_quoted(command: &str) -> String {
     // `None` outside quotes, else the closing quote.
     let mut quote: Option<char> = None;
     let mut escapes = false;
+    // The last character came from a backslash escape outside quotes: an
+    // escaped `$` doesn't open a `$'…'` quote.
+    let mut escaped = false;
     let inert = |c: char| if matches!(c, '|' | '&' | ';' | '<' | '>') { ' ' } else { c };
     while let Some(c) = chars.next() {
+        let was_escaped = std::mem::take(&mut escaped);
         match quote {
             Some(q) if c == q => {
                 quote = None;
@@ -305,10 +312,12 @@ fn neutralize_quoted(command: &str) -> String {
                 out.push(c);
                 if let Some(next) = chars.next() {
                     out.push(inert(next));
+                    escaped = true;
+                    continue;
                 }
             }
             None if c == '\'' || c == '"' => {
-                escapes = c == '"' || out.ends_with('$');
+                escapes = c == '"' || (out.ends_with('$') && !was_escaped);
                 quote = Some(c);
                 out.push(c);
             }
@@ -324,7 +333,7 @@ fn neutralize_quoted(command: &str) -> String {
 /// text, quotes or not (`"$(curl …)"` still runs); redirects only outside
 /// quotes.
 fn shell_writes(command: &str) -> bool {
-    if command.contains("<<") || command.contains('`') || command.contains("$(") || command.contains('\n') {
+    if command.contains("<<") || command.contains('`') || command.contains("$(") || command.contains("<(") || command.contains(">(") || command.contains('\n') {
         return true;
     }
     let mut stripped = neutralize_quoted(command);
@@ -335,7 +344,7 @@ fn shell_writes(command: &str) -> bool {
 }
 
 /// Interpreters that run code given on their command line.
-const INLINE_CODE: &[(&str, &str)] = &[("python", "-c"), ("python3", "-c"), ("node", "-e"), ("perl", "-e"), ("ruby", "-e"), ("sh", "-c"), ("bash", "-c"), ("zsh", "-c")];
+const INLINE_CODE: &[(&str, &str)] = &[("python", "-c"), ("python3", "-c"), ("node", "-e"), ("perl", "-e"), ("ruby", "-e"), ("sh", "-c"), ("bash", "-c"), ("zsh", "-c"), ("dash", "-c"), ("nu", "-c"), ("fish", "-c"), ("deno", "eval")];
 
 /// Whether a Bash `command` can change things by itself: a shell write, or
 /// an interpreter running inline code. With no plan these are denied like
@@ -344,8 +353,27 @@ pub fn command_changes(command: &str) -> bool {
     shell_writes(command)
         || command_segments(&neutralize_quoted(command)).any(|w| {
             let program = w.first().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).unwrap_or_default();
-            INLINE_CODE.iter().any(|(p, flag)| program == *p && w.iter().skip(1).any(|a| a == flag || (a.starts_with('-') && !a.starts_with("--") && a.ends_with(&flag[1..]))))
+            // `python3.12` is `python3`.
+            let base = program.split(|c: char| c.is_ascii_digit() || c == '.').next().unwrap_or(&program).to_string();
+            INLINE_CODE.iter().any(|(p, flag)| (program == *p || base == *p || base == p.trim_end_matches('3')) && w.iter().skip(1).any(|a| a == flag || (a.starts_with('-') && !a.starts_with("--") && a.ends_with(&flag[1..]))))
         })
+}
+
+/// `command` ready to split into commands: quoted text made inert, and a
+/// lone `&` (run in the background, then go on) made a separator, as the
+/// shell treats it. `&&`, `2>&1` and `&>` are kept.
+fn segmentable(command: &str) -> String {
+    let n = neutralize_quoted(command);
+    let chars: Vec<char> = n.chars().collect();
+    chars
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let prev = i.checked_sub(1).map(|j| chars[j]);
+            let next = chars.get(i + 1).copied();
+            if c == '&' && prev != Some('&') && next != Some('&') && prev != Some('>') && next != Some('>') { ';' } else { c }
+        })
+        .collect()
 }
 
 fn classify_command(command: &str, scope: Option<&Scope>) -> Tier {
@@ -357,17 +385,22 @@ fn classify_command(command: &str, scope: Option<&Scope>) -> Tier {
     if ["drop table", "drop database", "drop schema", "truncate table"].iter().any(|s| lower.contains(s)) {
         return Tier::Irreversible;
     }
-    let tier = command_segments(&neutralize_quoted(command)).map(|w| classify_segment(&w, scope)).max().unwrap_or(Tier::Read);
+    // Words reach `classify_segment` lowercased, so git's `-c` (run with a
+    // config value) is told from `-C` (in a directory) here, in the raw text.
+    let git_config = command.split_whitespace().any(|w| w == "-c" || w.starts_with("--config-env"));
+    let tier = command_segments(&segmentable(command)).map(|w| classify_segment(&w, scope, git_config)).max().unwrap_or(Tier::Read);
     let tier = if writes { tier.max(Tier::Elevated) } else { tier };
     // The gate's own files, by any route but plain reading: `rm`, `cp`,
-    // `python -c`, `sed -i` and a redirect alike, even under a `cmd:` line.
-    if tier > Tier::Read && GATE_DIRS.iter().any(|d| lower.contains(d)) {
+    // `python -c`, `sed -i` and a redirect alike, even under a `cmd:` line;
+    // `.con""text` is still `.context` to the shell.
+    let dequoted: String = lower.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect();
+    if tier > Tier::Read && GATE_DIRS.iter().any(|d| dequoted.contains(d)) {
         return Tier::Irreversible;
     }
     tier
 }
 
-fn classify_segment(w: &[String], scope: Option<&Scope>) -> Tier {
+fn classify_segment(w: &[String], scope: Option<&Scope>, git_config: bool) -> Tier {
     let Some(program) = w.first().map(|p| p.rsplit('/').next().unwrap_or(p)) else {
         return Tier::Read;
     };
@@ -405,9 +438,12 @@ fn classify_segment(w: &[String], scope: Option<&Scope>) -> Tier {
     }
     let read_only = match program {
         // `-c core.fsmonitor=<cmd>` and the like make git run a command.
-        "git" => matches!(sub, "status" | "log" | "diff" | "show" | "blame" | "rev-parse" | "ls-files") && !args.iter().any(|a| *a == "-c" || a.starts_with("--config-env")),
+        "git" => matches!(sub, "status" | "log" | "diff" | "show" | "blame" | "rev-parse" | "ls-files") && !git_config,
+        // Gotcha 822675: read-only agentops calls asked.
+        "agentops" => matches!(sub, "doctor" | "status") || (sub.is_empty() && args.iter().all(|a| matches!(*a, "--version" | "-v" | "--help" | "-h"))),
+        "sort" => !args.iter().any(|a| *a == "-o" || a.starts_with("--output") || (a.starts_with('-') && !a.starts_with("--") && a.contains('o'))),
         "find" => args.iter().filter(|a| a.starts_with('-')).all(|a| FIND_READ_FLAGS.contains(a)),
-        "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "rg" | "grep" | "pwd" | "echo" | "which" => true,
+        "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "rg" | "grep" | "pwd" | "echo" | "which" | "cut" | "jq" | "diff" | "tr" | "stat" => true,
         _ => false,
     };
     if read_only {
@@ -447,7 +483,8 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
     let (trigger, line) = match command {
         Some(c) if shell_writes(c) => ("it writes through the shell (a redirect, tee or substitution)".to_string(), None),
         Some(c) => {
-            let words: Vec<String> = command_segments(&neutralize_quoted(c)).next().unwrap_or_default().into_iter().take(2).collect();
+            // The first two words as typed, so the suggested line is a grant.
+            let words: Vec<&str> = c.split_whitespace().take(2).collect();
             (format!("`{}` isn't known to be read-only", words.join(" ")), Some(format!("\"- cmd: {}\"", words.join(" "))))
         }
         None if edit => ("it changes a file".to_string(), edit_path.map(|p| format!("\"- {p}\""))),
@@ -460,7 +497,11 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
         ),
     };
     let checkpoint = || {
-        let amend = line.as_ref().map(|l| format!(" To allow it for the rest of the plan, amend Scope with {l}.")).unwrap_or_default();
+        let amend = match (&line, plan) {
+            (Some(l), Some(_)) => format!(" To allow it for the rest of the plan, amend Scope with {l}."),
+            (Some(l), None) => format!(" To stop being asked, have a plan accepted whose Scope has {l}."),
+            (None, _) => String::new(),
+        };
         ask(format!("AgentOps checkpoint: {} isn't covered by this session's plan ({trigger}). Yes allows this one call.{amend}", what()))
     };
     match (tier, plan) {
@@ -594,7 +635,7 @@ mod tests {
         for read in ["mcp__claude_ai_Claude_Docs__guide", "mcp__x__list_items", "mcp__x__search-docs", "mcp__x__Get_Items", "mcp__x__read", "mcp__agentops__add_note"] {
             assert_eq!(tier(read, None), Tier::Read, "{read}");
         }
-        for write in ["mcp__x__get_or_create", "mcp__x__find_or_create", "mcp__x__read_then_delete", "mcp__x__fetch_page", "mcp__x__query", "mcp__x__getItems", "mcp__x__update", "mcp__x", "mcp__x__", "mcp____read"] {
+        for write in ["mcp__x__list_and_close", "mcp__x__read_then_reset", "mcp__x__get_and_submit", "mcp__x__get_or_create", "mcp__x__find_or_create", "mcp__x__read_then_delete", "mcp__x__fetch_page", "mcp__x__query", "mcp__x__getItems", "mcp__x__update", "mcp__x", "mcp__x__", "mcp____read"] {
             assert_eq!(tier(write, None), Tier::Elevated, "{write}");
         }
         assert_eq!(mcp_parts("mcp__a__b__list_x", Some("a__b")), Some(("a__b", "list_x")), "the payload's server name splits a name holding __");
@@ -656,7 +697,8 @@ mod tests {
         assert!(deny(&run("bash -lc 'touch x'", None, false), "no plan is accepted"));
         // no plan + check or other tier 2: asks
         assert!(ask(run("cargo test", None, false)));
-        assert!(matches!(run("python gen.py", None, false), Decision::Ask(r) if r.contains("`python gen.py` isn't known to be read-only") && r.contains("\"- cmd: python gen.py\"")));
+        assert!(matches!(run("python gen.py", None, false), Decision::Ask(r) if r.contains("`python gen.py` isn't known to be read-only") && r.contains("have a plan accepted whose Scope has \"- cmd: python gen.py\"")));
+        assert!(matches!(run("find /Users/u -newerXY x", Some(&s), false), Decision::Ask(r) if r.contains("\"- cmd: find /Users/u\"")), "the suggested line keeps its case");
         // plan + covered: allowed
         assert_eq!(edit("src/a.rs", Some(&s), false), Decision::Allow);
         assert_eq!(edit("./src/x/../a.rs", Some(&s), false), Decision::Allow);
@@ -670,7 +712,7 @@ mod tests {
         assert_eq!(edit("/Users/u/notes.md", Some(&notes), false), Decision::Allow);
         assert!(matches!(edit("/Users/u/.claude/settings.json", Some(&claude), false), Decision::Ask(r) if r.contains("irreversible")));
         // plan + tier 2 not covered: asks, naming the trigger
-        assert!(matches!(run("curl -X POST https://x", Some(&s), false), Decision::Ask(r) if r.contains("`curl -x` isn't known to be read-only")));
+        assert!(matches!(run("curl -X POST https://x", Some(&s), false), Decision::Ask(r) if r.contains("`curl -X` isn't known to be read-only")));
         assert!(matches!(run("ls > out.txt", Some(&s), false), Decision::Ask(r) if r.contains("writes through the shell")));
     }
 
@@ -686,6 +728,23 @@ mod tests {
         assert_eq!(bash("echo $'a\\'b' ; curl x", None), Tier::Elevated, "$'..' honours escapes");
         assert_eq!(bash("cd x && rm -rf y", None), Tier::Irreversible);
         assert_eq!(bash("git -c core.fsmonitor=x status", None), Tier::Elevated, "-c can make git run a command");
+        // Words reach classify_segment lowercased: `-C dir` must not read as `-c`.
+        assert_eq!(bash("git -C /Users/u/repo diff 67780a3..b9bf4f4 --stat", None), Tier::Read);
+        assert_eq!(bash("git diff 67780a3..b9bf4f4 --stat", None), Tier::Read);
+        assert_eq!(bash("git -C /r -c core.fsmonitor=x status", None), Tier::Elevated);
+        // Gotcha 822675: write-safe reads that asked.
+        for read in ["git log --oneline | cut -c1-60", "jq .name package.json", "sort a.txt", "diff a b", "tr a-z A-Z < x", "stat f", "agentops doctor hooks", "agentops status", "agentops --version"] {
+            assert_eq!(bash(read, None), Tier::Read, "{read}");
+        }
+        assert_eq!(bash("sort -o out.txt a.txt", None), Tier::Elevated, "sort -o writes");
+        // Wrap council (Skeptic): fail-opens in b9bf4f4.
+        assert_eq!(bash("ls & rm -rf src", None), Tier::Irreversible, "a lone & runs the next command");
+        assert_eq!(bash("echo ok & curl -X POST https://x", None), Tier::Elevated);
+        assert_eq!(bash("ls 2>&1 && echo ok", None), Tier::Read, "2>&1 and && are not lone &");
+        assert_eq!(bash("cat <(curl -X POST x)", None), Tier::Elevated, "process substitution runs");
+        assert_eq!(bash("echo \\$'a\\' ; curl -X POST https://x ; echo 'x'", None), Tier::Elevated, "an escaped $ opens no $'..' quote");
+        assert_eq!(bash("cp /tmp/x .con\"\"text/agentops-gate.json", Some(&scope("- cmd: cp"))), Tier::Irreversible, ".con\"\"text is .context");
+        assert_eq!(bash("agentops gate off --reason x", None), Tier::Irreversible);
         assert_eq!(bash("git diff --pre=x", None), Tier::Elevated);
         assert_eq!(bash("cat \".env\"", None), Tier::Irreversible, "a quoted secret file still counts");
         assert!(command_changes("echo x > f") && command_changes("python3 -c 'x'") && command_changes("node -e 1") && !command_changes("python gen.py") && !command_changes("grep '>' f"));

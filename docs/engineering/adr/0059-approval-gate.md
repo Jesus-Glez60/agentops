@@ -23,11 +23,12 @@ Accepted, 2026-12-14. It supersedes part of [ADR 0049](0049-hooks-may-block-two-
 | Plan, covered by a path, `cmd:` or `tool:` line, or a check | allow |
 | Plan, an edit outside Scope, or an uncovered command or tool | ask |
 | A subagent's call that would ask | deny, since a subagent can't show a prompt |
-| Broken gate state | deny writes, reads stay open |
+| Broken gate state | deny writes, reads stay open; a payload that can't be parsed is denied outright, since nothing tells it is a read |
 
 - **A yes covers one call.** To allow something for the rest of the plan, amend Scope; each ask names the line to add.
 - Every ask and deny is appended to `.context/agentops-gate-log.jsonl`, and `agentops doctor hooks` shows the last 7 days' count. The target is at most one ask per 25 tool calls. Above that, widen the read list or the plan's Scope.
-- Quoted and escaped separators no longer split or redirect a command (`grep "a\|b"`). Substitution, backticks, heredocs and new lines are still caught inside quotes.
+- Quoted and escaped separators no longer split or redirect a command (`grep "a\|b"`). Substitution (`$(…)`, `<(…)`, `>(…)`), backticks, heredocs and new lines are still caught inside quotes, and a lone `&` separates commands as it does in the shell.
+- MCP tool names with a second action (`list_and_close`, `read_then_reset`) are never reads.
 - `SendMessage` stays tier 0 as an accepted risk (gotcha 811280): it acts outward, but blocking it would break agent coordination. A guest connect never turns the gate on, by design: guest repos get no prompt pack, so nothing tells their agents about `## Scope`.
 
 ## Context
@@ -80,7 +81,7 @@ No server call is involved, so a server outage neither blocks nor unblocks a ses
 - `bypassPermissions` was not tested. It may resolve every `ask`.
 - Subagents share the parent's session id, so the parent's plan covers them. `/clear` starts a new session id, which needs a new plan.
 - An agent with shell access can drive a nested Claude Code session (the spike did, through tmux). The gate denies `tmux` as tier 2 unless a plan lists it.
-- Denies and asks aren't recorded. Only approvals and toggles are.
+- Denies and asks are logged only locally (`.context/agentops-gate-log.jsonl`); approvals and toggles are Decision notes.
 - `.context/` is gitignored, so gate state doesn't travel with a clone.
 
 ## Evidence
