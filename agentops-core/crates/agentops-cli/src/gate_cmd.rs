@@ -113,17 +113,22 @@ pub(crate) struct Stops {
     pub(crate) calls: usize,
     pub(crate) asks: usize,
     pub(crate) denies: usize,
+    /// Allowed under an accepted plan but outside its Scope.
+    pub(crate) drift: usize,
 }
 
 /// The log's decisions since `since` (unix seconds).
 pub(crate) fn stops_since(root: &Path, since: u64) -> Stops {
     let text = std::fs::read_to_string(log_path(root)).unwrap_or_default();
-    let recent = text.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter(|v| v["at"].as_u64().is_some_and(|t| t >= since));
+    // Test runs feed the hook made-up sessions; they aren't real use.
+    let synthetic = |v: &serde_json::Value| v["session"].as_str().is_some_and(|s| ["replay-", "live-check-", "recall-eval-"].iter().any(|p| s.starts_with(p)));
+    let recent = text.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter(|v| v["at"].as_u64().is_some_and(|t| t >= since) && !synthetic(v));
     recent.fold(Stops::default(), |mut s, v| {
         s.calls += 1;
         match v["decision"].as_str() {
             Some("ask") => s.asks += 1,
             Some("deny") => s.denies += 1,
+            Some("drift") => s.drift += 1,
             _ => {}
         }
         s
@@ -238,8 +243,10 @@ mod tests {
         log_stop(dir.path(), "s1", "Edit", "deny");
         log_stop(dir.path(), "s1", "Bash", "ask");
         log_stop(dir.path(), "s1", "Read", "allow");
+        log_stop(dir.path(), "s1", "Bash", "drift");
         log_stop(dir.path(), "recall-eval-1", "Bash", "ask");
-        assert_eq!(stops_since(dir.path(), 0), Stops { calls: 4, asks: 2, denies: 1 });
+        log_stop(dir.path(), "replay-noplan", "Bash", "deny");
+        assert_eq!(stops_since(dir.path(), 0), Stops { calls: 5, asks: 2, denies: 1, drift: 1 });
         assert_eq!(stops_since(dir.path(), u64::MAX), Stops::default());
     }
 

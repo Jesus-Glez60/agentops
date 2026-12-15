@@ -51,6 +51,9 @@ pub struct Scope {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Allow,
+    /// Allowed under an accepted plan, though its Scope doesn't cover it:
+    /// logged as drift, never asked (ADR 0059, approved-plan amendment).
+    Drift(String),
     Deny(String),
     Ask(String),
 }
@@ -76,6 +79,8 @@ const WRITE_WORDS: &[&str] = &[
 ];
 /// The gate's own state and Claude Code's settings, relative to the repo.
 const GATE_DIRS: &[&str] = &[".context", ".claude"];
+/// The gate's state and Claude Code's settings and hooks, by name.
+const GATE_STATE: &[&str] = &["agentops-gate", "agentops-plans", ".claude/settings", ".claude/hooks"];
 /// `find` flags that only select or print. Any other flag (`-fprint`,
 /// `-exec`, `-delete`, `-ok`, ...) can write or run something.
 const FIND_READ_FLAGS: &[&str] = &["-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth", "-newer", "-size", "-print", "-print0", "-not", "-o", "-a", "-and", "-or"];
@@ -288,12 +293,6 @@ fn words(cmd: &shell::Cmd) -> Vec<String> {
     std::iter::once(&cmd.name).chain(cmd.args.iter()).map(|w| w.to_lowercase()).collect()
 }
 
-/// git's `-c` (run with a config value), told from `-C` (in a directory)
-/// in the words as typed.
-fn git_config(cmd: &shell::Cmd) -> bool {
-    cmd.args.iter().any(|a| a == "-c" || a.starts_with("--config-env"))
-}
-
 /// Programs whose job is to write or remove files.
 const FILE_WRITERS: &[&str] = &["tee", "cp", "mv", "rm", "rmdir", "touch", "mkdir", "ln", "install", "truncate", "patch", "shred", "unlink"];
 
@@ -331,8 +330,6 @@ fn runs_code(cmd: &shell::Cmd) -> bool {
         || inline_code(&w).is_some()
         || (cmd.stdin_fed && interpreter)
         || matches!(program.as_str(), "eval" | "source" | ".")
-        // `ssh host '…'` runs its text on another machine.
-        || program == "ssh"
         || (program == "find" && w.iter().any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fls") || a.starts_with("-fprint")))
 }
 
@@ -357,7 +354,7 @@ fn classify_command(command: &str, scope: Option<&Scope>) -> Tier {
     // The tree, not the text (ADR 0059): every command the shell would run,
     // its quotes and escapes resolved and its wrappers unwrapped.
     let shape = shell::shape(command);
-    let tier = shape.commands.iter().map(|c| classify_segment(&words(c), scope, git_config(c))).max().unwrap_or(Tier::Read);
+    let tier = shape.commands.iter().map(|c| classify_cmd(c, scope)).max().unwrap_or(Tier::Read);
     // Inline code with its flag is left to `classify_segment`, where a
     // `cmd:` line that names the flag (`- cmd: python -c`) can cover it.
     let writes = shape.unparsed
@@ -366,18 +363,31 @@ fn classify_command(command: &str, scope: Option<&Scope>) -> Tier {
         || shape.heredoc
         || shape.commands.iter().any(|c| arg_writes(&words(c)) || (runs_code(c) && inline_code(&words(c)).is_none()));
     let tier = if writes { tier.max(Tier::Elevated) } else { tier };
-    // The gate's own files, by any route but plain reading: a write target,
-    // an argument, or anywhere in the command (`cd .context && rm …`), even
-    // under a `cmd:` line; `.con""text` is still `.context` to the shell.
+    // The gate's own files, by any route but plain reading, even under a
+    // `cmd:` line: a write target or argument in a gate dir
+    // (`cd .context && rm …`), or the state's own names anywhere in the text
+    // (a heredoc script); `.con""text` is still `.context` to the shell. Free
+    // text needs the names, not the dir: commit messages and edit scripts
+    // in this repo mention `.context` all the time.
     let dequoted: String = lower.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect();
-    let touches_gate = GATE_DIRS.iter().any(|d| dequoted.contains(d) || shape.writes.iter().chain(shape.commands.iter().flat_map(|c| c.args.iter())).any(|w| w.to_lowercase().contains(d)));
+    let touches_gate = GATE_STATE.iter().any(|n| dequoted.contains(n))
+        || GATE_DIRS.iter().any(|d| shape.writes.iter().chain(shape.commands.iter().flat_map(|c| c.args.iter())).any(|w| w.to_lowercase().contains(d)));
     if tier > Tier::Read && touches_gate {
         return Tier::Irreversible;
     }
     tier
 }
 
-fn classify_segment(w: &[String], scope: Option<&Scope>, git_config: bool) -> Tier {
+/// One parsed command's tier: its lowercased words for the security and
+/// program checks (the file system ignores case), its words as typed where
+/// case means something (git `-c`/`-C`, curl `-X`/`-x`).
+fn classify_cmd(cmd: &shell::Cmd, scope: Option<&Scope>) -> Tier {
+    let raw: Vec<String> = std::iter::once(&cmd.name).chain(cmd.args.iter()).cloned().collect();
+    classify_segment(&words(cmd), &raw, scope)
+}
+
+fn classify_segment(w: &[String], raw: &[String], scope: Option<&Scope>) -> Tier {
+    let git_config = raw.iter().skip(1).any(|a| a == "-c" || a.starts_with("--config-env"));
     let Some(program) = w.first().map(|p| p.rsplit('/').next().unwrap_or(p)) else {
         return Tier::Read;
     };
@@ -401,7 +411,23 @@ fn classify_segment(w: &[String], scope: Option<&Scope>, git_config: bool) -> Ti
     }
     let irreversible = match program {
         "rm" => args.iter().any(|a| a.starts_with("--recursive") || (a.starts_with('-') && !a.starts_with("--") && a.contains(['r', 'R']))),
-        "git" => matches!(sub, "push" | "rebase" | "clean") || (sub == "reset" && args.contains(&"--hard")),
+        // Work that can't be got back: pushed, rewritten, discarded or dropped.
+        "git" => {
+            matches!(sub, "push" | "rebase" | "clean" | "reset")
+                || (sub == "checkout" && args.iter().any(|a| *a == "--" || *a == "."))
+                // `restore` discards working-tree changes unless it only unstages.
+                || (sub == "restore" && (!raw.iter().any(|a| a == "--staged" || a == "-S") || raw.iter().any(|a| a == "--worktree" || a == "-W")))
+                || (sub == "branch" && args.iter().any(|a| matches!(*a, "-d" | "--delete")) && raw.iter().any(|a| a == "-D" || a == "--force"))
+                || (sub == "stash" && positional.get(1).is_some_and(|p| matches!(*p, "drop" | "clear")))
+        }
+        "docker" | "podman" => matches!(sub, "rm" | "rmi" | "prune") || (matches!(sub, "system" | "volume" | "image" | "container" | "network") && args.iter().any(|a| matches!(*a, "prune" | "rm"))),
+        "kill" | "pkill" | "killall" => true,
+        "npm" | "pnpm" | "yarn" | "cargo" => sub == "publish",
+        // A request that changes something on the other end. Case matters:
+        // `-X` is the method, `-x` a proxy.
+        "curl" => raw.windows(2).any(|p| p[0] == "-X" && matches!(p[1].to_ascii_uppercase().as_str(), "POST" | "PUT" | "PATCH" | "DELETE")) || raw.iter().any(|a| a == "-d" || a.starts_with("--data") || a == "-F" || a.starts_with("--form") || a == "-T" || a.starts_with("--upload-file")),
+        "wget" => args.iter().any(|a| a.starts_with("--post") || a.starts_with("--method") || a.starts_with("--body")),
+        "find" => args.contains(&"-delete"),
         // `hook-capture` fed a made-up payload could forge an approval.
         "agentops" => (sub == "gate" && positional.get(1) != Some(&"explain")) || matches!(sub, "connect" | "disconnect" | "hook-capture"),
         "kubectl" | "helm" => matches!(sub, "apply" | "delete" | "install" | "upgrade" | "uninstall" | "rollout"),
@@ -443,12 +469,12 @@ fn classify_segment(w: &[String], scope: Option<&Scope>, git_config: bool) -> Ti
     Tier::Elevated
 }
 
-/// The gate's answer for one tool call, when the gate is on: a checkpoint
-/// (ADR 0059). What the plan covers passes; anything else stops and asks
-/// the human, who allows that one call. With no plan, a change by any route
-/// (an edit tool, a shell write, inline code) is denied instead, so the
-/// agent plans first. A subagent can't show a prompt, so its asks are
-/// denies. Every reason stands on its own: a subagent has no CLAUDE.md
+/// The gate's answer for one tool call, when the gate is on (ADR 0059).
+/// With an accepted plan only tier 3 asks; what the Scope doesn't cover
+/// passes as drift. With no plan, a change by any route (an edit tool, a
+/// shell write, inline code) is denied so the agent plans first, and other
+/// uncovered calls stop at the checkpoint. A subagent can't show a prompt,
+/// so its asks are denies. Every reason stands on its own: a subagent has no CLAUDE.md
 /// (gotcha 62453).
 pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan: Option<&Scope>, mcp_server: Option<&str>, subagent: bool) -> Decision {
     let tier = classify(tool_name, tool_input, edit_path, plan, mcp_server);
@@ -474,7 +500,7 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
             } else if shape.substitution || shape.heredoc || shape.commands.iter().any(runs_code) {
                 ("it runs code the gate can't read ahead (a substitution, eval or inline code)".to_string(), None)
             } else {
-                let unknown = shape.commands.iter().find(|cmd| classify_segment(&words(cmd), plan, git_config(cmd)) > Tier::Read).map_or("", |cmd| cmd.name.as_str()).to_string();
+                let unknown = shape.commands.iter().find(|cmd| classify_cmd(cmd, plan) > Tier::Read).map_or("", |cmd| cmd.name.as_str()).to_string();
                 // The first two words as typed, so the suggested line is a grant.
                 let first: Vec<&str> = c.split_whitespace().take(2).collect();
                 (format!("`{unknown}` isn't known to be read-only"), Some(format!("\"- cmd: {}\"", first.join(" "))))
@@ -489,13 +515,10 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
             }),
         ),
     };
+    // Only with no plan does an uncovered call stop at the checkpoint.
     let checkpoint = || {
-        let amend = match (&line, plan) {
-            (Some(l), Some(_)) => format!(" To allow it for the rest of the plan, amend Scope with {l}."),
-            (Some(l), None) => format!(" To stop being asked, have a plan accepted whose Scope has {l}."),
-            (None, _) => String::new(),
-        };
-        ask(format!("AgentOps checkpoint: {} isn't covered by this session's accepted plan ({trigger}). Yes allows this one call.{amend}", what()))
+        let amend = line.as_ref().map(|l| format!(" To stop being asked, have a plan accepted whose Scope has {l}.")).unwrap_or_default();
+        ask(format!("AgentOps checkpoint: no plan is accepted for this session, and {} isn't known to be safe ({trigger}). Yes allows this one call.{amend}", what()))
     };
     match (tier, plan) {
         (Tier::Read, _) => Decision::Allow,
@@ -505,11 +528,11 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
             what()
         )),
         (_, None) => checkpoint(),
-        (Tier::ScopedWrite, Some(scope)) if edit && !edit_path.and_then(normalize).is_some_and(|p| scope.covers_path(&p)) => {
-            ask(format!("AgentOps checkpoint: {} is outside this session's accepted Scope. Yes allows this one edit; add \"- {}\" to Scope to allow more.", what(), what()))
-        }
+        // An accepted plan is the human's grant for routine work: what its
+        // Scope doesn't cover passes, logged as drift. Only tier 3 asks.
+        (Tier::ScopedWrite, Some(scope)) if edit && !edit_path.and_then(normalize).is_some_and(|p| scope.covers_path(&p)) => Decision::Drift(format!("{} is outside the accepted Scope", what())),
         (Tier::ScopedWrite, Some(_)) => Decision::Allow,
-        (Tier::Elevated, Some(_)) => checkpoint(),
+        (Tier::Elevated, Some(_)) => Decision::Drift(format!("{} isn't covered by the accepted plan ({trigger})", what())),
     }
 }
 
@@ -520,7 +543,7 @@ pub fn explain(command: &str, plan: Option<&Scope>) -> String {
     let shape = shell::shape(command);
     let mut out = String::new();
     for cmd in &shape.commands {
-        let tier = classify_segment(&words(cmd), plan, git_config(cmd));
+        let tier = classify_cmd(cmd, plan);
         let mut notes = Vec::new();
         if cmd.dynamic_name {
             notes.push("name known only when it runs");
@@ -546,6 +569,7 @@ pub fn explain(command: &str, plan: Option<&Scope>) -> String {
     out.push_str(&format!("tier: {:?}\nchange: {}\n", classify_command(command, plan), command_changes(command)));
     let answer = match decide("Bash", &serde_json::json!({ "command": command }), None, plan, None, false) {
         Decision::Allow => "allow".to_string(),
+        Decision::Drift(r) => format!("allow (drift: {r})"),
         Decision::Ask(r) => format!("ask: {r}"),
         Decision::Deny(r) => format!("deny: {r}"),
     };
@@ -647,7 +671,7 @@ mod tests {
         assert_eq!(bash("git diff --output=patch.txt", None), Tier::Elevated);
         assert_eq!(bash("rg --pre ./x foo", None), Tier::Elevated);
         assert_eq!(bash("find src -name '*.rs' -fprint out.txt", None), Tier::Elevated, "-fprint writes (re-check probe)");
-        assert_eq!(bash("find . -delete", None), Tier::Elevated);
+        assert_eq!(bash("find . -delete", None), Tier::Irreversible, "find -delete is tier 3");
         assert_eq!(bash("find src -name '*.rs' -type f", None), Tier::Read);
         assert_eq!(bash("echo '{\"enabled\":false}' > .context/agentops-gate.json", None), Tier::Irreversible);
         assert_eq!(bash("cat x | tee .claude/settings.json", None), Tier::Irreversible);
@@ -689,7 +713,7 @@ mod tests {
         assert!(s.covers_tool("mcp__srv__delete_x") && s.covers_tool("Artifact"));
         assert!(!s.covers_tool("ArtifactData") && !s.covers_tool("artifact") && !s.covers_tool("mcp__srv2__x"));
         assert_eq!(classify("mcp__srv__delete_x", &json!({}), None, Some(&s), None), Tier::ScopedWrite);
-        assert_eq!(classify("Bash", &json!({ "command": "curl -X POST x" }), None, Some(&scope("- tool: Bash")), None), Tier::Elevated, "tool: never opens Bash");
+        assert_eq!(classify("Bash", &json!({ "command": "curl https://x" }), None, Some(&scope("- tool: Bash")), None), Tier::Elevated, "tool: never opens Bash");
 
         let asked = |d: Decision| match d {
             Decision::Ask(r) => r,
@@ -697,8 +721,8 @@ mod tests {
         };
         let none = asked(decide("mcp__claude_ai_Claude_Docs__update", &json!({}), None, None, None, false));
         assert!(none.contains("\"- tool: mcp__claude_ai_Claude_Docs__update\"") && none.contains("\"- tool: mcp__claude_ai_Claude_Docs__*\"") && none.contains("Yes allows this one call"), "{none}");
-        let planned = asked(decide("Artifact", &json!({}), None, Some(&scope("- src/a.rs")), None, false));
-        assert!(planned.contains("tool Artifact isn't in Scope") && planned.contains("\"- tool: Artifact\""), "{planned}");
+        let planned = decide("Artifact", &json!({}), None, Some(&scope("- src/a.rs")), None, false);
+        assert!(matches!(&planned, Decision::Drift(r) if r.contains("tool Artifact isn't in Scope")), "{planned:?}");
         assert_eq!(decide("mcp__srv__delete_x", &json!({}), None, Some(&s), None, false), Decision::Allow);
     }
 
@@ -740,22 +764,22 @@ mod tests {
         // no plan + check or other tier 2: asks
         assert!(ask(run("cargo test", None, false)));
         assert!(matches!(run("python gen.py", None, false), Decision::Ask(r) if r.contains("`python` isn't known to be read-only") && r.contains("have a plan accepted whose Scope has \"- cmd: python gen.py\"")));
-        assert!(matches!(run("find /Users/u -newerXY x", Some(&s), false), Decision::Ask(r) if r.contains("\"- cmd: find /Users/u\"")), "the suggested line keeps its case");
+        assert!(matches!(run("find /Users/u -newerXY x", None, false), Decision::Ask(r) if r.contains("\"- cmd: find /Users/u\"")), "the suggested line keeps its case");
         // plan + covered: allowed
         assert_eq!(edit("src/a.rs", Some(&s), false), Decision::Allow);
         assert_eq!(edit("./src/x/../a.rs", Some(&s), false), Decision::Allow);
         assert_eq!(run("cargo test", Some(&s), false), Decision::Allow);
         assert_eq!(run("make gen", Some(&s), false), Decision::Allow);
-        // plan + edit outside Scope: asks; a subagent is denied
-        assert!(matches!(edit("src/b.rs", Some(&s), false), Decision::Ask(r) if r.contains("src/b.rs is outside") && r.contains("\"- src/b.rs\"")));
-        assert!(deny(&edit("src/b.rs", Some(&s), true), "A subagent can't"));
-        // plan + edit outside the repo: asks; ~/.claude always asks (tier 3)
-        assert!(ask(edit("/Users/u/.zshrc", Some(&s), false)));
+        // plan + edit outside Scope: allowed as drift, for a subagent too
+        assert!(matches!(edit("src/b.rs", Some(&s), false), Decision::Drift(r) if r.contains("src/b.rs is outside the accepted Scope")));
+        assert!(matches!(edit("src/b.rs", Some(&s), true), Decision::Drift(_)));
+        // plan + edit outside the repo: drift; ~/.claude always asks (tier 3)
+        assert!(matches!(edit("/Users/u/.zshrc", Some(&s), false), Decision::Drift(_)));
         assert_eq!(edit("/Users/u/notes.md", Some(&notes), false), Decision::Allow);
         assert!(matches!(edit("/Users/u/.claude/settings.json", Some(&claude), false), Decision::Ask(r) if r.contains("irreversible")));
-        // plan + tier 2 not covered: asks, naming the trigger
-        assert!(matches!(run("curl -X POST https://x", Some(&s), false), Decision::Ask(r) if r.contains("`curl` isn't known to be read-only") && r.contains("\"- cmd: curl -X\"")));
-        assert!(matches!(run("ls > out.txt", Some(&s), false), Decision::Ask(r) if r.contains("it writes to `out.txt`")));
+        // plan + tier 2 not covered: drift, naming the trigger
+        assert!(matches!(run("curl https://x", Some(&s), false), Decision::Drift(r) if r.contains("`curl` isn't known to be read-only")));
+        assert!(matches!(run("ls > out.txt", Some(&s), false), Decision::Drift(r) if r.contains("it writes to `out.txt`")));
     }
 
     /// The tree-sitter parser swap (ADR 0059): every past bypass, case on a
@@ -768,8 +792,8 @@ mod tests {
         let cases: &[(&str, Option<&Scope>, Tier, bool)] = &[
             // (command, plan, tier, counts as a change)
             ("ls & rm -rf src", None, Tier::Irreversible, true),
-            ("cat <(curl -X POST x)", None, Tier::Elevated, true),
-            ("echo \\$'a\\' ; curl -X POST https://x ; echo 'x'", None, Tier::Elevated, false),
+            ("cat <(curl https://x)", None, Tier::Elevated, true),
+            ("echo \\$'a\\' ; curl -X POST https://x ; echo 'x'", None, Tier::Irreversible, false),
             ("find src -name x -fprint out", None, Tier::Elevated, true),
             ("git -C /Users/u/repo diff a..b --stat", None, Tier::Read, false),
             ("cat .ENV", None, Tier::Irreversible, false),
@@ -799,7 +823,7 @@ mod tests {
             ("(cd x && rm -rf y)", None, Tier::Irreversible, true),
             ("if true; then rm -rf x; fi", None, Tier::Irreversible, true),
             ("for f in a b; do rm -rf $f; done", None, Tier::Irreversible, true),
-            ("x=$(curl -X POST y)", None, Tier::Elevated, true),
+            ("x=$(curl -X POST y)", None, Tier::Irreversible, true),
             ("echo 'unbalanced", None, Tier::Elevated, true),
             ("git commit -m \"$(cat <<'EOF'\nSubject\nEOF\n)\"", None, Tier::Elevated, true),
             // The replay of this session's commands: writes the hand parser
@@ -825,11 +849,61 @@ mod tests {
         let run = |c: &str, plan, sub| decide("Bash", &json!({ "command": c }), None, plan, None, sub);
         for command in ["python <<EOF\nprint(1)\nEOF", "$CMD x", "eval 'rm x'", "find . -exec rm {} \\;", "echo 'unbalanced"] {
             assert!(matches!(run(command, None, false), Decision::Deny(r) if r.contains("no plan is accepted")), "{command}: no plan");
-            assert!(matches!(run(command, Some(&s), false), Decision::Ask(_)), "{command}: plan");
-            assert!(matches!(run(command, Some(&s), true), Decision::Deny(r) if r.contains("A subagent can't")), "{command}: subagent");
+            assert!(matches!(run(command, Some(&s), false), Decision::Drift(_)), "{command}: plan");
+            assert!(matches!(run(command, Some(&s), true), Decision::Drift(_)), "{command}: subagent");
         }
-        assert!(matches!(run("echo 'unbalanced", Some(&s), false), Decision::Ask(r) if r.contains("couldn't be parsed") && !r.contains("- cmd:")), "no suggestion for an unparsed command");
+        assert!(matches!(run("echo 'unbalanced", None, true), Decision::Deny(r) if r.contains("no plan is accepted")), "no suggestion for an unparsed command");
         assert!(matches!(run("xargs rm -rf", Some(&s), false), Decision::Ask(r) if r.contains("irreversible")));
+    }
+
+    /// ADR 0059's approved-plan amendment: with an accepted plan only tier 3
+    /// asks; the rest passes, logged as drift when the Scope doesn't cover it.
+    #[test]
+    fn an_accepted_plan_lets_routine_work_through_and_still_asks_for_tier_3() {
+        let s = scope("- src/a.rs");
+        let run = |c: &str, sub| decide("Bash", &json!({ "command": c }), None, Some(&s), None, sub);
+        for drift in [
+            "python3 - <<'EOF'\nopen('src/b.rs','w').write('x')\nEOF",
+            "git commit -q -F - <<'EOF'\nSubject\nEOF",
+            "ssh thedamnserver 'journalctl -u agentops-autodeploy -n 5'",
+            "sw_vers -productVersion",
+            "rm notes.txt",
+            // Free text that only mentions a gate dir isn't the gate's state.
+            "git commit -q -F - <<'EOF'\nWrite .context/graph.db first\nEOF",
+        ] {
+            assert!(matches!(run(drift, false), Decision::Drift(_)), "{drift}");
+            assert!(matches!(run(drift, true), Decision::Drift(_)), "{drift}: a subagent too");
+        }
+        assert!(matches!(decide("mcp__srv__delete_x", &json!({}), None, Some(&s), None, false), Decision::Drift(_)));
+        for tier3 in [
+            "git checkout -- .",
+            "git restore src/a.rs",
+            "git branch -D old",
+            "git stash drop",
+            "git reset HEAD~1",
+            "docker rm web",
+            "podman system prune -a",
+            "kill 1234",
+            "cargo publish",
+            "npm publish",
+            "curl -X DELETE https://api/x",
+            "curl -d '{}' https://api/x",
+            "wget --post-data=x https://api",
+            "find / -delete",
+            "find . -exec rm -rf {} +",
+            "ssh thedamnserver 'docker rm agentops-app'",
+            "python3 - <<'EOF'\nopen('.context/agentops-gate.json','w').write('{}')\nEOF",
+            "python3 -c \"open('/Users/u/.claude/settings.json','w')\"",
+            "python3 - <<'EOF'\nopen('/Users/u/.claude/settings.json','w')\nEOF",
+            "cd .context && rm graph.db",
+        ] {
+            assert!(matches!(run(tier3, false), Decision::Ask(_)), "{tier3}");
+            assert!(matches!(run(tier3, true), Decision::Deny(r) if r.contains("A subagent can't")), "{tier3}: subagent");
+        }
+        // Not tier 3: these only read or unstage.
+        for safe in ["git restore --staged src/a.rs", "git branch -d merged", "git checkout -b feature", "curl -x http://proxy:8080 https://x"] {
+            assert!(!matches!(run(safe, false), Decision::Ask(_)), "{safe}");
+        }
     }
 
     /// Wrap review: reads the gate refused, and what must stay gated.
@@ -839,8 +913,8 @@ mod tests {
         assert_eq!(bash("grep '->' src", None), Tier::Read);
         assert_eq!(bash("cd agentops-core && grep -rn x crates", None), Tier::Read);
         assert_eq!(bash("git log --pretty=oneline", None), Tier::Read);
-        assert_eq!(bash("echo \"$(curl -X POST x)\"", None), Tier::Elevated, "a quoted substitution still runs");
-        assert_eq!(bash("echo \\\"; curl -X POST x; echo \\\"", None), Tier::Elevated, "an escaped quote opens no quote");
+        assert_eq!(bash("echo \"$(curl https://x)\"", None), Tier::Elevated, "a quoted substitution still runs");
+        assert_eq!(bash("echo \\\"; curl -X POST x; echo \\\"", None), Tier::Irreversible, "an escaped quote opens no quote: the hidden curl POST is found");
         assert_eq!(bash("echo $'a\\'b' ; curl x", None), Tier::Elevated, "$'..' honours escapes");
         assert_eq!(bash("cd x && rm -rf y", None), Tier::Irreversible);
         assert_eq!(bash("git -c core.fsmonitor=x status", None), Tier::Elevated, "-c can make git run a command");
@@ -855,10 +929,10 @@ mod tests {
         assert_eq!(bash("sort -o out.txt a.txt", None), Tier::Elevated, "sort -o writes");
         // Wrap council (Skeptic): fail-opens in b9bf4f4.
         assert_eq!(bash("ls & rm -rf src", None), Tier::Irreversible, "a lone & runs the next command");
-        assert_eq!(bash("echo ok & curl -X POST https://x", None), Tier::Elevated);
+        assert_eq!(bash("echo ok & curl -X POST https://x", None), Tier::Irreversible, "the backgrounded curl POST is found");
         assert_eq!(bash("ls 2>&1 && echo ok", None), Tier::Read, "2>&1 and && are not lone &");
-        assert_eq!(bash("cat <(curl -X POST x)", None), Tier::Elevated, "process substitution runs");
-        assert_eq!(bash("echo \\$'a\\' ; curl -X POST https://x ; echo 'x'", None), Tier::Elevated, "an escaped $ opens no $'..' quote");
+        assert_eq!(bash("cat <(curl -X POST x)", None), Tier::Irreversible, "process substitution runs: its curl POST is found");
+        assert_eq!(bash("echo \\$'a\\' ; curl -X POST https://x ; echo 'x'", None), Tier::Irreversible, "an escaped $ opens no $'..' quote: the curl POST is found");
         assert_eq!(bash("cp /tmp/x .con\"\"text/agentops-gate.json", Some(&scope("- cmd: cp"))), Tier::Irreversible, ".con\"\"text is .context");
         assert_eq!(bash("agentops gate off --reason x", None), Tier::Irreversible);
         assert_eq!(bash("agentops gate explain 'rm -rf x'", None), Tier::Read, "explaining reads nothing");

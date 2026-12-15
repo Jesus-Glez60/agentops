@@ -12,7 +12,7 @@ Accepted, 2026-12-14. It supersedes part of [ADR 0049](0049-hooks-may-block-two-
 - **`mcp__agentops__*` is trusted by server name.** A different server registered as `agentops` would pass too.
 - **A `tool:` line fully trusts the tool it names, irreversible MCP tools included.** Tier 3 can't be covered only for Bash and file edits. `tool: *`, `tool: mcp__*` and lines naming Bash or an edit tool are dropped and reported.
 
-**Amended 2026-12-15: the gate is a checkpoint.** Live use showed hard denies dead-ending on misjudged reads, and blocking every subagent's report (gotcha 811361). What an accepted plan doesn't cover now stops and asks the human, who allows that one call. This is the requirement doc's tier-2 rule, "plan amendment or step approval".
+**Amended 2026-12-15: the gate is a checkpoint.** Live use showed hard denies dead-ending on misjudged reads, and blocking every subagent's report (gotcha 811361). Without an accepted plan, an uncovered call stops and asks the human, who allows that one call (the requirement doc's "plan amendment or step approval"). With one, see the approved-plan amendment below: only tier 3 asks.
 
 | Case | Result |
 |---|---|
@@ -48,6 +48,21 @@ Security checks compare lowercased values, because the file system ignores case,
 - an interpreter fed by a heredoc.
 
 A replay of one long session's 299 Bash commands through the old and new parsers found no relaxation except multi-line `git commit -m` going from deny to ask. That deny was an artifact (any newline counted as a write), and a commit with no plan asks under the checkpoint table. `agentops gate explain '<cmd>'` prints how a command is judged.
+
+**Amended 2026-12-15: an accepted plan is the grant for routine work.** Asks under an approved plan made the gate stop about 1 call in 3 (161 real calls, 53 asks; mostly heredoc edit scripts, heredoc commits and ssh deploy polling). With an accepted plan, only tier 3 asks; everything else passes, and what the plan's Scope doesn't cover is logged as **drift** (`agentops doctor hooks` shows the count).
+
+| Session | Tier 0 | Tier 1 and 2 | Tier 3 |
+|---|---|---|---|
+| Accepted plan, main agent | allow | allow, drift if outside Scope | ask |
+| Accepted plan, subagent | allow | allow, drift if outside Scope | deny (it can't prompt) |
+| No plan | allow | a change by any route is denied; other calls ask | ask |
+
+- **What Scope still does:** a plan must be accepted with an exact `## Scope` heading before anything changes, tier 3 asks regardless, and Scope decides what counts as drift. **It no longer bounds edits.** An empty Scope means every edit is drift.
+- **Tier 3 grew** to cover destructive commands that sat in tier 2: `git checkout -- .` and `.`, `git restore` (unless only `--staged`), `git branch -D`, `git stash drop`/`clear`, any `git reset`, `docker`/`podman` `rm`/`rmi`/`prune`, `kill`/`pkill`/`killall`, `npm`/`pnpm`/`yarn`/`cargo publish`, `curl` with a writing method (`-X POST|PUT|PATCH|DELETE`) or a body (`-d`, `-F`, `-T`), `wget --post*`, and `find -delete`.
+- `find -exec` and `ssh host '<cmd>'` are judged by the command they run, so `ssh h 'journalctl …'` passes and `ssh h 'docker rm x'` asks. A command that does more than read is tier 3 when a write target or argument is in `.context/` or `.claude/`, or when its text (a heredoc script included) names the state itself: `agentops-gate`, `agentops-plans`, `.claude/settings`, `.claude/hooks`. Free text that only mentions `.context` (a commit message, an edit script) no longer counts; in this repo it did on nearly every commit.
+- The gate's allow returns no output, so Claude Code's own permission flow still runs: the user's rules, and auto mode's classifier. The spike showed this in default mode (a `PermissionRequest` followed an empty `PreToolUse`); in auto mode it is inferred from the docs, not tested. **Under `bypassPermissions` nothing else stops a call, so tier 3 is the only brake.**
+- Accepted gaps under a plan: unlisted MCP write tools and plain `rm file` (not `-r`) pass as drift. An untracked file deleted this way is gone.
+- Synthetic sessions (`replay-`, `live-check-`, `recall-eval-`) are left out of doctor's counts.
 
 ## Context
 

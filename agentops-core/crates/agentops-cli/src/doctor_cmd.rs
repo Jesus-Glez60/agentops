@@ -147,7 +147,7 @@ fn gate_line(repo: &Path) -> String {
             let s = crate::gate_cmd::stops_since(repo, crate::recall_eval::unix_secs().saturating_sub(7 * 86_400));
             // ADR 0059's target: at most one ask per 25 gated calls.
             let rate = if s.asks == 0 { String::new() } else { format!(", 1 ask per {} calls; target 1 per 25", s.calls / s.asks) };
-            format!("approval gate: on (last 7 days: {} gated calls, {} asks, {} denies{rate})", s.calls, s.asks, s.denies)
+            format!("approval gate: on (last 7 days: {} gated calls, {} asks, {} denies, {} drift outside the plan's Scope{rate})", s.calls, s.asks, s.denies, s.drift)
         }
         Ok(Some(_)) => "approval gate: off (`agentops gate on` turns it on)".into(),
         Ok(None) => "approval gate: off (no file; `agentops gate on` turns it on)".into(),

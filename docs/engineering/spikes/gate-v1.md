@@ -29,3 +29,7 @@ Step 0 of the approval gate v1 plan ([ADR 0059](../adr/0059-approval-gate.md)). 
 | 6 | In auto mode, can the agent call EnterPlanMode itself, then ExitPlanMode, and be auto-accepted? | **It can enter plan mode on its own** (`PostToolUse EnterPlanMode`, mode `plan`, no prompt), **but ExitPlanMode still shows the human the approval dialog** (`PermissionRequest ExitPlanMode`). Pressing Escape fired no PostToolUse. | `probe.log`: Pre EnterPlanMode (auto), Post EnterPlanMode (plan), …, Pre ExitPlanMode, PermissionRequest ExitPlanMode, then nothing. |
 
 **Decision (plan step 2a):** In every mode tested, a PostToolUse on ExitPlanMode means a human chose an approval option. `capture_approval` records `permission_mode` and needs no PermissionRequest marker. bypassPermissions is still untested and is listed as a known gap in ADR 0059.
+
+## Addendum: does an empty hook answer keep Claude Code's own permission flow? (2026-12-15)
+
+**Yes, in default mode; auto mode is untested.** In the original probe the hook answered only `git push`. For `printf '\nprobe\n' >> README.md` it printed nothing, and Claude Code still raised its own `PermissionRequest` (`probe-step0.log` lines 13–14); the same happened for an Edit (lines 16–17). No probe ran an empty answer in auto mode: there the auto-mode classifier should decide, per the docs (node 5993), but that is inferred, not observed. Under `bypassPermissions` nothing decides. The approved-plan amendment to ADR 0059 relies on this: its "allow" is the absence of an answer, not an override.

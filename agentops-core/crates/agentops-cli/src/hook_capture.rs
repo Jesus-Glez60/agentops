@@ -421,11 +421,13 @@ fn gate_check(input: &str, agent: &str) -> Option<Value> {
     // Allows are logged too, so the stop rate has a denominator (ADR 0059).
     let (kind, reason) = match gate::decide(tool_name, &tool_input, edit_path.as_deref(), plan.as_ref().map(|p| &p.scope), mcp_server, subagent) {
         Decision::Allow => ("allow", String::new()),
+        // Outside the accepted Scope: allowed, and logged so doctor shows it.
+        Decision::Drift(_) => ("drift", String::new()),
         Decision::Ask(reason) => ("ask", reason),
         Decision::Deny(reason) => ("deny", reason),
     };
     gate_cmd::log_stop(&root, session, tool_name, kind);
-    (kind != "allow").then(|| gate_output(kind, reason))
+    matches!(kind, "ask" | "deny").then(|| gate_output(kind, reason))
 }
 
 /// The PreToolUse output for a deny or an ask, the shape the plan check
@@ -702,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gate_denies_edits_until_a_plan_is_accepted_then_asks_outside_its_scope() {
+    fn the_gate_denies_edits_until_a_plan_is_accepted_then_lets_them_through() {
         for compress in [false, true] {
             let dir = gated_repo(true);
             let file = |rel: &str| dir.path().join(rel).to_string_lossy().into_owned();
@@ -720,10 +722,13 @@ mod tests {
             assert_eq!(saved.scope.paths, vec!["src/a.rs"]);
             assert_eq!(saved.permission_mode.as_deref(), Some("default"));
             assert_eq!(decision(&pre(dir.path(), compress, "Edit", json!({ "file_path": file("src/a.rs") }))), "none");
-            assert_eq!(decision(&pre(dir.path(), compress, "Write", json!({ "file_path": file("src/new/b.rs") }))), "ask", "outside Scope: a checkpoint");
+            let drift_before = gate_cmd::stops_since(dir.path(), 0).drift;
+            assert_eq!(decision(&pre(dir.path(), compress, "Write", json!({ "file_path": file("src/new/b.rs") }))), "none", "outside Scope under a plan: allowed");
             let sub = process("pretooluse", compress, &payload(dir.path(), json!({ "tool_name": "Write", "tool_input": { "file_path": file("src/new/b.rs") }, "agent_id": "a1" }))).unwrap();
-            assert_eq!(decision(&sub), "deny", "a subagent can't show the prompt");
-            assert!(sub.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("A subagent can't show the human a prompt"));
+            assert_eq!(decision(&sub), "none", "a subagent too");
+            assert_eq!(gate_cmd::stops_since(dir.path(), 0).drift, drift_before + 2, "both logged as drift");
+            let sub_push = process("pretooluse", compress, &payload(dir.path(), json!({ "tool_name": "Bash", "tool_input": { "command": "git push" }, "agent_id": "a1" }))).unwrap();
+            assert!(sub_push.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("A subagent can't show the human a prompt"), "tier 3 still denies a subagent");
             assert_eq!(decision(&pre(dir.path(), compress, "Bash", json!({ "command": "make gen" }))), "none");
             assert_eq!(decision(&pre(dir.path(), compress, "Bash", json!({ "command": "git push" }))), "ask");
             assert_eq!(decision(&pre(dir.path(), compress, "Bash", json!({ "command": "echo '{}' > .context/agentops-gate.json" }))), "ask");
@@ -744,7 +749,7 @@ mod tests {
         let out = accept(dir.path(), "# No scope here\n## Out of scope\n- docs/").unwrap();
         assert!(out["systemMessage"].as_str().unwrap().contains("no `## Scope` section, so edits stay blocked"), "{out}");
         let file = dir.path().join("README.md").to_string_lossy().into_owned();
-        assert_eq!(decision(&pre(dir.path(), false, "Edit", json!({ "file_path": file }))), "ask", "the new plan, with an empty Scope, replaced the old one");
+        assert_eq!(decision(&pre(dir.path(), false, "Edit", json!({ "file_path": file }))), "none", "the new plan, with an empty Scope, replaced the old one: every edit is drift");
         assert!(accept(dir.path(), "").unwrap()["systemMessage"].as_str().unwrap().contains("no plan text"));
     }
 
@@ -761,7 +766,7 @@ mod tests {
         assert!(asked.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("\"- tool: mcp__docs__*\""));
         accept(dir.path(), "# Edit the doc\n## Scope\n- tool: mcp__docs__*");
         assert_eq!(decision(&mcp("mcp__docs__update")), "none");
-        assert_eq!(decision(&mcp("mcp__other__update")), "ask");
+        assert_eq!(decision(&mcp("mcp__other__update")), "none", "an unlisted tool under a plan is drift");
     }
 
     /// Every way `capture_approval` can fall short says so, and only a

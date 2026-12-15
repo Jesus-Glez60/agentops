@@ -157,6 +157,8 @@ fn command(node: Node, source: &str, depth: usize, stdin_fed: bool, out: &mut Sh
     if depth < MAX_DEPTH && !dynamic_args {
         let script = match base.as_str() {
             "eval" => Some(args.join(" ")),
+            // `ssh host '<cmd>'` runs `<cmd>` on the other machine: judge it.
+            "ssh" => ssh_remote(&args),
             b if SHELLS.contains(&b) => args.iter().position(|a| a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a.ends_with('c'))).and_then(|i| args.get(i + 1)).cloned(),
             _ => None,
         };
@@ -165,6 +167,19 @@ fn command(node: Node, source: &str, depth: usize, stdin_fed: bool, out: &mut Sh
         }
     }
     out.commands.push(Cmd { raw, name, args, dynamic_name, dynamic_args, stdin_fed });
+}
+
+/// The command `ssh` runs remotely: everything after the host, once its
+/// options (and the ones that take a value) are skipped. `None` for a plain
+/// login.
+fn ssh_remote(args: &[String]) -> Option<String> {
+    const TAKES_VALUE: &[&str] = &["-p", "-i", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-b", "-c", "-e", "-m", "-O", "-Q", "-S", "-w", "-W", "-E", "-B", "-I"];
+    let mut i = 0;
+    while i < args.len() && args[i].starts_with('-') {
+        i += if TAKES_VALUE.contains(&args[i].as_str()) { 2 } else { 1 };
+    }
+    let rest = args.get(i + 1..)?;
+    (!rest.is_empty()).then(|| rest.join(" "))
 }
 
 /// Replaces a wrapper (`sudo -u x env A=1 timeout 5 rm -rf y`) with the
@@ -324,6 +339,8 @@ mod tests {
         assert!(names(&s).contains(&"rm"), "{s:?}");
         let s = shape("bash -c 'rm -rf x'");
         assert!(names(&s).contains(&"rm"), "{s:?}");
+        let s = shape("ssh -p 22 host 'docker rm x; journalctl -u y'");
+        assert!(names(&s).contains(&"docker") && names(&s).contains(&"journalctl"), "{s:?}");
         let s = shape("eval 'rm -rf x'");
         assert!(names(&s).contains(&"rm"), "{s:?}");
         let s = shape("f(){ rm -rf x; }; f");
