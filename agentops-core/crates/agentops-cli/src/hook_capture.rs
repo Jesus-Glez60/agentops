@@ -751,6 +751,34 @@ mod tests {
         assert_eq!(decision(&mcp("mcp__other__update")), "deny");
     }
 
+    /// Every way `capture_approval` can fall short says so, and only a
+    /// saved plan opens the gate (the cache is the authority; ADR 0059).
+    #[test]
+    fn each_failed_approval_says_what_went_wrong() {
+        let message = |out: Option<Value>| out.and_then(|o| o["systemMessage"].as_str().map(String::from)).unwrap_or_default();
+        let file = |dir: &Path| dir.join("src/a.rs").to_string_lossy().into_owned();
+
+        let dir = gated_repo(true);
+        let bad_session = process("posttooluse", false, &json!({ "session_id": "a/b", "cwd": dir.path().to_string_lossy(), "tool_name": "ExitPlanMode", "tool_input": {}, "tool_response": { "plan": "## Scope\n- src/a.rs" } }).to_string()).unwrap();
+        assert!(message(bad_session).contains("no valid session id"));
+
+        let dir = gated_repo(true);
+        std::fs::write(dir.path().join(".context/agentops-plans"), "not a directory").unwrap();
+        assert!(message(accept(dir.path(), "## Scope\n- src/a.rs")).contains("couldn't be saved"));
+        assert_eq!(decision(&pre(dir.path(), false, "Edit", json!({ "file_path": file(dir.path()) }))), "deny", "an unsaved approval opens nothing");
+
+        let dir = gated_repo(true);
+        let dropped = message(accept(dir.path(), "## Scope\n- src/a.rs\n- .context/agentops-gate.json"));
+        assert!(dropped.contains(".context/agentops-gate.json"), "{dropped}");
+        assert_eq!(decision(&pre(dir.path(), false, "Edit", json!({ "file_path": file(dir.path()) }))), "none", "the rest of the Scope still holds");
+
+        let dir = gated_repo(true);
+        std::fs::write(dir.path().join(".agentops"), "not a directory").unwrap();
+        let unrecorded = message(accept(dir.path(), "## Scope\n- src/a.rs"));
+        assert!(unrecorded.contains("no audit note was written"), "{unrecorded}");
+        assert_eq!(decision(&pre(dir.path(), false, "Edit", json!({ "file_path": file(dir.path()) }))), "none", "the saved plan is the authority, not the note");
+    }
+
     /// Gotcha 811361: with the gate on and a plan that doesn't name it, a
     /// subagent's SubagentHandback was denied and its report lost.
     #[test]
