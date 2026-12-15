@@ -57,6 +57,10 @@ const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit"];
 const READ_TOOLS: &[&str] = &[
     "Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "Task", "Agent", "TodoWrite", "ToolSearch", "Skill", "EnterPlanMode", "ExitPlanMode", "AskUserQuestion", "ListAgents", "SendMessage", "LSP",
     "ListMcpResourcesTool", "ReadMcpResourceTool", "TaskOutput", "BashOutput",
+    // Session plumbing: a subagent's report back, and stopping this
+    // session's own background work. Denied, every subagent report was lost
+    // (gotcha 811361), and a background subagent can't show a prompt.
+    "SubagentHandback", "TaskStop",
 ];
 /// An MCP tool reads, by its name alone (the hook never sees its
 /// `readOnlyHint`): the first word of its name is one of these, and no
@@ -503,7 +507,7 @@ mod tests {
         assert_eq!(mcp_parts("mcp__a__b__list_x", Some("a__b")), Some(("a__b", "list_x")), "the payload's server name splits a name holding __");
         assert_eq!(mcp_parts("mcp__a__b__list_x", None), Some(("a", "b__list_x")));
         assert_eq!(mcp_parts("mcp__claude_ai_Claude_Docs__guide", Some("claude.ai Claude Docs")), Some(("claude_ai_Claude_Docs", "guide")), "a display name falls back to the split");
-        for built_in in ["ListMcpResourcesTool", "ReadMcpResourceTool", "TaskOutput", "BashOutput"] {
+        for built_in in ["ListMcpResourcesTool", "ReadMcpResourceTool", "TaskOutput", "BashOutput", "SubagentHandback", "TaskStop"] {
             assert_eq!(tier(built_in, None), Tier::Read, "{built_in}");
         }
 

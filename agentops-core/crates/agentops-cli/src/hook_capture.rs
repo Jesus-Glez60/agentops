@@ -751,6 +751,20 @@ mod tests {
         assert_eq!(decision(&mcp("mcp__other__update")), "deny");
     }
 
+    /// Gotcha 811361: with the gate on and a plan that doesn't name it, a
+    /// subagent's SubagentHandback was denied and its report lost.
+    #[test]
+    fn a_subagent_can_always_hand_its_report_back() {
+        let dir = gated_repo(true);
+        accept(dir.path(), "# Plan\n## Scope\n- src/a.rs");
+        let handback = payload(dir.path(), json!({ "tool_name": "SubagentHandback", "tool_input": { "content": "report" }, "agent_id": "a1", "agent_type": "general-purpose" }));
+        assert_eq!(decision(&process("pretooluse", false, &handback).unwrap()), "none");
+        let no_plan = gated_repo(true);
+        let handback = payload(no_plan.path(), json!({ "tool_name": "SubagentHandback", "tool_input": {}, "agent_id": "a1" }));
+        assert_eq!(decision(&process("pretooluse", false, &handback).unwrap()), "none");
+        assert_eq!(decision(&pre(no_plan.path(), false, "TaskStop", json!({ "task_id": "t" }))), "none");
+    }
+
     #[test]
     fn broken_gate_state_blocks_changes_but_never_reading_or_re_planning() {
         let dir = gated_repo(true);
