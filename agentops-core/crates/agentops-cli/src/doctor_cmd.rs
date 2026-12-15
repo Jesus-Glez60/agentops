@@ -147,7 +147,8 @@ fn gate_line(repo: &Path) -> String {
             let s = crate::gate_cmd::stops_since(repo, crate::recall_eval::unix_secs().saturating_sub(7 * 86_400));
             // ADR 0059's target: at most one ask per 25 gated calls.
             let rate = if s.asks == 0 { String::new() } else { format!(", 1 ask per {} calls; target 1 per 25", s.calls / s.asks) };
-            format!("approval gate: on (last 7 days: {} gated calls, {} asks, {} denies, {} drift outside the plan's Scope{rate})", s.calls, s.asks, s.denies, s.drift)
+            let top = if s.top_drift.is_empty() { String::new() } else { format!("; top drift: {}", s.top_drift.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", ")) };
+            format!("approval gate: on (last 7 days: {} gated calls, {} asks, {} denies, {} drift outside the plan's Scope{rate}{top})", s.calls, s.asks, s.denies, s.drift)
         }
         Ok(Some(_)) => "approval gate: off (`agentops gate on` turns it on)".into(),
         Ok(None) => "approval gate: off (no file; `agentops gate on` turns it on)".into(),
@@ -263,6 +264,20 @@ fn report(agent: &str, file: &Path, findings: &[Finding]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The gate line names the top drift keys, and says nothing about
+    /// drift keys when there are none.
+    #[test]
+    fn the_gate_line_names_the_top_drift_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::gate_cmd::write_gate(dir.path(), &crate::gate_cmd::GateState { enabled: true, reason: "t".into(), actor: "t".into(), set_at: 0 }).unwrap();
+        assert!(!gate_line(dir.path()).contains("top drift"), "{}", gate_line(dir.path()));
+        crate::gate_cmd::log_stop(dir.path(), "s1", "Bash", "drift", Some(("curl", "`curl x` isn't covered")));
+        crate::gate_cmd::log_stop(dir.path(), "s1", "Edit", "drift", Some(("edit outside Scope", "b.rs is outside")));
+        crate::gate_cmd::log_stop(dir.path(), "s1", "Bash", "drift", Some(("curl", "`curl y` isn't covered")));
+        let line = gate_line(dir.path());
+        assert!(line.contains("3 drift") && line.ends_with("; top drift: curl 2, edit outside Scope 1)"), "{line}");
+    }
     use serde_json::json;
 
     fn installed(codex: bool, compress: bool) -> Value {

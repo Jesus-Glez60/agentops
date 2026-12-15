@@ -96,13 +96,20 @@ fn log_path(root: &Path) -> PathBuf {
     root.join(".context").join("agentops-gate-log.jsonl")
 }
 
-/// Appends one ask or deny to the log. Best effort: a log that can't be
-/// written never changes a decision. recall-eval runs aren't counted.
-pub(crate) fn log_stop(root: &Path, session: &str, tool: &str, decision: &str) {
-    if session.starts_with("recall-eval-") {
+/// Appends one gated decision to the log; a drift line also carries its
+/// key and reason (redacted, at most 200 characters), so doctor can name
+/// what drifts. Best effort: a log that can't be written never changes a
+/// decision. recall-eval runs aren't counted.
+pub(crate) fn log_stop(root: &Path, session: &str, tool: &str, decision: &str, drift: Option<(&str, &str)>) {
+    if session.starts_with(agentops_graph::EVAL_SESSION_PREFIX) {
         return;
     }
-    let line = json!({ "at": crate::recall_eval::unix_secs(), "session": session, "tool": tool, "decision": decision }).to_string();
+    let mut line = json!({ "at": crate::recall_eval::unix_secs(), "session": session, "tool": tool, "decision": decision });
+    if let Some((key, reason)) = drift {
+        line["key"] = json!(key);
+        line["reason"] = json!(agentops_security::redact(reason).text.chars().take(200).collect::<String>());
+    }
+    let line = line.to_string();
     let _ = std::fs::OpenOptions::new().create(true).append(true).open(log_path(root)).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()));
 }
 
@@ -115,24 +122,38 @@ pub(crate) struct Stops {
     pub(crate) denies: usize,
     /// Allowed under an accepted plan but outside its Scope.
     pub(crate) drift: usize,
+    /// The most frequent drift keys, at most 3: count descending, then key.
+    /// A drift line written before keys existed counts above, not here.
+    pub(crate) top_drift: Vec<(String, usize)>,
 }
 
 /// The log's decisions since `since` (unix seconds).
 pub(crate) fn stops_since(root: &Path, since: u64) -> Stops {
     let text = std::fs::read_to_string(log_path(root)).unwrap_or_default();
     // Test runs feed the hook made-up sessions; they aren't real use.
-    let synthetic = |v: &serde_json::Value| v["session"].as_str().is_some_and(|s| ["replay-", "live-check-", "recall-eval-"].iter().any(|p| s.starts_with(p)));
+    let synthetic = |v: &serde_json::Value| v["session"].as_str().is_some_and(|s| [agentops_graph::EVAL_SESSION_PREFIX, "replay-", "live-check-"].iter().any(|p| s.starts_with(p)));
     let recent = text.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter(|v| v["at"].as_u64().is_some_and(|t| t >= since) && !synthetic(v));
-    recent.fold(Stops::default(), |mut s, v| {
+    let mut keys: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut stops = recent.fold(Stops::default(), |mut s, v| {
         s.calls += 1;
         match v["decision"].as_str() {
             Some("ask") => s.asks += 1,
             Some("deny") => s.denies += 1,
-            Some("drift") => s.drift += 1,
+            Some("drift") => {
+                s.drift += 1;
+                if let Some(key) = v["key"].as_str().filter(|k| !k.is_empty()) {
+                    *keys.entry(key.to_string()).or_default() += 1;
+                }
+            }
             _ => {}
         }
         s
-    })
+    });
+    let mut top: Vec<(String, usize)> = keys.into_iter().collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top.truncate(3);
+    stops.top_drift = top;
+    stops
 }
 
 /// Who is at this machine, for the record.
@@ -239,15 +260,42 @@ mod tests {
     fn the_stop_log_counts_recent_asks_and_denies_and_skips_recall_eval() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".context")).unwrap();
-        log_stop(dir.path(), "s1", "Bash", "ask");
-        log_stop(dir.path(), "s1", "Edit", "deny");
-        log_stop(dir.path(), "s1", "Bash", "ask");
-        log_stop(dir.path(), "s1", "Read", "allow");
-        log_stop(dir.path(), "s1", "Bash", "drift");
-        log_stop(dir.path(), "recall-eval-1", "Bash", "ask");
-        log_stop(dir.path(), "replay-noplan", "Bash", "deny");
-        assert_eq!(stops_since(dir.path(), 0), Stops { calls: 5, asks: 2, denies: 1, drift: 1 });
+        log_stop(dir.path(), "s1", "Bash", "ask", None);
+        log_stop(dir.path(), "s1", "Edit", "deny", None);
+        log_stop(dir.path(), "s1", "Bash", "ask", None);
+        log_stop(dir.path(), "s1", "Read", "allow", None);
+        log_stop(dir.path(), "s1", "Bash", "drift", None);
+        log_stop(dir.path(), "recall-eval-1", "Bash", "ask", None);
+        log_stop(dir.path(), "replay-noplan", "Bash", "deny", None);
+        log_stop(dir.path(), "live-check-noplan", "Bash", "drift", Some(("curl", "x")));
+        assert_eq!(stops_since(dir.path(), 0), Stops { calls: 5, asks: 2, denies: 1, drift: 1, top_drift: vec![] });
         assert_eq!(stops_since(dir.path(), u64::MAX), Stops::default());
+    }
+
+
+    /// Drift lines carry a key and a redacted, character-cut reason; doctor
+    /// gets the top three keys, ties broken by key.
+    #[test]
+    fn drift_keys_rank_and_reasons_are_redacted_and_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".context")).unwrap();
+        for (key, n) in [("curl", 3), ("git commit", 2), ("redirect", 2), ("python3", 1)] {
+            for _ in 0..n {
+                log_stop(dir.path(), "s1", "Bash", "drift", Some((key, "`curl https://x` isn't covered")));
+            }
+        }
+        log_stop(dir.path(), "s1", "Bash", "drift", None);
+        let s = stops_since(dir.path(), 0);
+        assert_eq!(s.drift, 9, "a line without a key still counts");
+        assert_eq!(s.top_drift, vec![("curl".to_string(), 3), ("git commit".to_string(), 2), ("redirect".to_string(), 2)]);
+        let secret = format!("curl -H 'Authorization: token {}' {}", "ghp_".to_string() + &"a".repeat(36), "é".repeat(300));
+        log_stop(dir.path(), "s2", "Bash", "drift", Some(("curl", &secret)));
+        let last = std::fs::read_to_string(log_path(dir.path())).unwrap().lines().last().unwrap().to_string();
+        let v: serde_json::Value = serde_json::from_str(&last).unwrap();
+        let reason = v["reason"].as_str().unwrap();
+        assert!(!reason.contains("ghp_aaaa"), "{reason}");
+        assert!(reason.chars().count() <= 200);
+        assert_eq!(v["key"], "curl");
     }
 
 }

@@ -399,7 +399,7 @@ fn gate_check(input: &str, agent: &str) -> Option<Value> {
     // Broken state blocks changes, and is logged like any other stop.
     let blocked = |why: String| {
         (!open).then(|| {
-            gate_cmd::log_stop(&root, session, tool_name, "deny");
+            gate_cmd::log_stop(&root, session, tool_name, "deny", None);
             gate_output("deny", format!("AgentOps approval gate: {why}, so changes are blocked.{OFF_HINT}"))
         })
     };
@@ -422,11 +422,14 @@ fn gate_check(input: &str, agent: &str) -> Option<Value> {
     let (kind, reason) = match gate::decide(tool_name, &tool_input, edit_path.as_deref(), plan.as_ref().map(|p| &p.scope), mcp_server, subagent) {
         Decision::Allow => ("allow", String::new()),
         // Outside the accepted Scope: allowed, and logged so doctor shows it.
-        Decision::Drift(_) => ("drift", String::new()),
+        Decision::Drift(reason, key) => {
+            gate_cmd::log_stop(&root, session, tool_name, "drift", Some((&key, &reason)));
+            return None;
+        }
         Decision::Ask(reason) => ("ask", reason),
         Decision::Deny(reason) => ("deny", reason),
     };
-    gate_cmd::log_stop(&root, session, tool_name, kind);
+    gate_cmd::log_stop(&root, session, tool_name, kind, None);
     matches!(kind, "ask" | "deny").then(|| gate_output(kind, reason))
 }
 
@@ -727,6 +730,7 @@ mod tests {
             let sub = process("pretooluse", compress, &payload(dir.path(), json!({ "tool_name": "Write", "tool_input": { "file_path": file("src/new/b.rs") }, "agent_id": "a1" }))).unwrap();
             assert_eq!(decision(&sub), "none", "a subagent too");
             assert_eq!(gate_cmd::stops_since(dir.path(), 0).drift, drift_before + 2, "both logged as drift");
+            assert!(gate_cmd::stops_since(dir.path(), 0).top_drift.iter().any(|(k, n)| k == "edit outside Scope" && *n >= 2), "drift lines carry their key");
             let sub_push = process("pretooluse", compress, &payload(dir.path(), json!({ "tool_name": "Bash", "tool_input": { "command": "git push" }, "agent_id": "a1" }))).unwrap();
             assert!(sub_push.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("can't show the human a prompt"), "tier 3 still denies a subagent");
             assert_eq!(decision(&pre(dir.path(), compress, "Bash", json!({ "command": "make gen" }))), "none");

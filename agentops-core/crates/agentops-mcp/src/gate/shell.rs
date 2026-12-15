@@ -11,8 +11,6 @@ use tree_sitter::{Node, Parser};
 /// One command the shell will run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cmd {
-    /// The command's own source text, as typed.
-    pub raw: String,
     /// The program, after wrappers (`env`, `sudo`, `xargs`, …) are unwrapped,
     /// with quotes removed and static escapes decoded. Case is kept.
     pub name: String,
@@ -155,7 +153,7 @@ fn visit<'a>(node: Node, source: &'a str, depth: usize, feed: Feed<'a>, out: &mu
             // `export X=$(…)`: the builtin itself, plus whatever its values run.
             let words: Vec<String> = text(node, source).split_whitespace().map(String::from).collect();
             if let Some((name, args)) = words.split_first() {
-                out.commands.push(Cmd { raw: text(node, source).to_string(), name: name.clone(), args: args.to_vec(), dynamic_name: false, stdin_fed: feed.stdin_fed, piped: feed.piped });
+                out.commands.push(Cmd { name: name.clone(), args: args.to_vec(), dynamic_name: false, stdin_fed: feed.stdin_fed, piped: feed.piped });
             }
         }
         _ => {}
@@ -212,7 +210,6 @@ fn command(node: Node, source: &str, depth: usize, feed: Feed, out: &mut Shape) 
     agentops_retrieval::wrappers::unwrap(&mut words);
     let mut words = words.into_iter();
     let (name, args): (String, Vec<String>) = (words.next().unwrap_or_default(), words.collect());
-    let raw = text(node, source).to_string();
     let base = name.rsplit('/').next().unwrap_or(&name).to_string();
     // A name that is only an expansion (`$v`, `$(…)`) runs a program nobody
     // can name ahead; `$DIR/run.sh` is a script file.
@@ -225,12 +222,12 @@ fn command(node: Node, source: &str, depth: usize, feed: Feed, out: &mut Shape) 
             let inner: Vec<String> = args[i + 1..].iter().take_while(|a| !matches!(a.as_str(), ";" | "+")).cloned().collect();
             if let Some((n, a)) = inner.split_first() {
                 nested(n.rsplit('/').next().unwrap_or(n), a, depth, false, None, out);
-                out.commands.push(Cmd { raw: raw.clone(), name: n.clone(), args: a.to_vec(), dynamic_name, stdin_fed: false, piped: false });
+                out.commands.push(Cmd { name: n.clone(), args: a.to_vec(), dynamic_name, stdin_fed: false, piped: false });
             }
         }
     }
     nested(&base, &args, depth, feed.piped, body.as_deref(), out);
-    out.commands.push(Cmd { raw, name, args, dynamic_name, stdin_fed, piped: feed.piped });
+    out.commands.push(Cmd { name, args, dynamic_name, stdin_fed, piped: feed.piped });
 }
 
 /// Shell code a command runs from somewhere other than its own words: an

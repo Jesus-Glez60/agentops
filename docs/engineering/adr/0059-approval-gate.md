@@ -26,7 +26,7 @@ Accepted, 2026-12-14. It supersedes part of [ADR 0049](0049-hooks-may-block-two-
 | Broken gate state | deny writes, reads stay open; a payload that can't be parsed is denied outright, since nothing tells it is a read |
 
 - **A yes covers one call.** With no plan, getting a plan accepted is how to stop being asked; under a plan nothing outside tier 3 asks.
-- Every decision (allow, drift, ask, deny) is appended to `.context/agentops-gate-log.jsonl`, and `agentops doctor hooks` shows the last 7 days' count. The target is at most one ask per 25 tool calls. Above that, widen the read list or the plan's Scope.
+- Every decision (allow, drift, ask, deny) is appended to `.context/agentops-gate-log.jsonl`. A drift line also carries a short key (`curl`, `git commit`, `redirect`, `edit outside Scope`) and its reason, redacted and cut to 200 characters; doctor names the top three keys, so tier 3 can be tuned from what actually drifts. `agentops doctor hooks` shows the last 7 days' counts. The target is at most one ask per 25 tool calls. Above that, widen the read list or the plan's Scope.
 - Quoted and escaped separators no longer split or redirect a command (`grep "a\|b"`). Substitution (`$(…)`, `<(…)`, `>(…)`), backticks, heredocs and new lines are still caught inside quotes, and a lone `&` separates commands as it does in the shell.
 - MCP tool names with a second action (`list_and_close`, `read_then_reset`) are never reads.
 - `SendMessage` stays tier 0 as an accepted risk (gotcha 811280): it acts outward, but blocking it would break agent coordination. A guest connect never turns the gate on, by design: guest repos get no prompt pack, so nothing tells their agents about `## Scope`.

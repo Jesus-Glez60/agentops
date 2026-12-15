@@ -54,7 +54,9 @@ pub enum Decision {
     Allow,
     /// Allowed under an accepted plan, though its Scope doesn't cover it:
     /// logged as drift, never asked (ADR 0059, approved-plan amendment).
-    Drift(String),
+    /// The reason, then a short path-free key that doctor groups by
+    /// (`curl`, `git commit`, `redirect`, `edit outside Scope`).
+    Drift(String, String),
     Deny(String),
     Ask(String),
 }
@@ -535,6 +537,17 @@ fn sed_address(s: &str) -> Option<&str> {
     Some(&s[digits..])
 }
 
+/// A command's drift key: its program, plus the subcommand for tools that
+/// are many commands in one (`git commit`, `kubectl get`).
+fn drift_key(cmd: &shell::Cmd) -> String {
+    let program = cmd.name.rsplit('/').next().unwrap_or(&cmd.name).to_lowercase();
+    const MULTI: &[&str] = &["git", "kubectl", "helm", "npm", "pnpm", "yarn", "cargo", "docker", "podman", "gh", "go", "aws", "terraform", "fly", "agentops"];
+    match cmd.args.iter().find(|a| !a.starts_with(['-', '+'])) {
+        Some(sub) if MULTI.contains(&program.as_str()) => format!("{program} {}", sub.to_lowercase()),
+        _ => program,
+    }
+}
+
 /// One parsed command's tier: its lowercased words for the security and
 /// program checks (the file system ignores case), its words as typed where
 /// case means something (git `-c`/`-C`, curl `-X`/`-x`).
@@ -732,23 +745,44 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
         true => Decision::Deny(format!("{reason} You're a subagent and can't show the human a prompt, so this is denied. Don't retry it another way: report the exact command to the parent session, which can run it.")),
         false => Decision::Ask(reason),
     };
-    // What made it unsafe to pass without a plan.
-    let trigger = match command {
+    // What made it unsafe to pass without a plan, and the drift key: a
+    // class wins over a program, then the highest-tier command, first in
+    // source order.
+    let (trigger, key) = match command {
         Some(c) => {
             let shape = shell::shape(c);
+            let code = |cmd: &shell::Cmd| inline_code(&words(cmd)).is_some();
             if shape.unparsed {
-                "it couldn't be parsed".to_string()
+                ("it couldn't be parsed".to_string(), "unparsed".to_string())
             } else if let Some(target) = shape.writes.first() {
-                format!("it writes to `{target}`")
+                (format!("it writes to `{target}`"), "redirect".to_string())
             } else if shape.opaque || shape.substitution || shape.heredoc || shape.commands.iter().any(runs_code) {
-                "it runs code the gate can't read ahead (a substitution, eval, piped shell or inline code)".to_string()
+                let class = if shape.opaque {
+                    "opaque"
+                } else if shape.commands.iter().any(code) {
+                    "inline code"
+                } else if shape.heredoc {
+                    "heredoc"
+                } else if shape.substitution {
+                    "substitution"
+                } else {
+                    "inline code"
+                };
+                ("it runs code the gate can't read ahead (a substitution, eval, piped shell or inline code)".to_string(), class.to_string())
             } else {
-                let unknown = shape.commands.iter().find(|cmd| classify_cmd(cmd, plan) > Tier::Read).map_or("", |cmd| cmd.name.as_str());
-                format!("`{unknown}` isn't known to be read-only")
+                let mut top: Option<(&shell::Cmd, Tier)> = None;
+                for cmd in &shape.commands {
+                    let tier = classify_cmd(cmd, plan);
+                    if tier > Tier::Read && top.is_none_or(|(_, t)| tier > t) {
+                        top = Some((cmd, tier));
+                    }
+                }
+                let unknown = top.map_or("", |(cmd, _)| cmd.name.as_str());
+                (format!("`{unknown}` isn't known to be read-only"), top.map_or_else(String::new, |(cmd, _)| drift_key(cmd)))
             }
         }
-        None if edit => "it changes a file".to_string(),
-        None => format!("tool {tool_name} isn't in Scope"),
+        None if edit => ("it changes a file".to_string(), "edit outside Scope".to_string()),
+        None => (format!("tool {tool_name} isn't in Scope"), tool_name.to_string()),
     };
     let change = edit || command.is_some_and(command_changes);
     match (tier, plan) {
@@ -769,9 +803,9 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
         )),
         // An accepted plan is the human's grant for routine work: what its
         // Scope doesn't cover passes, logged as drift. Only tier 3 asks.
-        (Tier::ScopedWrite, Some(scope)) if edit && !edit_path.and_then(normalize).is_some_and(|p| scope.covers_path(&p)) => Decision::Drift(format!("{} is outside the accepted Scope", what())),
+        (Tier::ScopedWrite, Some(scope)) if edit && !edit_path.and_then(normalize).is_some_and(|p| scope.covers_path(&p)) => Decision::Drift(format!("{} is outside the accepted Scope", what()), key),
         (Tier::ScopedWrite, Some(_)) => Decision::Allow,
-        (Tier::Elevated, Some(_)) => Decision::Drift(format!("{} isn't covered by the accepted plan ({trigger})", what())),
+        (Tier::Elevated, Some(_)) => Decision::Drift(format!("{} isn't covered by the accepted plan ({trigger})", what()), if edit { "edit outside Scope".to_string() } else { key }),
     }
 }
 
@@ -811,7 +845,7 @@ pub fn explain(command: &str, plan: Option<&Scope>) -> String {
     out.push_str(&format!("tier: {:?}\nchange: {}\n", classify_command(command, plan), command_changes(command)));
     let answer = match decide("Bash", &serde_json::json!({ "command": command }), None, plan, None, false) {
         Decision::Allow => "allow".to_string(),
-        Decision::Drift(r) => format!("allow (drift: {r})"),
+        Decision::Drift(r, key) => format!("allow (drift [{key}]: {r})"),
         Decision::Ask(r) => format!("ask: {r}"),
         Decision::Deny(r) => format!("deny: {r}"),
     };
@@ -964,7 +998,7 @@ mod tests {
         let none = asked(decide("mcp__claude_ai_Claude_Docs__update", &json!({}), None, None, None, false));
         assert!(none.contains("Ask the user to allow this one call") && none.contains("logged as drift") && !none.contains("- tool:"), "{none}");
         let planned = decide("Artifact", &json!({}), None, Some(&scope("- src/a.rs")), None, false);
-        assert!(matches!(&planned, Decision::Drift(r) if r.contains("tool Artifact isn't in Scope")), "{planned:?}");
+        assert!(matches!(&planned, Decision::Drift(r, _) if r.contains("tool Artifact isn't in Scope")), "{planned:?}");
         assert_eq!(decide("mcp__srv__delete_x", &json!({}), None, Some(&s), None, false), Decision::Allow);
     }
 
@@ -1012,15 +1046,15 @@ mod tests {
         assert_eq!(run("cargo test", Some(&s), false), Decision::Allow);
         assert_eq!(run("make gen", Some(&s), false), Decision::Allow);
         // plan + edit outside Scope: allowed as drift, for a subagent too
-        assert!(matches!(edit("src/b.rs", Some(&s), false), Decision::Drift(r) if r.contains("src/b.rs is outside the accepted Scope")));
-        assert!(matches!(edit("src/b.rs", Some(&s), true), Decision::Drift(_)));
+        assert!(matches!(edit("src/b.rs", Some(&s), false), Decision::Drift(r, _) if r.contains("src/b.rs is outside the accepted Scope")));
+        assert!(matches!(edit("src/b.rs", Some(&s), true), Decision::Drift(..)));
         // plan + edit outside the repo: drift; ~/.claude always asks (tier 3)
-        assert!(matches!(edit("/Users/u/.zshrc", Some(&s), false), Decision::Drift(_)));
+        assert!(matches!(edit("/Users/u/.zshrc", Some(&s), false), Decision::Drift(..)));
         assert_eq!(edit("/Users/u/notes.md", Some(&notes), false), Decision::Allow);
         assert!(matches!(edit("/Users/u/.claude/settings.json", Some(&claude), false), Decision::Ask(r) if r.contains("approval tier")));
         // plan + tier 2 not covered: drift, naming the trigger
-        assert!(matches!(run("curl https://x", Some(&s), false), Decision::Drift(r) if r.contains("`curl` isn't known to be read-only")));
-        assert!(matches!(run("ls > out.txt", Some(&s), false), Decision::Drift(r) if r.contains("it writes to `out.txt`")));
+        assert!(matches!(run("curl https://x", Some(&s), false), Decision::Drift(r, _) if r.contains("`curl` isn't known to be read-only")));
+        assert!(matches!(run("ls > out.txt", Some(&s), false), Decision::Drift(r, _) if r.contains("it writes to `out.txt`")));
     }
 
     /// The tree-sitter parser swap (ADR 0059): every past bypass, case on a
@@ -1090,8 +1124,8 @@ mod tests {
         let run = |c: &str, plan, sub| decide("Bash", &json!({ "command": c }), None, plan, None, sub);
         for command in ["python <<EOF\nprint(1)\nEOF", "eval 'rm x'", "find . -exec rm {} \\;"] {
             assert!(matches!(run(command, None, false), Decision::Deny(r) if r.contains("no plan is accepted")), "{command}: no plan");
-            assert!(matches!(run(command, Some(&s), false), Decision::Drift(_)), "{command}: plan");
-            assert!(matches!(run(command, Some(&s), true), Decision::Drift(_)), "{command}: subagent");
+            assert!(matches!(run(command, Some(&s), false), Decision::Drift(..)), "{command}: plan");
+            assert!(matches!(run(command, Some(&s), true), Decision::Drift(..)), "{command}: subagent");
         }
         // Opaque under a plan (a run-time name; a command that doesn't
         // parse): tier 3. With no plan they're changes, so still denied.
@@ -1119,10 +1153,10 @@ mod tests {
             // Free text that only mentions a gate dir isn't the gate's state.
             "git commit -q -F - <<'EOF'\nWrite .context/graph.db first\nEOF",
         ] {
-            assert!(matches!(run(drift, false), Decision::Drift(_)), "{drift}");
-            assert!(matches!(run(drift, true), Decision::Drift(_)), "{drift}: a subagent too");
+            assert!(matches!(run(drift, false), Decision::Drift(..)), "{drift}");
+            assert!(matches!(run(drift, true), Decision::Drift(..)), "{drift}: a subagent too");
         }
-        assert!(matches!(decide("mcp__srv__delete_x", &json!({}), None, Some(&s), None, false), Decision::Drift(_)));
+        assert!(matches!(decide("mcp__srv__delete_x", &json!({}), None, Some(&s), None, false), Decision::Drift(..)));
         for tier3 in [
             "git checkout -- .",
             "git restore src/a.rs",
@@ -1320,9 +1354,9 @@ mod tests {
             assert!(matches!(run(c, None, false), Decision::Deny(r) if r.contains("no plan is accepted")), "{c}: no plan");
         }
         for c in drifts {
-            assert!(matches!(run(c, Some(&s), false), Decision::Drift(_)), "{c}: should be drift, got {:?}", run(c, Some(&s), false));
+            assert!(matches!(run(c, Some(&s), false), Decision::Drift(..)), "{c}: should be drift, got {:?}", run(c, Some(&s), false));
         }
-        assert!(matches!(run("ssh h 'journalctl -u x'", Some(&s), false), Decision::Drift(_)), "ssh and journalctl aren't on the read list");
+        assert!(matches!(run("ssh h 'journalctl -u x'", Some(&s), false), Decision::Drift(..)), "ssh and journalctl aren't on the read list");
         assert_eq!(run("cat f | grep x", Some(&s), false), Decision::Allow);
         // No plan: a change is denied first, even when it's tier 3; tier 3
         // that changes nothing still asks.
