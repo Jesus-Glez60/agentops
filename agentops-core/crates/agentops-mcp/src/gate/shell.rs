@@ -22,6 +22,8 @@ pub struct Cmd {
     pub dynamic_name: bool,
     /// Its input is a heredoc or herestring (`python <<EOF`).
     pub stdin_fed: bool,
+    /// An earlier command in a pipeline feeds it (`… | psql`).
+    pub piped: bool,
 }
 
 /// Everything the gate needs to know about a Bash command.
@@ -43,6 +45,11 @@ pub struct Shape {
     /// placeholder `-c` string (`xargs sh -c '{}'`), a program name that is
     /// only an expansion (`$v -rf x`), or nesting past `MAX_DEPTH`.
     pub opaque: bool,
+    /// Variables given values (`d=.claude`, `export D=…`), name and decoded
+    /// value: a write through `$d` reaches whatever `d` names.
+    pub assigned: Vec<(String, String)>,
+    /// Files read through `<` (`psql < drop.sql`).
+    pub inputs: Vec<String>,
 }
 
 /// What feeds a command's standard input.
@@ -56,8 +63,6 @@ struct Feed<'a> {
     piped: bool,
 }
 
-/// Programs that run the command after their own options.
-const WRAPPERS: &[&str] = &["command", "builtin", "exec", "env", "nohup", "time", "timeout", "sudo", "nice", "xargs", "parallel", "stdbuf", "caffeinate"];
 /// Shells whose `-c` string is parsed as a command too.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh"];
 
@@ -115,6 +120,11 @@ fn visit<'a>(node: Node, source: &'a str, depth: usize, feed: Feed<'a>, out: &mu
             return;
         }
         "file_redirect" => file_redirect(node, source, out),
+        "variable_assignment" => {
+            if let (Some(name), Some(value)) = (node.child_by_field_name("name"), node.child_by_field_name("value")) {
+                out.assigned.push((text(name, source).to_string(), decode(value, source).0));
+            }
+        }
         "pipeline" => {
             // Every stage after the first reads the one before it.
             let mut cursor = node.walk();
@@ -145,7 +155,7 @@ fn visit<'a>(node: Node, source: &'a str, depth: usize, feed: Feed<'a>, out: &mu
             // `export X=$(…)`: the builtin itself, plus whatever its values run.
             let words: Vec<String> = text(node, source).split_whitespace().map(String::from).collect();
             if let Some((name, args)) = words.split_first() {
-                out.commands.push(Cmd { raw: text(node, source).to_string(), name: name.clone(), args: args.to_vec(), dynamic_name: false, stdin_fed: feed.stdin_fed });
+                out.commands.push(Cmd { raw: text(node, source).to_string(), name: name.clone(), args: args.to_vec(), dynamic_name: false, stdin_fed: feed.stdin_fed, piped: feed.piped });
             }
         }
         _ => {}
@@ -166,6 +176,9 @@ fn file_redirect(node: Node, source: &str, out: &mut Shape) {
     let mut cursor = node.walk();
     let operator = node.children(&mut cursor).find(|c| !c.is_named()).map(|c| text(c, source).to_string()).unwrap_or_default();
     let destination = node.child_by_field_name("destination").map(|d| decode(d, source).0).unwrap_or_default();
+    if operator == "<" {
+        out.inputs.push(destination.clone());
+    }
     let writes = match operator.as_str() {
         ">" | ">>" | "&>" | "&>>" | ">|" | "<>" => true,
         ">&" | "&>|" => !(destination.chars().all(|c| c.is_ascii_digit()) || destination == "-"),
@@ -183,7 +196,7 @@ fn command(node: Node, source: &str, depth: usize, feed: Feed, out: &mut Shape) 
     };
     let (mut name, dynamic_name) = decode(name_node, source);
     let mut cursor = node.walk();
-    let mut args: Vec<String> = node.children_by_field_name("argument", &mut cursor).map(|a| decode(a, source).0).collect();
+    let args: Vec<String> = node.children_by_field_name("argument", &mut cursor).map(|a| decode(a, source).0).collect();
     // A herestring hangs off the command itself: `sh <<< "…"`.
     let mut cursor = node.walk();
     let herestring = node.children_by_field_name("redirect", &mut cursor).find(|r| r.kind() == "herestring_redirect").and_then(|r| r.named_child(0)).map(|s| decode(s, source).0);
@@ -193,7 +206,12 @@ fn command(node: Node, source: &str, depth: usize, feed: Feed, out: &mut Shape) 
     if let Some(stripped) = name.strip_prefix('=') {
         name = stripped.to_string();
     }
-    unwrap(&mut name, &mut args);
+    // Wrappers (`sudo`, `env -u X`, `su -c '…'` …) give way to what they
+    // run; one that runs a shell string becomes `sh -c`, walked below.
+    let mut words: Vec<String> = std::iter::once(name).chain(args).collect();
+    agentops_retrieval::wrappers::unwrap(&mut words);
+    let mut words = words.into_iter();
+    let (name, args): (String, Vec<String>) = (words.next().unwrap_or_default(), words.collect());
     let raw = text(node, source).to_string();
     let base = name.rsplit('/').next().unwrap_or(&name).to_string();
     // A name that is only an expansion (`$v`, `$(…)`) runs a program nobody
@@ -207,12 +225,12 @@ fn command(node: Node, source: &str, depth: usize, feed: Feed, out: &mut Shape) 
             let inner: Vec<String> = args[i + 1..].iter().take_while(|a| !matches!(a.as_str(), ";" | "+")).cloned().collect();
             if let Some((n, a)) = inner.split_first() {
                 nested(n.rsplit('/').next().unwrap_or(n), a, depth, false, None, out);
-                out.commands.push(Cmd { raw: raw.clone(), name: n.clone(), args: a.to_vec(), dynamic_name, stdin_fed: false });
+                out.commands.push(Cmd { raw: raw.clone(), name: n.clone(), args: a.to_vec(), dynamic_name, stdin_fed: false, piped: false });
             }
         }
     }
     nested(&base, &args, depth, feed.piped, body.as_deref(), out);
-    out.commands.push(Cmd { raw, name, args, dynamic_name, stdin_fed });
+    out.commands.push(Cmd { raw, name, args, dynamic_name, stdin_fed, piped: feed.piped });
 }
 
 /// Shell code a command runs from somewhere other than its own words: an
@@ -272,54 +290,14 @@ fn nested(base: &str, args: &[String], depth: usize, piped: bool, body: Option<&
 /// options (and the ones that take a value) are skipped. `None` for a plain
 /// login.
 fn ssh_remote(args: &[String]) -> Option<String> {
-    const TAKES_VALUE: &[&str] = &["-p", "-i", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-b", "-c", "-e", "-m", "-O", "-Q", "-S", "-w", "-W", "-E", "-B", "-I"];
     let mut i = 0;
     while i < args.len() && args[i].starts_with('-') {
-        i += if TAKES_VALUE.contains(&args[i].as_str()) { 2 } else { 1 };
+        i += if agentops_retrieval::wrappers::SSH_VALUE_OPTIONS.contains(&args[i].as_str()) { 2 } else { 1 };
     }
     let rest = args.get(i + 1..)?;
     (!rest.is_empty()).then(|| rest.join(" "))
 }
 
-/// Replaces a wrapper (`sudo -u x env A=1 timeout 5 rm -rf y`) with the
-/// command it runs, repeatedly. A wrapper with nothing after it stays.
-fn unwrap(name: &mut String, args: &mut Vec<String>) {
-    for _ in 0..8 {
-        let base = name.rsplit('/').next().unwrap_or(name).to_string();
-        if !WRAPPERS.contains(&base.as_str()) {
-            return;
-        }
-        // Options that take the next word as their value.
-        let takes_value: &[&str] = match base.as_str() {
-            "sudo" => &["-u", "-g", "-p", "-C", "-D", "-h", "-r", "-t", "-U"],
-            "xargs" => &["-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a"],
-            "nice" => &["-n"],
-            "timeout" => &["-s", "-k", "--signal", "--kill-after"],
-            "parallel" => &["-j", "-S", "--jobs"],
-            _ => &[],
-        };
-        let mut i = 0;
-        while i < args.len() {
-            let a = &args[i];
-            if takes_value.contains(&a.as_str()) {
-                i += 2;
-            } else if a.starts_with('-') || (base == "env" && a.contains('=')) {
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        // `timeout 5 cmd`: the duration comes first.
-        if base == "timeout" && i < args.len() {
-            i += 1;
-        }
-        if i >= args.len() {
-            return;
-        }
-        *name = args[i].clone();
-        args.drain(..=i);
-    }
-}
 
 /// A word's value once the shell has removed quotes and escapes, and
 /// whether part of it is only known when it runs.

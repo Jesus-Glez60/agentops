@@ -76,6 +76,31 @@ A replay of one long session's 299 Bash commands through the old and new parsers
   - Containers and cloud: `docker kill`, `compose down -v`, `aws s3 rm --recursive`.
 - **With no plan, a change is denied before tier 3 asks.** Otherwise parsing `sh -c "rm -rf $DIR"` would soften its deny to an ask. So `rm -rf build` and `echo x > .claude/settings.json` are now denied with no plan; `git push` still asks.
 
+**Amended 2026-12-15 (P1).** The remaining probe forms, and more of the same kinds.
+
+- **One wrapper table**, in `agentops-retrieval/src/wrappers.rs`, shared with work recall's command cues. It lists each wrapper with the options that take a value (attached or separate; long forms such as `sudo --user`) and how it runs its command:
+  - **plain:** `command`, `builtin`, `exec -a`, `env -u/-C`, `nohup`, `time`, `sudo`, `doas`, `nice`, `xargs`, `parallel`, `stdbuf`, `caffeinate`, `setsid`, `ionice`;
+  - **duration first:** `timeout`, `gtimeout`;
+  - **lock file first:** `flock`;
+  - **the next word is the program:** `busybox`.
+- **Wrappers that run a shell string** become `sh -c`, and the string is judged: `su -c` (with the user before or after), `flock -c`, `env -S`, and `watch` (its words joined with spaces, as watch does).
+- **More tier 3:**
+  - kubectl `patch`/`scale`/`drain`/`replace`/`set`/`cordon`/`taint`;
+  - `gh pr merge`, and `git -c alias.*=…`;
+  - **httpie** (`http`, `https`, `xh`): a writing method, `-f`/`--form`/`--raw`/`--multipart`, a data item (`a=b`, `a:=1`, `a=@f`, `a@f`), or a body on stdin. `a==b` queries and `-d` downloads don't count;
+  - **SQL clients** (`psql`, `mysql`, `mariadb`, `sqlite3`, `sqlcmd`, `clickhouse-client`): a write statement in the text (`delete from`, `insert into`, `update … set`, `drop`/`truncate`/`alter` plus an object, `grant`, `revoke`; `_` stays inside words, so `drop_at` isn't `drop`), or SQL the gate never reads (`-f`, `< file`, `.read`, psql's `\!` and `\i`). The global `drop table` phrase check now collapses spacing;
+  - **devices:** `shred`, `dd of=/dev/…`, any write target under `/dev/` except null, stdout, stderr and tty, `mkfs*`, and `diskutil erase…`;
+  - **gate paths built at run time:** a write through a variable whose value names `.context` or `.claude` (`d=.claude; echo {} > $d/settings.json`). Under a plan, also a write target or argument steered by a glob or substitution toward a `.c…` directory (`> .cl*ude/…`).
+- **`sed -n` that only prints lines is a read:**
+  - flags `-n`, `-E`, `-r`, clustered or long;
+  - script items `[addr[,addr]]p`, where an address is a number, `$` or `/re/`.
+
+  Anything else (`w`, `e`, `~`, `!`, `-i`, `-z`) isn't a read. Secrets stay tier 3 (`sed -n 1p .env`).
+- **No-plan changes, deliberate:**
+  - **ask→allow:** `sed -n` reads, and reads behind a wrapper (`setsid ls`, `busybox cat f`);
+  - **ask→deny:** shell-string wrappers (`su -c ls`, `env -S ls`, `watch git status`), since `sh -c` is a change.
+- A check behind a wrapper (`nohup cargo test`) counts as checks run for the verify gate (once work recall reads the shared table). It does run them.
+
 ## Context
 
 The requirement draws on a 1979 IBM training slide: a computer can never be held accountable, so it must never make a management decision. Here, that means an agent may investigate freely, but it may change things only inside the scope of a plan a person approved, and that approval is on record.
@@ -126,9 +151,14 @@ No server call is involved, so a server outage neither blocks nor unblocks a ses
     - script files and code run by an in-scope test;
     - dynamic subcommands and flags (`kubectl $V ns x`, `rm $OPT x`);
     - global options not in the value table;
-    - SQL clients (`psql -c 'DELETE …'`; only `DROP`/`TRUNCATE` text is tier 3);
-    - wrappers not unwrapped (`env -S`, `gtimeout`, `setsid`, …);
+    - wrappers not in the shared table;
+    - a variable set in one Bash call and written through in another;
+    - kubectl `create`/`label`/`annotate`/`edit`/`run`/`expose`;
+    - secret names behind a glob (`cat .en*`);
+    - programs that write files without counting as a change (`curl -o`, `wget -O`, `tar -x`, `unzip`, `git apply`);
+    - a check running repo code an edit just changed (`make test` after a Makefile edit);
     - unlisted MCP write tools.
+  - Known false ask: `git commit -m "$(cat <<EOF … .context … EOF)"` is tier 3, since the argument names a gate dir. `git commit -F - <<EOF` doesn't.
 - Edits made through Bash (`sed -i`, scripts) aren't checked against the scope. Only the commands themselves are classified.
 - The gate is inert in unconnected folders, guest-connected repos and Codex (no ExitPlanMode). It only takes effect once the CLI is reinstalled at protocol 8 or later.
 - Headless `claude -p` has no ExitPlanMode, so with the gate on it can't edit. That includes a handoff receiver in a gated repo. There is no exemption, because an agent could claim to be headless.

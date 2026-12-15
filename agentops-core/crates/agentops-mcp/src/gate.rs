@@ -349,7 +349,9 @@ fn classify_command(command: &str, scope: Option<&Scope>) -> Tier {
         return Tier::Elevated;
     }
     let lower = command.to_lowercase();
-    if ["drop table", "drop database", "drop schema", "truncate table"].iter().any(|s| lower.contains(s)) {
+    // Anywhere in the text, spacing collapsed so `DROP  TABLE` counts.
+    let collapsed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    if ["drop table", "drop database", "drop schema", "truncate table"].iter().any(|s| collapsed.contains(s)) {
         return Tier::Irreversible;
     }
     // The tree, not the text (ADR 0059): every command the shell would run,
@@ -360,6 +362,9 @@ fn classify_command(command: &str, scope: Option<&Scope>) -> Tier {
     // command that doesn't parse: tier 3, which no `cmd:` line lowers. With
     // no plan the unparsed command is a change, denied in `decide`.
     if shape.opaque || (shape.unparsed && scope.is_some()) {
+        return Tier::Irreversible;
+    }
+    if shape_is_irreversible(&shape, &lower, scope.is_some()) {
         return Tier::Irreversible;
     }
     let tier = shape.commands.iter().map(|c| classify_cmd(c, scope)).max().unwrap_or(Tier::Read);
@@ -378,12 +383,156 @@ fn classify_command(command: &str, scope: Option<&Scope>) -> Tier {
     // text needs the names, not the dir: commit messages and edit scripts
     // in this repo mention `.context` all the time.
     let dequoted: String = lower.chars().filter(|c| !matches!(c, '\'' | '"' | '\\')).collect();
-    let touches_gate = GATE_STATE.iter().any(|n| dequoted.contains(n))
-        || GATE_DIRS.iter().any(|d| shape.writes.iter().chain(shape.commands.iter().flat_map(|c| c.args.iter())).any(|w| w.to_lowercase().contains(d)));
+    let targets = || shape.writes.iter().chain(shape.commands.iter().flat_map(|c| c.args.iter()));
+    // `d=.claude; echo {} > $d/settings.json`, `cp x $D/hooks.json`: a
+    // write through a variable whose value names a gate dir. Reading
+    // through one (`ls $D`) isn't.
+    let written = shape.writes.iter().chain(shape.commands.iter().filter(|c| arg_writes(&words(c))).flat_map(|c| c.args.iter()));
+    let gate_vars: Vec<&str> = shape.assigned.iter().filter(|(_, v)| GATE_DIRS.iter().any(|d| v.to_lowercase().contains(d))).map(|(n, _)| n.as_str()).collect();
+    let through_variable = written.into_iter().any(|t| gate_vars.iter().any(|n| t.contains(&format!("${n}")) || t.contains(&format!("${{{n}}}"))));
+    let touches_gate = GATE_STATE.iter().any(|n| dequoted.contains(n)) || through_variable || GATE_DIRS.iter().any(|d| targets().any(|w| w.to_lowercase().contains(d)));
     if tier > Tier::Read && touches_gate {
         return Tier::Irreversible;
     }
     tier
+}
+
+/// SQL clients: their statements reach a database the gate can't see.
+const SQL_CLIENTS: &[&str] = &["psql", "mysql", "mariadb", "sqlite3", "sqlcmd", "clickhouse-client"];
+
+/// Tier 3 judged from the whole shape: a SQL client running a write
+/// statement or SQL the gate never reads (a file, psql's `\!`), httpie
+/// sending a body on stdin, a write to a device, and (under a plan) a
+/// write target that a glob or substitution could steer into a gate dir.
+fn shape_is_irreversible(shape: &shell::Shape, lower: &str, planned: bool) -> bool {
+    let base = |c: &shell::Cmd| c.name.rsplit('/').next().unwrap_or(&c.name).to_lowercase();
+    let sql = shape.commands.iter().any(|c| SQL_CLIENTS.contains(&base(c).as_str()))
+        && (sql_writes(lower)
+            || !shape.inputs.is_empty()
+            || lower.contains("\\!")
+            || lower.contains("\\i ")
+            || lower.contains(".read ")
+            || shape.commands.iter().any(|c| c.args.iter().any(|a| a == "-f" || a == "--file" || a.starts_with("--file="))));
+    let httpie_stdin = shape.commands.iter().any(|c| matches!(base(c).as_str(), "http" | "https" | "xh") && (c.piped || c.stdin_fed || !shape.inputs.is_empty()) && !c.args.iter().any(|a| a == "--ignore-stdin" || a == "-I"));
+    let device = shape.writes.iter().any(|w| w.starts_with("/dev/") && !matches!(w.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty"));
+    // `> .cl*ude/settings.json`, `> $(echo .cl)aude/…`: a path the shell
+    // only resolves when it runs, pointed at a dot directory starting `.c`.
+    let steered = |t: &String| {
+        let t = t.to_lowercase();
+        t.split('/').any(|part| part.starts_with(".c") && part.contains(['*', '?', '['])) || ((t.contains("$(") || t.contains('`')) && t.contains(".c"))
+    };
+    let steered_to_gate = planned && shape.writes.iter().chain(shape.commands.iter().flat_map(|c| c.args.iter())).any(steered);
+    sql || httpie_stdin || device || steered_to_gate
+}
+
+/// A SQL write statement in `lower`: words split on spacing and SQL
+/// punctuation, `_` kept, so `drop_at` isn't `drop`.
+fn sql_writes(lower: &str) -> bool {
+    let words: Vec<&str> = lower.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';' | '=' | '\'' | '"')).filter(|w| !w.is_empty()).collect();
+    const OBJECTS: &[&str] = &["table", "database", "schema", "index", "view", "user", "role"];
+    words.windows(2).any(|p| matches!(p, ["delete", "from"] | ["insert", "into"]) || (matches!(p[0], "drop" | "truncate" | "alter") && OBJECTS.contains(&p[1])))
+        || words.iter().enumerate().any(|(i, w)| *w == "update" && words.iter().skip(i + 1).take(4).any(|n| *n == "set"))
+        || words.iter().any(|w| matches!(*w, "grant" | "revoke"))
+}
+
+/// An httpie request that sends something: a writing method, a form or raw
+/// body, or a data item (`a=b`, `a:=1`, `a=@f`, `a@f`). Query items
+/// (`a==b`) and headers (`H:v`) don't count; `-d` downloads.
+fn httpie_writes(sub: &str, positional: &[&str], args: &[&str]) -> bool {
+    let method = matches!(sub, "post" | "put" | "patch" | "delete");
+    let items = positional.iter().skip(if method || matches!(sub, "get" | "head" | "options") { 2 } else { 1 });
+    method
+        || args.iter().any(|a| matches!(*a, "-f" | "--form" | "--multipart") || a.starts_with("--raw"))
+        || items.into_iter().any(|i| i.contains(":=") || i.contains('@') || (i.contains('=') && !i.contains("==")))
+}
+
+/// `sed -n` that only prints lines: flags `-n`/`-E`/`-r` (clustered or
+/// long), scripts from `-e`/`--expression` or the first word, and every
+/// script item `[addr[,addr]]p` with an address a number, `$` or `/re/`.
+/// GNU sed's `e` runs commands and `w` writes, so anything else isn't a
+/// read.
+fn sed_prints_only(raw: &[String]) -> bool {
+    let (mut quiet, mut scripts, mut operands) = (false, Vec::new(), Vec::new());
+    let mut i = 1;
+    while i < raw.len() {
+        let a = raw[i].as_str();
+        if a == "-e" || a == "--expression" {
+            let Some(script) = raw.get(i + 1) else { return false };
+            scripts.push(script.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(script) = a.strip_prefix("--expression=") {
+            scripts.push(script.to_string());
+        } else if matches!(a, "--quiet" | "--silent") {
+            quiet = true;
+        } else if a == "--regexp-extended" {
+        } else if a.starts_with("--") {
+            return false;
+        } else if let Some(cluster) = a.strip_prefix('-').filter(|c| !c.is_empty()) {
+            let (flags, script) = cluster.split_at(cluster.find('e').unwrap_or(cluster.len()));
+            if !flags.chars().all(|c| matches!(c, 'n' | 'E' | 'r')) {
+                return false;
+            }
+            quiet |= flags.contains('n');
+            if let Some(attached) = script.strip_prefix('e') {
+                if attached.is_empty() {
+                    let Some(script) = raw.get(i + 1) else { return false };
+                    scripts.push(script.clone());
+                    i += 2;
+                    continue;
+                }
+                scripts.push(attached.to_string());
+            }
+        } else {
+            operands.push(a.to_string());
+        }
+        i += 1;
+    }
+    if scripts.is_empty() && !operands.is_empty() {
+        scripts.push(operands.remove(0));
+    }
+    quiet && !scripts.is_empty() && scripts.iter().all(|s| prints_only(s))
+}
+
+/// Every `;`- or newline-separated item of a sed script is `[addr[,addr]]p`.
+fn prints_only(script: &str) -> bool {
+    let items: Vec<&str> = script.split(['\n', ';']).map(str::trim).filter(|i| !i.is_empty()).collect();
+    !items.is_empty()
+        && items.iter().all(|item| {
+            let Some(addresses) = item.strip_suffix('p') else { return false };
+            let rest = sed_address(addresses.trim_end());
+            let rest = match rest {
+                Some(r) if r.starts_with(',') => sed_address(&r[1..]),
+                other => other,
+            };
+            rest == Some("")
+        })
+}
+
+/// Consumes one sed address (a line number, `$`, or `/re/`) from the
+/// front of `s`, or nothing; `None` when what's there isn't one.
+fn sed_address(s: &str) -> Option<&str> {
+    if let Some(body) = s.strip_prefix('/') {
+        let mut escaped = false;
+        for (i, c) in body.char_indices() {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '/' => return Some(&body[i + 1..]),
+                _ => {}
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('$') {
+        return Some(rest);
+    }
+    let digits = s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits == 0 && !s.is_empty() && !s.starts_with(',') {
+        return None;
+    }
+    Some(&s[digits..])
 }
 
 /// One parsed command's tier: its lowercased words for the security and
@@ -405,6 +554,7 @@ fn takes_value(program: &str, option: &str) -> bool {
         "docker" | "podman" => &["-H", "--host", "--context", "-c", "--config", "-l", "--log-level"],
         "npm" | "pnpm" | "yarn" => &["--filter", "-F", "--registry", "--prefix", "-C", "--dir", "-w", "--workspace"],
         "gh" => &["-R", "--repo"],
+        "http" | "https" | "xh" => &["-a", "--auth", "--timeout", "--session", "--session-read-only", "-o", "--output", "--verify", "--cert", "--cert-key", "--proxy"],
         "fly" | "flyctl" => &["-a", "--app", "-c", "--config"],
         _ => &[],
     };
@@ -483,6 +633,8 @@ fn classify_segment(w: &[String], raw: &[String], scope: Option<&Scope>) -> Tier
         // Work that can't be got back: pushed, rewritten, discarded or dropped.
         "git" => {
             matches!(sub, "push" | "rebase" | "clean" | "reset")
+                // `git -c alias.p=push p`: an alias can run anything.
+                || raw.windows(2).any(|p| p[0] == "-c" && p[1].to_lowercase().starts_with("alias."))
                 || (sub == "checkout" && args.iter().any(|a| *a == "--" || *a == "."))
                 // `restore` discards working-tree changes unless it only unstages.
                 || (sub == "restore" && (!raw.iter().any(|a| a == "--staged" || a == "-S") || raw.iter().any(|a| a == "--worktree" || a == "-W")))
@@ -505,14 +657,21 @@ fn classify_segment(w: &[String], raw: &[String], scope: Option<&Scope>) -> Tier
         "curl" => curl_writes(raw),
         "gh" => {
             (matches!(sub, "repo" | "release") && positional.get(1) == Some(&"delete"))
+                || (sub == "pr" && positional.get(1) == Some(&"merge"))
                 || (sub == "api" && (raw.windows(2).any(|p| matches!(p[0].as_str(), "-X" | "--method") && !p[1].eq_ignore_ascii_case("GET")) || raw.iter().any(|a| matches!(a.as_str(), "-f" | "-F" | "--field" | "--raw-field") || a.starts_with("--method=") && !a.eq_ignore_ascii_case("--method=GET"))))
         }
         "aws" => sub == "s3" && positional.get(1) == Some(&"rm") && args.contains(&"--recursive"),
+        "http" | "https" | "xh" => httpie_writes(sub, &positional, &args),
+        // Data that can't be got back.
+        "shred" => true,
+        "dd" => args.iter().any(|a| a.starts_with("of=/dev/")),
+        "diskutil" => sub.starts_with("erase") || matches!(sub, "partitiondisk" | "zerodisk" | "secureerase"),
+        p if p.starts_with("mkfs") => true,
         "wget" => args.iter().any(|a| a.starts_with("--post") || a.starts_with("--method") || a.starts_with("--body")),
         "find" => args.contains(&"-delete"),
         // `hook-capture` fed a made-up payload could forge an approval.
         "agentops" => (sub == "gate" && positional.get(1) != Some(&"explain")) || matches!(sub, "connect" | "disconnect" | "hook-capture"),
-        "kubectl" | "helm" => matches!(sub, "apply" | "delete" | "install" | "upgrade" | "uninstall" | "rollout"),
+        "kubectl" | "helm" => matches!(sub, "apply" | "delete" | "install" | "upgrade" | "uninstall" | "rollout" | "patch" | "scale" | "drain" | "replace" | "set" | "cordon" | "taint"),
         "terraform" | "tofu" => matches!(sub, "apply" | "destroy"),
         "fly" | "flyctl" | "netlify" | "render" | "railway" => sub == "deploy",
         "vercel" => sub.is_empty() || sub == "deploy" || args.contains(&"--prod"),
@@ -528,6 +687,8 @@ fn classify_segment(w: &[String], raw: &[String], scope: Option<&Scope>) -> Tier
         "agentops" => matches!(sub, "doctor" | "status") || (sub == "gate" && positional.get(1) == Some(&"explain")) || (sub.is_empty() && args.iter().all(|a| matches!(*a, "--version" | "-v" | "--help" | "-h"))),
         "sort" => !args.iter().any(|a| *a == "-o" || a.starts_with("--output") || (a.starts_with('-') && !a.starts_with("--") && a.contains('o'))),
         "find" => args.iter().filter(|a| a.starts_with('-')).all(|a| FIND_READ_FLAGS.contains(a)),
+        // `sed -n '1,5p' f`: printing lines, nothing else.
+        "sed" => sed_prints_only(raw),
         "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "rg" | "grep" | "pwd" | "echo" | "which" | "cut" | "jq" | "diff" | "tr" | "stat" => true,
         _ => false,
     };
@@ -909,7 +1070,7 @@ mod tests {
             // The replay of this session's commands: writes the hand parser
             // only denied by accident, and remote execution.
             ("sed -i '' 's/a/b/' f.rs", None, Tier::Elevated, true),
-            ("sed -n '1,5p' f.rs", None, Tier::Elevated, false),
+            ("sed -n '1,5p' f.rs", None, Tier::Read, false),
             ("cp a b", None, Tier::Elevated, true),
             ("dd if=a of=b", None, Tier::Elevated, true),
             ("ssh host 'ls -t ~/x | head -3; f=$(ls -td ~/x/*)'", None, Tier::Elevated, true),
@@ -1054,6 +1215,60 @@ mod tests {
             "docker-compose down -v",
             "aws s3 rm s3://b --recursive",
             "kubectl exec p -- rm -rf /d",
+            // P1: wrappers (the shared table in agentops-retrieval)
+            "env -u HOME rm -rf x",
+            "env -C d rm -rf x",
+            "env -S \"rm -rf x\"",
+            "gtimeout 5 rm -rf x",
+            "setsid rm -rf x",
+            "ionice -c3 rm -rf x",
+            "flock /tmp/l rm -rf x",
+            "flock /tmp/l -c \"rm -rf x\"",
+            "flock -c \"rm -rf x\" /tmp/l",
+            "su -c \"rm -rf x\"",
+            "su root -c \"kill 1\"",
+            "su -c 'rm -rf x' root",
+            "exec -a f rm -rf x",
+            "watch -n1 kill 1",
+            "watch -d rm -rf x",
+            "busybox rm -rf x",
+            "doas rm -rf x",
+            "sudo --user root rm -rf x",
+            "env -i rm -rf x",
+            "$(echo rm) -rf x",
+            // P1: remote writes, SQL, devices
+            "kubectl patch deploy x -p {}",
+            "kubectl scale deploy x --replicas=0",
+            "kubectl drain node1",
+            "gh pr merge 12",
+            "git -c alias.p=push p origin main",
+            "http DELETE https://x",
+            "http delete https://x",
+            "http POST https://x a=b",
+            "http https://x a:=1",
+            "http -f https://x a=b",
+            "cat b.json | http https://x",
+            "psql -c \"DROP  TABLE users\"",
+            "psql -c \"delete from users\"",
+            "psql <<EOF\nUPDATE public.users AS u SET a=1;\nEOF",
+            "mysql -e \"insert into t values (1)\"",
+            "psql -f drop.sql",
+            "psql < drop.sql",
+            "psql -c '\\! rm -rf x'",
+            "echo \"delete from t\" | psql",
+            "shred -u s.txt",
+            "dd if=/dev/zero of=/dev/disk2",
+            "echo x > /dev/rdisk2",
+            // P1: gate paths built at run time
+            "d=.claude; echo {} > $d/settings.json",
+            "d=.claude; echo {} > ${d}/settings.json",
+            "d=.context; echo x > $d/agentops-gate.json",
+            "export D=.claude; cp x $D/hooks.json",
+            "echo x > .cl*ude/settings.json",
+            "echo y > $(echo .cl)aude/settings.json",
+            // secrets stay tier 3 behind the new reads
+            "sed -n 1p .env",
+            "busybox cat .env",
         ];
         for c in asks {
             assert!(matches!(run(c, Some(&s), false), Decision::Ask(_)), "{c}: should ask, got {:?}", run(c, Some(&s), false));
@@ -1075,7 +1290,35 @@ mod tests {
             "curl -x http://proxy:8080 https://x",
             "kubectl -n prod get pods",
             "docker -H h ps",
+            "psql -c \"select drop_at from jobs\"",
+            "psql -c \"select 1\" -v drop=1",
+            "http https://x",
+            "http GET https://x q==1",
+            "http -d https://x/f.zip",
+            "dd if=a of=b",
+            "kubectl get pods",
+            "D=.context; ls $D | wc -l > /tmp/n",
+            "T=~/.claude/projects/x.jsonl; S=/tmp/s; python3 r.py $T > $S/out.txt",
+            // Free text naming `.context` isn't the gate's state (gotcha 839746).
+            "git commit -q -F - <<'EOF'\nTouch .context docs\nEOF",
+            "sed -n '/x/p;e id' f",
+            "sed -n -e 1p -e 'w x' f",
+            "sed -n $'1p\\nw x' f",
+            "sed -n '/a/w x' f",
+            "sed -n '1~2p' f",
+            "sed -i '' 's/a/b/' f",
         ];
+        // P1 reads: printing lines, and reads behind a wrapper, pass with a
+        // plan or without one.
+        for c in ["sed -n '1,5p' f", "sed -nE '/fn main/p' f", "sed -n '$p' f", "sed -n -e 1p -e '$p' f", "sed -ne '1,5p' f", "setsid ls", "env -u X cat f", "busybox cat f"] {
+            assert_eq!(run(c, Some(&s), false), Decision::Allow, "{c}: plan");
+            assert_eq!(run(c, None, false), Decision::Allow, "{c}: no plan");
+            assert_eq!(run(c, None, true), Decision::Allow, "{c}: subagent, no plan");
+        }
+        // A shell-string wrapper is `sh -c`: with no plan, a change, denied.
+        for c in ["su -c ls", "env -S ls", "watch -n5 git status"] {
+            assert!(matches!(run(c, None, false), Decision::Deny(r) if r.contains("no plan is accepted")), "{c}: no plan");
+        }
         for c in drifts {
             assert!(matches!(run(c, Some(&s), false), Decision::Drift(_)), "{c}: should be drift, got {:?}", run(c, Some(&s), false));
         }
