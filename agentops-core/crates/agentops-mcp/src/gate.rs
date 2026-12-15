@@ -236,7 +236,8 @@ pub fn classify(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, sc
     if READ_TOOLS.contains(&tool_name) {
         return Tier::Read;
     }
-    // AgentOps's own tools, notes included, are trusted by name (ADR 0059).
+    // AgentOps's own tools (notes included) and MCP tools named as reads,
+    // both judged by name: the hook never sees `readOnlyHint` (ADR 0059).
     if let Some((server, tool)) = mcp_parts(tool_name, mcp_server) {
         if server == "agentops" || reads_only(tool) {
             return Tier::Read;

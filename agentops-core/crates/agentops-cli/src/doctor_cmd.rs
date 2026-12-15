@@ -139,17 +139,21 @@ pub(crate) fn codex_trust(codex_config: &str, repo: &Path) -> String {
     }
 }
 
-/// `agentops doctor hooks`.
-/// The approval gate's state in `repo` (ADR 0059), on one line.
+/// The approval gate's state in `repo` (ADR 0059), on one line, with how
+/// often it stopped a call in the last 7 days.
 fn gate_line(repo: &Path) -> String {
     match crate::gate_cmd::read_gate(repo) {
-        Ok(Some(g)) if g.enabled => "approval gate: on".into(),
+        Ok(Some(g)) if g.enabled => {
+            let (asks, denies) = crate::gate_cmd::stops_since(repo, crate::recall_eval::unix_secs().saturating_sub(7 * 86_400));
+            format!("approval gate: on ({asks} asks and {denies} denies in the last 7 days)")
+        }
         Ok(Some(_)) => "approval gate: off (`agentops gate on` turns it on)".into(),
         Ok(None) => "approval gate: off (no file; `agentops gate on` turns it on)".into(),
         Err(e) => format!("approval gate: {e:#}; Claude Code edits here are blocked until it's fixed"),
     }
 }
 
+/// `agentops doctor hooks`.
 pub(crate) fn hooks(path: &Path) -> Result<()> {
     let repo = path.canonicalize().with_context(|| format!("resolving {}", path.display()))?;
     let claude_dir = repo.join(".claude");

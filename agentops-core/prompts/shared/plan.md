@@ -74,6 +74,8 @@ changes (an exact path, or `dir/` for everything under it), plus a
 `cmd: <command>` line for each command it runs beyond reads, builds, tests
 and commits, and a `tool: <name>` line (or `tool: mcp__<server>__*` for a
 whole MCP server) for any other tool it uses that writes. MCP tools whose
-names say they read (`get_…`, `list_…`, `search_…`) need no line. Once the human accepts the plan, the gate allows only those.
+names say they read (`get_…`, `list_…`, `search_…`) need no line. Anything
+the plan doesn't cover stops and asks the human, who can allow that one
+call; with no plan at all, any change is denied until a plan is accepted. Once the human accepts the plan, the gate allows only those.
 To change a file outside that list, the agent must present an amended plan,
 whether it would use Edit or a shell redirect.

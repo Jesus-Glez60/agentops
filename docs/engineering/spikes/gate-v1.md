@@ -1,6 +1,6 @@
 # Spike: Claude Code hook behaviour for the approval gate v1
 
-Step 0 of the approval gate v1 plan (ADR 0059, to come). Run on 2026-12-14 against Claude Code **2.1.311**, in an interactive session driven through tmux. Headless `claude -p` has no ExitPlanMode (gotcha 727787). The test ran in a throwaway git repo in the session scratchpad, with a project `.claude/settings.json` that logged every `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest` and `SessionStart` payload. The same hook returned `permissionDecision: "ask"` for any Bash command containing `git push`. No code from the spike is merged.
+Step 0 of the approval gate v1 plan ([ADR 0059](../adr/0059-approval-gate.md)). Run on 2026-12-14 against Claude Code **2.1.311**, in an interactive session driven through tmux. Headless `claude -p` has no ExitPlanMode (gotcha 727787). The test ran in a throwaway git repo in the session scratchpad, with a project `.claude/settings.json` that logged every `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest` and `SessionStart` payload. The same hook returned `permissionDecision: "ask"` for any Bash command containing `git push`. No code from the spike is merged.
 
 ## Answers
 

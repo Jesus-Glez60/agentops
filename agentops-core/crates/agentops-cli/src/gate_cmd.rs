@@ -89,6 +89,34 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     }
 }
 
+/// Each checkpoint stop, one JSON line: how often the gate asks, so its
+/// prompt rate can be watched (ADR 0059). Local only, like the rest of
+/// the gate's state.
+pub(crate) fn log_path(root: &Path) -> PathBuf {
+    root.join(".context").join("agentops-gate-log.jsonl")
+}
+
+/// Appends one ask or deny to the log. Best effort: a log that can't be
+/// written never changes a decision. recall-eval runs aren't counted.
+pub(crate) fn log_stop(root: &Path, session: &str, tool: &str, decision: &str) {
+    if session.starts_with("recall-eval-") {
+        return;
+    }
+    let line = json!({ "at": crate::recall_eval::unix_secs(), "session": session, "tool": tool, "decision": decision }).to_string();
+    let _ = std::fs::OpenOptions::new().create(true).append(true).open(log_path(root)).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()));
+}
+
+/// Asks and denies logged since `since` (unix seconds).
+pub(crate) fn stops_since(root: &Path, since: u64) -> (usize, usize) {
+    let text = std::fs::read_to_string(log_path(root)).unwrap_or_default();
+    let recent = text.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).filter(|v| v["at"].as_u64().is_some_and(|t| t >= since));
+    recent.fold((0, 0), |(asks, denies), v| match v["decision"].as_str() {
+        Some("ask") => (asks + 1, denies),
+        Some("deny") => (asks, denies + 1),
+        _ => (asks, denies),
+    })
+}
+
 /// Who is at this machine, for the record.
 pub(crate) fn actor() -> String {
     std::env::var("USER").unwrap_or_else(|_| "unknown".into())
@@ -179,6 +207,18 @@ mod tests {
         for bad in ["", "../x", "a/b", "a.b"] {
             assert!(read_plan(dir.path(), bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_stop_log_counts_recent_asks_and_denies_and_skips_recall_eval() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".context")).unwrap();
+        log_stop(dir.path(), "s1", "Bash", "ask");
+        log_stop(dir.path(), "s1", "Edit", "deny");
+        log_stop(dir.path(), "s1", "Bash", "ask");
+        log_stop(dir.path(), "recall-eval-1", "Bash", "ask");
+        assert_eq!(stops_since(dir.path(), 0), (2, 1));
+        assert_eq!(stops_since(dir.path(), u64::MAX), (0, 0));
     }
 
     #[test]

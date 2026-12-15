@@ -412,11 +412,13 @@ fn gate_check(input: &str, agent: &str) -> Option<Value> {
     // A subagent's call carries its `agent_id` (gotcha 87441); it can't show
     // the human a prompt, so `decide` turns its asks into denies.
     let subagent = payload.get("agent_id").and_then(Value::as_str).is_some_and(|a| !a.is_empty());
-    match gate::decide(tool_name, &tool_input, edit_path.as_deref(), plan.as_ref().map(|p| &p.scope), mcp_server, subagent) {
-        Decision::Allow => None,
-        Decision::Ask(reason) => Some(gate_output("ask", reason)),
-        Decision::Deny(reason) => Some(gate_output("deny", reason)),
-    }
+    let (kind, reason) = match gate::decide(tool_name, &tool_input, edit_path.as_deref(), plan.as_ref().map(|p| &p.scope), mcp_server, subagent) {
+        Decision::Allow => return None,
+        Decision::Ask(reason) => ("ask", reason),
+        Decision::Deny(reason) => ("deny", reason),
+    };
+    gate_cmd::log_stop(&root, session, tool_name, kind);
+    Some(gate_output(kind, reason))
 }
 
 /// The PreToolUse output for a deny or an ask, the shape the plan check
@@ -748,6 +750,7 @@ mod tests {
         assert_eq!(decision(&mcp("mcp__docs__read")), "none");
         let asked = mcp("mcp__docs__update");
         assert_eq!(decision(&asked), "ask");
+        assert_eq!(gate_cmd::stops_since(dir.path(), 0), (1, 0), "each stop is logged");
         assert!(asked.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("\"- tool: mcp__docs__*\""));
         accept(dir.path(), "# Edit the doc\n## Scope\n- tool: mcp__docs__*");
         assert_eq!(decision(&mcp("mcp__docs__update")), "none");

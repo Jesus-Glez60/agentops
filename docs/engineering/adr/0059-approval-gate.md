@@ -12,6 +12,24 @@ Accepted, 2026-12-14. It supersedes part of [ADR 0049](0049-hooks-may-block-two-
 - **`mcp__agentops__*` is trusted by server name.** A different server registered as `agentops` would pass too.
 - **A `tool:` line fully trusts the tool it names, irreversible MCP tools included.** Tier 3 can't be covered only for Bash and file edits. `tool: *`, `tool: mcp__*` and lines naming Bash or an edit tool are dropped and reported.
 
+**Amended 2026-12-15: the gate is a checkpoint.** Live use showed hard denies dead-ending on misjudged reads, and blocking every subagent's report (gotcha 811361). What an accepted plan doesn't cover now stops and asks the human, who allows that one call. This is the requirement doc's tier-2 rule, "plan amendment or step approval".
+
+| Case | Result |
+|---|---|
+| Tier 0 (including `SubagentHandback` and `TaskStop`) | allow |
+| Tier 3 | ask every time |
+| No plan, and an edit tool, a shell write (redirect, `tee`, substitution) or inline code (`python -c`, `sh -c`, …) | **deny**: plan first, by any route |
+| No plan, anything else (a check, an unknown command, an unlisted tool) | ask |
+| Plan, covered by a path, `cmd:` or `tool:` line, or a check | allow |
+| Plan, an edit outside Scope, or an uncovered command or tool | ask |
+| A subagent's call that would ask | deny, since a subagent can't show a prompt |
+| Broken gate state | deny writes, reads stay open |
+
+- **A yes covers one call.** To allow something for the rest of the plan, amend Scope; each ask names the line to add.
+- Every ask and deny is appended to `.context/agentops-gate-log.jsonl`, and `agentops doctor hooks` shows the last 7 days' count. The target is at most one ask per 25 tool calls. Above that, widen the read list or the plan's Scope.
+- Quoted and escaped separators no longer split or redirect a command (`grep "a\|b"`). Substitution, backticks, heredocs and new lines are still caught inside quotes.
+- `SendMessage` stays tier 0 as an accepted risk (gotcha 811280): it acts outward, but blocking it would break agent coordination. A guest connect never turns the gate on, by design: guest repos get no prompt pack, so nothing tells their agents about `## Scope`.
+
 ## Context
 
 The requirement draws on a 1979 IBM training slide: a computer can never be held accountable, so it must never make a management decision. Here, that means an agent may investigate freely, but it may change things only inside the scope of a plan a person approved, and that approval is on record.
@@ -20,16 +38,16 @@ Claude Code already has the approval step. The human accepts a plan through Exit
 
 ## Decision
 
-**What counts as approval.** An accepted ExitPlanMode is the approval. The plan text comes from `tool_response.plan`. The plan's `## Scope` section becomes the session's approved scope. Each line is either a path (an exact file, or `dir/` for everything under it) or a `cmd: <prefix>` line.
+**What counts as approval.** An accepted ExitPlanMode is the approval. The plan text comes from `tool_response.plan`. The plan's `## Scope` section becomes the session's approved scope. Each line is a path (an exact file, or `dir/` for everything under it), a `cmd: <prefix>` line, or a `tool: <name>` line (`tool: mcp__<server>__*` for a whole MCP server).
 
 **Risk tiers** (`agentops-mcp/src/gate.rs`, checked from the top down):
 
 | Tier | What | With the gate on |
 |---|---|---|
 | 3: irreversible | `rm -r`, `git push`/`rebase`/`reset --hard`/`clean`, SQL `DROP`/`TRUNCATE`, deploy CLIs, `agentops gate`/`connect`/`disconnect`/`hook-capture`, secrets, and anything but plain reading that touches `.context/` or `.claude/` | Claude Code asks the human every time, plan or not |
-| 0: read | Read, search and planning tools, every `mcp__agentops__*` tool, and read-only Bash with no redirect, substitution, `tee` or output flag (`find` limited to an allowlist of flags) | Always allowed |
+| 0: read | Read, search and planning tools, `SubagentHandback`, `TaskStop`, every `mcp__agentops__*` tool, MCP tools whose names say they read, and read-only Bash with no redirect, substitution, `tee` or output flag (`find` limited to an allowlist of flags) | Always allowed |
 | 1: scoped write | Edit, Write, MultiEdit and NotebookEdit; the repo's checks; `git add`/`commit`; `cmd:` lines | Allowed only when the accepted plan's scope covers it |
-| 2: everything else | Unknown commands and tools, and every shell redirect | Denied; the reason says how to amend the plan |
+| 2: everything else | Unknown commands and tools, and every shell redirect | Asks (checkpoint, amended 2026-12-15); with no plan, a write by any route is denied |
 
 **Where it is enforced.** On the client, in `agentops hook-capture` (`gate_check`, which runs first in `process_pre_tool_use`), against local files:
 - `.context/agentops-gate.json` says whether the gate is on.
