@@ -697,6 +697,11 @@ mod tests {
 
         // tier 0
         assert_eq!(decide("Read", &json!({}), None, None, None, false), Decision::Allow);
+        // Gotcha 811361: a subagent always hands back and can stop its tasks,
+        // plan or not.
+        for (tool, plan) in [("SubagentHandback", None), ("SubagentHandback", Some(&s)), ("TaskStop", None)] {
+            assert_eq!(decide(tool, &json!({ "content": "report" }), None, plan, None, true), Decision::Allow, "{tool}");
+        }
         // tier 3: always asks; a subagent is denied
         assert!(matches!(run("git push", Some(&s), false), Decision::Ask(r) if r.contains("`git push`")));
         assert!(ask(run("git push", None, false)));
