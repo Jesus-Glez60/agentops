@@ -12,6 +12,7 @@
 
 pub(crate) mod cmd;
 pub(crate) mod drivers;
+pub(crate) mod judge;
 pub(crate) mod rollout;
 pub(crate) mod tui;
 
@@ -104,6 +105,13 @@ pub(crate) struct TurnOutcome {
     pub(crate) failure: Option<Failure>,
     /// Things the driver noticed, for the terminal.
     pub(crate) notices: Vec<String>,
+    /// The reply to a `--json-schema` request (Claude Code's
+    /// `structured_output`), as JSON text.
+    pub(crate) structured: Option<String>,
+    /// Input and output tokens, when the agent reports them.
+    pub(crate) tokens: Option<(u64, u64)>,
+    /// The model that answered, when the agent says.
+    pub(crate) model: Option<String>,
 }
 
 /// Whether the last assistant message says the task is finished: a line
@@ -159,6 +167,31 @@ pub(crate) struct TurnProfile {
 /// Codex); an `Err` from it stops the turn.
 pub(crate) trait AgentDriver {
     fn run_turn(&mut self, agent: Agent, session: &Session, prompt: &str, profile: &TurnProfile, on_session: &mut dyn FnMut(&str) -> Result<()>) -> Result<TurnOutcome>;
+}
+
+/// The agents to try for a one-off turn, `preferred` first: an agent whose
+/// last known reading refuses with a reset still ahead is left out.
+pub(crate) fn pick_agents(preferred: Agent, known: &HashMap<Agent, Reading>, now: i64) -> Vec<Agent> {
+    [preferred, preferred.other()].into_iter().filter(|a| !known.get(a).is_some_and(|r| r.status == "rejected" && r.blocked_until.is_some_and(|t| t > now))).collect()
+}
+
+/// Runs one turn on the first of `order` that isn't at its limit: a turn
+/// that classifies as a quota or billing stop moves to the next agent; any
+/// other failure ends it. `seen` gets every turn's outcome, the refused
+/// ones included, so a caller remembers who is spent. `Err` when no agent
+/// is left.
+pub(crate) fn run_with_fallback(driver: &mut dyn AgentDriver, order: &[Agent], prompt: &str, profile: &dyn Fn(Agent) -> TurnProfile, seen: &mut dyn FnMut(Agent, &TurnOutcome)) -> Result<(Agent, TurnOutcome)> {
+    anyhow::ensure!(!order.is_empty(), "no agent has quota: every one is at its limit until its reset");
+    for &agent in order {
+        let outcome = driver.run_turn(agent, &Session::New(None), prompt, &profile(agent), &mut |_| Ok(()))?;
+        seen(agent, &outcome);
+        match classify(&outcome) {
+            Some(FailureClass::Quota { .. } | FailureClass::Billing { .. }) => continue,
+            Some(class) => anyhow::bail!("{} stopped ({class:?}): {}", agent.as_str(), outcome.failure.map(|f| f.message).unwrap_or_default()),
+            None => return Ok((agent, outcome)),
+        }
+    }
+    anyhow::bail!("every agent is at its limit")
 }
 
 /// H4's handoff calls, as the router uses them.
@@ -895,6 +928,27 @@ pub(crate) mod tests {
                 assert!(log.iter().any(|l| l.contains("usable again; staying on codex")), "{key:?}: {log:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_one_off_turn_skips_a_spent_agent_and_falls_back_on_a_limit() {
+        let now = 1_000_000;
+        let spent = HashMap::from([(Agent::Codex, Reading { utilization: Some(1.0), status: "rejected".into(), blocked_until: Some(now + 60) })]);
+        assert_eq!(pick_agents(Agent::ClaudeCode, &spent, now), [Agent::ClaudeCode]);
+        assert_eq!(pick_agents(Agent::ClaudeCode, &spent, now + 61), [Agent::ClaudeCode, Agent::Codex], "its reset passed");
+        assert_eq!(pick_agents(Agent::Codex, &HashMap::new(), now), [Agent::Codex, Agent::ClaudeCode]);
+
+        let profile = |_: Agent| TurnProfile::default();
+        let mut w = world(vec![limit(Some(now + 3600))], vec![done("{}")]);
+        let (agent, outcome) = run_with_fallback(&mut w.agent, &[Agent::ClaudeCode, Agent::Codex], "judge", &profile, &mut |_, _| {}).unwrap();
+        assert_eq!((agent, outcome.done), (Agent::Codex, true));
+        let mut w = world(vec![limit(None)], vec![limit(None)]);
+        let err = run_with_fallback(&mut w.agent, &[Agent::ClaudeCode, Agent::Codex], "judge", &profile, &mut |_, _| {}).unwrap_err().to_string();
+        assert!(err.contains("every agent is at its limit"), "{err}");
+        assert!(run_with_fallback(&mut w.agent, &[], "judge", &profile, &mut |_, _| {}).unwrap_err().to_string().contains("no agent has quota"));
+        let mut w = world(vec![TurnOutcome { failure: Some(Failure { kind: Some("overloaded".into()), http_status: Some(529), message: "busy".into() }), ..Default::default() }], vec![done("")]);
+        assert!(run_with_fallback(&mut w.agent, &[Agent::ClaudeCode, Agent::Codex], "judge", &profile, &mut |_, _| {}).is_err(), "an outage isn't a reason to switch");
+        assert!(w.agent.calls.iter().all(|c| c.0 == Agent::ClaudeCode));
     }
 
     #[test]

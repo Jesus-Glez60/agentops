@@ -1671,6 +1671,78 @@ paths:
                   capabilities: { type: array, items: { type: string }, description: "sessionstart only (H3): what this server offers the session, e.g. command_cues" }
         "404": { description: Unknown event, or no such connection for this tenant }
 
+  /repos/{id}/memories/consolidate/requests:
+    post:
+      tags: [Search & Graph]
+      summary: A session end's consolidation requests, for a client that makes the model call itself
+      description: H5b2. For `agentops consolidate --backend agent` on a remote repo, the model call is one Claude Code or Codex turn on the client's machine. This route returns the session's open candidates (at most 3), each with the exact request this server would send and its sources' digest. Nothing is written.
+      security: [{ sessionOrApiKey: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
+        - { name: tenant, in: query, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [session_id], properties: { session_id: { type: string } } }
+      responses:
+        "200":
+          description: The requests (empty when the session has no open candidate)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  requests:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        candidate_id: { type: string, description: "m<a>-<b> (merge) or d<id>-... (distill)" }
+                        digest: { type: string, description: The sources' digest when asked; the reply counts only while it still matches }
+                        operation: { type: string, enum: [consolidate_merge, consolidate_distill] }
+                        prompt: { type: string }
+                        schema: { type: object, description: The reply's JSON schema }
+                        max_tokens: { type: integer }
+
+  /repos/{id}/memories/consolidate/verdicts:
+    post:
+      tags: [Search & Graph]
+      summary: Apply the replies a client got for /requests
+      description: H5b2. Only the session's own open candidates count (any other is listed in `rejected`), and only while their sources are unchanged (else `stale`, left open). The server builds each prompt again and takes the reply for it, parsing and writing it as it would an API reply, as needs-review proposals. The provider is recorded as the client's claim ("<provider> (client)").
+      security: [{ sessionOrApiKey: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
+        - { name: tenant, in: query, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id, provider, model, items]
+              properties:
+                session_id: { type: string }
+                provider: { type: string, description: "The agent that answered: claude-code or codex" }
+                model: { type: string }
+                items:
+                  type: array
+                  items:
+                    type: object
+                    required: [candidate_id, digest, reply]
+                    properties:
+                      candidate_id: { type: string }
+                      digest: { type: string }
+                      reply: { type: string, description: The model's JSON reply as text }
+                      input_tokens: { type: integer }
+                      output_tokens: { type: integer }
+      responses:
+        "200":
+          description: "`{ran: true, log, rejected, stale}`, or `{ran: false, reason, rejected, stale}` when no reply was for an open candidate"
+          content:
+            application/json:
+              schema: { type: object }
+
   /activity:
     get:
       tags: [Search & Graph]

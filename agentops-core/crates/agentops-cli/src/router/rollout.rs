@@ -46,6 +46,14 @@ pub(crate) fn latest(root: &Path) -> Option<PathBuf> {
     newest(root, ".jsonl")
 }
 
+/// Codex's usage now, from its newest rollout. `as_empty_turn` reads a
+/// full window whose reset is ahead as refused (to decide whether to use
+/// Codex); else it's only the fullest window's use (for display).
+pub(crate) fn latest_reading(as_empty_turn: bool, now: i64) -> Option<Reading> {
+    let path = latest(&sessions_root()?)?;
+    reading(&digest(&std::fs::read_to_string(path).ok()?), as_empty_turn, now)
+}
+
 /// The newest `rollout-…<suffix>` under `root`; names sort by time.
 fn newest(root: &Path, suffix: &str) -> Option<PathBuf> {
     let entries = |dir: &Path, dirs: bool| -> Vec<PathBuf> {

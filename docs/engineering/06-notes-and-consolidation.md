@@ -356,4 +356,11 @@ flowchart LR
 - **Accepting** applies `supersedes`: each source becomes temporal, ending today.
 - **Rejecting** deletes the proposal's node and note file. Its `consolidation_proposals` row stays, with a digest of the sources' text, so the same unchanged sources aren't proposed again.
 - **Batch:** `agentops consolidate --all --dry-run` writes `.context/consolidate.dry-run.{json,md}`; `--generate <id>...` proposes the picked candidates.
-- **Cost:** every run is a `consolidation_run` session event with tokens and estimated USD.
+- **Cost:** every run is a `consolidation_run` session event with tokens and estimated USD. An agent-backend run has no USD (an agent turn is unpriced).
+- **The agent backend** (H5b2, opt-in, `--backend agent` or `consolidate_backend` in `router.toml`): each call is one Claude Code or Codex turn on this machine (`agentops-cli/src/router/judge.rs`).
+  - **Agent choice.** Claude Code is tried first. Codex is skipped while its newest rollout shows a full window with its reset ahead. A turn refused for quota or billing moves to the other agent (`router::pick_agents`, `run_with_fallback`), and a refused agent isn't tried again in that run.
+  - **The turn** runs in an empty temp dir with `--settings '{"disableAllHooks": true}'` (not `--bare`: gotcha 891743), so it records no session and can't start another consolidation.
+  - **The reply** is Claude Code's `structured_output` or Codex's last message under `--output-schema --ephemeral`. An empty reply is an error, never an empty proposal.
+  - **Tokens** come from the turn's usage; a turn that reports none counts as a third of the run cap, so the cap still stops the run.
+  - **When every agent is spent** the run stops; what it made stays, and the rest stay open for the next session end.
+  - **A remote repo** goes through `/memories/consolidate/requests` and `/verdicts` (doc 07): the server keeps the prompts, the checks and the writes.

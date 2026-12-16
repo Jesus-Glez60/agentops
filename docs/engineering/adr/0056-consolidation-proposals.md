@@ -16,6 +16,10 @@ Sessions leave near-duplicate memories (milestone 3a found same-fact pairs at co
   - For a remote repo it runs on the server (`POST /repos/{id}/memories/consolidate`), with the tenant's Anthropic key, else Groq.
   - Locally it uses `AGENTOPS_ANTHROPIC_API_KEY`.
   - With no key, nothing runs and nothing fails.
+  - **The agent backend** (H5b2, opt-in: `--backend agent`, or `consolidate_backend = "agent"` in `.agentops/router.toml` or `~/.config/agentops/router.toml`) makes each call a Claude Code or Codex turn on this machine, on whichever has quota.
+    - The turn runs in an empty directory with AgentOps's hooks off: `--settings '{"disableAllHooks": true}'`, not `--bare`, which can't use the subscription login (gotcha 891743). So it isn't recorded as a session, and its end can't start another run.
+    - For a remote repo the server still builds the prompts and writes the proposals, through `/memories/consolidate/requests` and `/verdicts`.
+    - The default stays `api`, so a session end never spends subscription quota unasked.
   - It also does nothing when the session wrote no memory (`memory_written`) and wrote or followed no progress memory.
 - **Candidates** (`agentops_mcp::proposals`):
   - **merge:** pairs among the session's written memories and their 5 nearest neighbours, at cosine `MERGE_MIN_SCORE` (0.85) up to `DUPLICATE_MIN_SCORE` (0.92). Both memories must be recallable and not progress.

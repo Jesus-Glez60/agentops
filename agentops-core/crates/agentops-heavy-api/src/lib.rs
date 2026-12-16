@@ -303,6 +303,8 @@ fn build_router_with_tools_flag(
         .route("/repos/{id}/memories/scope", post(dashboard::assign_memory_scopes_json))
         .route("/repos/{id}/memories/consolidate", post(dashboard::consolidate_json))
         .route("/repos/{id}/memories/consolidate/candidates", post(dashboard::consolidate_candidates_json))
+        .route("/repos/{id}/memories/consolidate/requests", post(dashboard::consolidate_requests_json))
+        .route("/repos/{id}/memories/consolidate/verdicts", post(dashboard::consolidate_verdicts_json))
         .route("/repos/{id}/memories/proposals", get(dashboard::proposals_json))
         .route("/repos/{id}/memories/proposals/{proposal_id}/{decision}", post(dashboard::decide_proposal_json))
         .route("/repos/{id}/sessions/handoff", post(dashboard::handoff_json))

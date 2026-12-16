@@ -297,9 +297,14 @@ So a hosted user cannot record a note with `POST /tools/add_note` and a personal
 Consolidation proposals (milestone 4, [ADR 0056](adr/0056-consolidation-proposals.md)), same auth as the hook route:
 - `POST /repos/{id}/memories/consolidate` with `{session_id}` runs the session-end pass, at most 3 proposals. With `{candidates: [ids]}` it proposes exactly those dry-run candidates. Without a tenant LLM key it replies `{ran: false, reason}`, status 200; otherwise `{ran: true, log}`, the run's `consolidation_run` record.
 - `POST /repos/{id}/memories/consolidate/candidates` lists the repo's unblocked merge pairs with titles and writes nothing.
+- `POST /repos/{id}/memories/consolidate/requests` with `{session_id}` (H5b2) returns the session-end pass's requests, for a client that makes the model call itself on an agent with quota (`agentops consolidate --backend agent`): `{requests: [{candidate_id, digest, operation, prompt, schema, max_tokens}]}`, at most 3, writing nothing.
+- `POST /repos/{id}/memories/consolidate/verdicts` with `{session_id, provider, model, items: [{candidate_id, digest, reply, input_tokens?, output_tokens?}]}` applies those replies.
+  - **Trust boundary:** only the session's own open candidates count; any other is listed in `rejected`. A changed source's reply is listed in `stale` and the candidate stays open.
+  - The server builds each prompt again and takes the reply only for it, then parses and writes it exactly as an API reply.
+  - The provider is recorded as the client's claim (`<provider> (client)`).
 - `GET /repos/{id}/memories/proposals` lists waiting proposals with their sources.
 - `POST /repos/{id}/memories/proposals/{proposal_id}/accept|reject` is a person's decision. `POST .../nodes/{node_id}/curation` refuses a waiting proposal (409).
-- The CLI is `agentops consolidate --session <id> | --all --dry-run | --generate <id>...`.
+- The CLI is `agentops consolidate --session <id> | --all --dry-run | --generate <id>...`, with `--backend api|agent` (else `consolidate_backend` in `router.toml`, else `api`).
 
 Handoff (H4), same auth as the hook route:
 - `POST /repos/{id}/sessions/handoff` with `{session_id, to_agent, from_agent?, reason?, trigger?}` hands a session to another agent and replies `{receipt, guide}`, as `hand_off_session` does. The tenant's Anthropic, else Groq, key fills the guide's rejected approaches, constraints and blockers. Without one, the guide says they're missing and `receipt.llm_fields` is false. A refusal (unknown agent, already handed off, no activity) is a 500 with `{error}`. A session has at most one open handoff: the store checks and inserts in one step (an advisory lock on Postgres), so of two concurrent handoffs one gets the receipt and the other this refusal. `trigger` is `manual` (the default), `quota` or `billing`; another value is a 422. The MCP tool and the CLI always record `manual`: only the router hands off at a limit.

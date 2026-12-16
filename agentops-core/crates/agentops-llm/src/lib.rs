@@ -832,13 +832,11 @@ pub enum ConsolidationVerdict {
     Unreadable,
 }
 
-/// One consolidation judgment over `sources` (`(kind, title, body)`): the
-/// proposed memory, `NotWorth` when the model finds nothing worth one (two
-/// pairs that only look alike; progress with no lasting lesson), or
-/// `Unreadable`. The call result is returned either way, for the run's
-/// token and cost log. Only a proposal: nothing is applied until a person
-/// accepts it.
-pub fn propose_memory(config: &LlmConfig, purpose: ConsolidationPurpose, sources: &[(agentops_graph::NodeKind, String, String)]) -> Result<(ConsolidationVerdict, LlmCallResult)> {
+/// One consolidation request: what `propose_memory` sends, for a caller
+/// that makes the call another way (an agent CLI turn on whichever agent
+/// has quota). Returns the operation name, the prompt, the reply schema and
+/// the output-token floor.
+pub fn proposal_request(purpose: ConsolidationPurpose, sources: &[(agentops_graph::NodeKind, String, String)]) -> (&'static str, String, serde_json::Value, u32) {
     let listed = sources
         .iter()
         .enumerate()
@@ -862,7 +860,18 @@ pub fn propose_memory(config: &LlmConfig, purpose: ConsolidationPurpose, sources
         ConsolidationPurpose::Merge => "consolidate_merge",
         ConsolidationPurpose::Distill => "consolidate_distill",
     };
-    let config = LlmConfig { max_tokens: config.max_tokens.max(CONSOLIDATE_MAX_TOKENS), ..config.clone() };
+    (operation, prompt, schema, CONSOLIDATE_MAX_TOKENS)
+}
+
+/// One consolidation judgment over `sources` (`(kind, title, body)`): the
+/// proposed memory, `NotWorth` when the model finds nothing worth one (two
+/// pairs that only look alike; progress with no lasting lesson), or
+/// `Unreadable`. The call result is returned either way, for the run's
+/// token and cost log. Only a proposal: nothing is applied until a person
+/// accepts it.
+pub fn propose_memory(config: &LlmConfig, purpose: ConsolidationPurpose, sources: &[(agentops_graph::NodeKind, String, String)]) -> Result<(ConsolidationVerdict, LlmCallResult)> {
+    let (operation, prompt, schema, max_tokens) = proposal_request(purpose, sources);
+    let config = LlmConfig { max_tokens: config.max_tokens.max(max_tokens), ..config.clone() };
     let result = call_json(&config, operation, &prompt, schema)?;
     Ok((parse_proposal(&result.text), result))
 }
@@ -938,7 +947,7 @@ mod handoff_tests {
 /// A consolidation reply: a proposal only when `worth` is true and kind,
 /// title and body are all there and sane; not worth only when `worth` is
 /// false.
-fn parse_proposal(reply: &str) -> ConsolidationVerdict {
+pub fn parse_proposal(reply: &str) -> ConsolidationVerdict {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(reply) else { return ConsolidationVerdict::Unreadable };
     match v.get("worth").and_then(serde_json::Value::as_bool) {
         Some(false) => return ConsolidationVerdict::NotWorth,

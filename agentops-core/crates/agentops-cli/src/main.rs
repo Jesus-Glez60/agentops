@@ -178,6 +178,13 @@ enum Command {
         /// Candidate ids from the dry run.
         #[arg(long, num_args = 1..)]
         generate: Vec<String>,
+        /// Where the model call runs: `api` (the key; the server's, for a
+        /// remote repo) or `agent` (one Claude Code or Codex turn on this
+        /// machine, on whichever has quota). Else `consolidate_backend` in
+        /// `.agentops/router.toml`, then `~/.config/agentops/router.toml`,
+        /// else `api`.
+        #[arg(long)]
+        backend: Option<String>,
     },
     /// Hands this checkout's session to another agent (H4): freezes its
     /// guide under a receipt the first session of that agent started in
@@ -1181,7 +1188,7 @@ fn main() -> Result<()> {
         Command::LinkSimilar { path, prune } => link_similar(&path, prune),
         Command::RecallEval { path, remote, embed, cases, mode, repeat } => recall_eval::run(&path, remote, embed, cases.as_deref(), mode, repeat),
         Command::WorkRecallEval { path, remote, embed, cases, baseline, repeat, sizing, replay, min_score, sources, sample, client_host, personal_repo } => work_recall_eval::run(&path, work_recall_eval::Options { remote, embed, cases: cases.as_deref(), baseline, repeat, sizing, replay: &replay, min_score, sources: sources.as_deref(), sample, client_host: client_host.as_deref(), personal_repo: personal_repo.as_deref() }),
-        Command::Consolidate { path, session, all, dry_run, generate } => consolidate_cmd::run(&path, session.as_deref(), all, dry_run, &generate),
+        Command::Consolidate { path, session, all, dry_run, generate, backend } => consolidate_cmd::run(&path, session.as_deref(), all, dry_run, &generate, backend.as_deref()),
         Command::Handoff { path, to, session, from, reason, cancel } => handoff_cmd::run(&path, to.as_deref(), session.as_deref(), from.as_deref(), reason.as_deref(), cancel),
         Command::Route { path, task, agent, max_turns, switch_threshold, on_reset, permission_mode, sandbox, codex_model, turn_timeout, max_wait, handoff_at } => {
             let code = router::cmd::run(router::cmd::Options { path, task, agent, max_turns, switch_threshold, on_reset, handoff_at, permission_mode, sandbox, codex_model, turn_timeout, max_wait })?;

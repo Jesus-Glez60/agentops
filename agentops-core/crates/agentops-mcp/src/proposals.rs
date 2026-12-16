@@ -205,11 +205,47 @@ pub fn sources_digest(store: &dyn GraphStore, repo: &str, ids: &[i64]) -> Result
     Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Proposes from `candidates` in order, until `max` proposals (when given)
-/// or `RUN_TOKEN_CAP` tokens; each proposal is written as a needs-review
-/// memory with its sources recorded. Logs the run under `session_id`.
+/// One consolidation judgment, made however the caller makes it: the API
+/// (`api_judge`), an agent CLI turn, or a reply a client already got.
+/// Takes the operation, the prompt, the reply schema and the output-token
+/// floor.
+pub type Judge<'a> = dyn FnMut(&str, &str, &serde_json::Value, u32) -> Result<agentops_llm::LlmCallResult> + 'a;
+
+/// The API judge: `propose_memory`'s call, with `config`'s key and model.
+pub fn api_judge(config: &LlmConfig) -> impl FnMut(&str, &str, &serde_json::Value, u32) -> Result<agentops_llm::LlmCallResult> + '_ {
+    move |operation, prompt, schema, max_tokens| {
+        let config = LlmConfig { max_tokens: config.max_tokens.max(max_tokens), ..config.clone() };
+        agentops_llm::call_json(&config, operation, prompt, schema.clone())
+    }
+}
+
+/// The request for `c`: its operation, prompt, schema and output-token
+/// floor. `None` when one of its sources is gone.
+pub fn candidate_request(store: &dyn GraphStore, repo: &str, c: &Candidate) -> Result<Option<(&'static str, String, serde_json::Value, u32)>> {
+    let mut sources = Vec::new();
+    for &id in &c.sources {
+        match store.get_node(repo, id)? {
+            Some(n) => sources.push((n.kind, n.name.unwrap_or_default(), n.content.unwrap_or_default())),
+            None => return Ok(None),
+        }
+    }
+    let purpose = if c.purpose == "merge" { ConsolidationPurpose::Merge } else { ConsolidationPurpose::Distill };
+    Ok(Some(agentops_llm::proposal_request(purpose, &sources)))
+}
+
+/// Proposes from `candidates` in order with the API, until `max` proposals
+/// (when given) or `RUN_TOKEN_CAP` tokens; each proposal is written as a
+/// needs-review memory with its sources recorded. Logs the run under
+/// `session_id`.
 pub fn generate(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn GraphStore, repo: &str, config: &LlmConfig, candidates: &[Candidate], max: Option<usize>, session_id: &str) -> Result<RunLog> {
-    let mut log = RunLog { candidates: candidates.len(), provider: config.provider.name().to_string(), model: config.model.clone(), ..Default::default() };
+    generate_with(repo_path, notes_dir, store, repo, (config.provider.name(), &config.model), &mut api_judge(config), candidates, max, session_id)
+}
+
+/// `generate` with any judge. `label` (provider, model) names the run in
+/// its log until a call says which answered.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_with(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn GraphStore, repo: &str, label: (&str, &str), judge: &mut Judge, candidates: &[Candidate], max: Option<usize>, session_id: &str) -> Result<RunLog> {
+    let mut log = RunLog { candidates: candidates.len(), provider: label.0.to_string(), model: label.1.to_string(), ..Default::default() };
     let mut usd = 0.0;
     let mut priced = true;
     for c in candidates {
@@ -220,30 +256,24 @@ pub fn generate(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn GraphSto
             log.cap_reached = true;
             break;
         }
-        let mut sources = Vec::new();
-        for &id in &c.sources {
-            if let Some(n) = store.get_node(repo, id)? {
-                sources.push((n.kind, n.name.unwrap_or_default(), n.content.unwrap_or_default()));
-            }
-        }
-        if sources.len() != c.sources.len() {
+        let Some((operation, prompt, schema, max_tokens)) = candidate_request(store, repo, c)? else {
             continue; // a source is gone
-        }
-        let purpose = if c.purpose == "merge" { ConsolidationPurpose::Merge } else { ConsolidationPurpose::Distill };
-        let (proposed, call) = match agentops_llm::propose_memory(config, purpose, &sources) {
-            Ok(done) => done,
+        };
+        let call = match judge(operation, &prompt, &schema, max_tokens) {
+            Ok(call) => call,
             Err(e) => {
                 log.error = Some(format!("{e:#}"));
                 break;
             }
         };
+        (log.provider, log.model) = (call.provider.clone(), call.model.clone());
         log.input_tokens += call.input_tokens;
         log.output_tokens += call.output_tokens;
         match agentops_llm::pricing::cost_estimate_usd(&call.provider, &call.model, call.input_tokens as i64, call.output_tokens as i64, 0, 0) {
             Some(cost) => usd += cost,
             None => priced = false,
         }
-        let proposed = match proposed {
+        let proposed = match agentops_llm::parse_proposal(&call.text) {
             agentops_llm::ConsolidationVerdict::Worth(p) => p,
             agentops_llm::ConsolidationVerdict::NotWorth => {
                 log.not_worth += 1;
@@ -266,6 +296,74 @@ pub fn generate(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn GraphSto
     log.usd = priced.then_some(usd);
     store.record_session_event(repo, session_id, "consolidate", &serde_json::to_string(&log)?, None, CONSOLIDATION_RUN)?;
     Ok(log)
+}
+
+/// What a client judges for a session's end when the model call runs on
+/// its own machine (an agent CLI turn): the session's open candidates, at
+/// most `MAX_PROPOSALS_PER_SESSION`, each with the exact request the server
+/// would send and its sources' digest.
+pub fn session_requests(store: &dyn GraphStore, repo: &str, session_id: &str) -> Result<Vec<serde_json::Value>> {
+    let mut out = Vec::new();
+    for c in session_candidates(store, repo, session_id)? {
+        if out.len() >= MAX_PROPOSALS_PER_SESSION {
+            break;
+        }
+        let Some((operation, prompt, schema, max_tokens)) = candidate_request(store, repo, &c)? else { continue };
+        out.push(serde_json::json!({ "candidate_id": c.id, "digest": sources_digest(store, repo, &c.sources)?, "operation": operation, "prompt": prompt, "schema": schema, "max_tokens": max_tokens }));
+    }
+    Ok(out)
+}
+
+/// One reply a client got for a `session_requests` item.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClientVerdict {
+    pub candidate_id: String,
+    pub digest: String,
+    pub reply: String,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+}
+
+/// Applies replies a client got: only for the session's own open
+/// candidates (anything else is `rejected`), and only while their sources
+/// read as they did when asked (else `stale`, left open). The server builds
+/// each prompt again and takes the reply only for that prompt, so a reply
+/// is judged exactly as an API reply would be. The provider is recorded as
+/// the client's claim.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_client_verdicts(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn GraphStore, repo: &str, session_id: &str, provider: &str, model: &str, verdicts: &[ClientVerdict]) -> Result<serde_json::Value> {
+    let open = session_candidates(store, repo, session_id)?;
+    let (mut rejected, mut stale) = (Vec::new(), Vec::new());
+    let mut accepted = Vec::new();
+    let mut replies = std::collections::HashMap::new();
+    for v in verdicts {
+        let Some(c) = open.iter().find(|c| c.id == v.candidate_id) else {
+            rejected.push(v.candidate_id.clone());
+            continue;
+        };
+        if sources_digest(store, repo, &c.sources)? != v.digest {
+            stale.push(v.candidate_id.clone());
+            continue;
+        }
+        let Some((_, prompt, _, _)) = candidate_request(store, repo, c)? else {
+            stale.push(v.candidate_id.clone());
+            continue;
+        };
+        replies.insert(prompt, v.clone());
+        accepted.push(c.clone());
+    }
+    if accepted.is_empty() {
+        return Ok(serde_json::json!({ "ran": false, "reason": "no reply for an open candidate of this session", "rejected": rejected, "stale": stale }));
+    }
+    let claimed = format!("{provider} (client)");
+    let mut judge = |_: &str, prompt: &str, _: &serde_json::Value, _: u32| -> Result<agentops_llm::LlmCallResult> {
+        let v = replies.get(prompt).context("no client reply for this request")?;
+        Ok(agentops_llm::LlmCallResult { text: v.reply.clone(), input_tokens: v.input_tokens, output_tokens: v.output_tokens, provider: claimed.clone(), model: model.to_string(), latency_ms: 0 })
+    };
+    let log = generate_with(repo_path, notes_dir, store, repo, (&claimed, model), &mut judge, &accepted, Some(MAX_PROPOSALS_PER_SESSION), session_id)?;
+    Ok(serde_json::json!({ "ran": true, "log": log, "rejected": rejected, "stale": stale }))
 }
 
 /// Writes one proposal: a note at `NeedsReview`, durable, tagged, with a
@@ -316,14 +414,22 @@ fn write_proposal(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn GraphS
 /// (see `unblocked`), or when there is no LLM key; else at most
 /// `MAX_PROPOSALS_PER_SESSION` proposals. Never an error for either.
 pub fn run_for_session(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn GraphStore, repo: &str, session_id: &str, config: Option<&LlmConfig>) -> Result<serde_json::Value> {
+    match config {
+        Some(config) => run_for_session_with(repo_path, notes_dir, store, repo, session_id, Some(((config.provider.name(), &config.model), &mut api_judge(config))), "no LLM key (Anthropic or Groq)"),
+        None => run_for_session_with(repo_path, notes_dir, store, repo, session_id, None, "no LLM key (Anthropic or Groq)"),
+    }
+}
+
+/// `run_for_session` with any judge; `None`, with `missing` saying why.
+pub fn run_for_session_with(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn GraphStore, repo: &str, session_id: &str, judge: Option<((&str, &str), &mut Judge)>, missing: &str) -> Result<serde_json::Value> {
     let candidates = session_candidates(store, repo, session_id)?;
     if candidates.is_empty() {
         return Ok(serde_json::json!({ "ran": false, "reason": "no open candidate: the session wrote no memory and touched no progress memory, or each candidate is waiting, rejected or judged not worth and unchanged" }));
     }
-    let Some(config) = config else {
-        return Ok(serde_json::json!({ "ran": false, "reason": "no LLM key (Anthropic or Groq)", "candidates": candidates.len() }));
+    let Some((label, judge)) = judge else {
+        return Ok(serde_json::json!({ "ran": false, "reason": missing, "candidates": candidates.len() }));
     };
-    let log = generate(repo_path, notes_dir, store, repo, config, &candidates, Some(MAX_PROPOSALS_PER_SESSION), session_id)?;
+    let log = generate_with(repo_path, notes_dir, store, repo, label, judge, &candidates, Some(MAX_PROPOSALS_PER_SESSION), session_id)?;
     Ok(serde_json::json!({ "ran": true, "log": log }))
 }
 
@@ -523,6 +629,85 @@ pub(crate) mod tests {
         assert!(again.is_empty(), "{again:?}");
         let rerun = generate(r.dir.path(), None, r.store.as_ref(), &r.repo, &config(&mock_llm(vec![])), &again, Some(MAX_PROPOSALS_PER_SESSION), "s").unwrap();
         assert_eq!((rerun.input_tokens, rerun.error), (0, None));
+    }
+
+    /// Any judge works: it's called once per candidate with the request's
+    /// output-token floor, and its provider names the run.
+    #[test]
+    fn generate_with_calls_the_judge_once_per_candidate_with_the_token_floor() {
+        let r = Repo::new();
+        let a = r.memory("Pool exhaustion under load", "The connection pool runs out at 50 clients.", at(1.0));
+        let b = r.memory("Connection pool runs out", "At 50 clients the pool is exhausted.", at(0.88));
+        let progress = r.memory("Pool fix shipped", "Shipped the pool fix.", at(0.1));
+        r.store.set_memory_class(&r.repo, progress, MemoryClass::Progress, None).unwrap();
+        r.wrote("s", &[b, progress]);
+        let candidates = session_candidates(r.store.as_ref(), &r.repo, "s").unwrap();
+        let mut calls = Vec::new();
+        let mut judge = |operation: &str, prompt: &str, _: &serde_json::Value, max_tokens: u32| -> Result<agentops_llm::LlmCallResult> {
+            calls.push((operation.to_string(), max_tokens, prompt.contains("Pool")));
+            Ok(agentops_llm::LlmCallResult { text: NOT_WORTH.into(), input_tokens: 10, output_tokens: 2, provider: "claude-code".into(), model: "agent".into(), latency_ms: 0 })
+        };
+        let log = generate_with(r.dir.path(), None, r.store.as_ref(), &r.repo, ("agent", "?"), &mut judge, &candidates, None, "s").unwrap();
+        assert_eq!(calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["consolidate_merge", "consolidate_distill"], "{a} {b}");
+        assert!(calls.iter().all(|c| c.1 == 4_096 && c.2), "{calls:?}");
+        assert_eq!((log.not_worth, log.provider.as_str(), log.usd), (2, "claude-code", None), "an agent turn is unpriced");
+    }
+
+    /// A judge that fails mid-batch (both agents spent) stops the run: what
+    /// was proposed stays, the error is logged, the rest stay open.
+    #[test]
+    fn a_judge_failure_mid_batch_keeps_what_was_made_and_leaves_the_rest_open() {
+        let r = Repo::new();
+        let a = r.memory("Pool exhaustion under load", "The connection pool runs out at 50 clients.", at(1.0));
+        let b = r.memory("Connection pool runs out", "At 50 clients the pool is exhausted.", at(0.88));
+        let progress = r.memory("Pool fix shipped", "Shipped the pool fix.", at(0.1));
+        r.store.set_memory_class(&r.repo, progress, MemoryClass::Progress, None).unwrap();
+        r.wrote("s", &[b, progress]);
+        let candidates = session_candidates(r.store.as_ref(), &r.repo, "s").unwrap();
+        let mut n = 0;
+        let mut judge = |_: &str, _: &str, _: &serde_json::Value, _: u32| -> Result<agentops_llm::LlmCallResult> {
+            n += 1;
+            if n > 1 {
+                anyhow::bail!("every agent is at its limit");
+            }
+            Ok(agentops_llm::LlmCallResult { text: MERGED.into(), input_tokens: 10, output_tokens: 2, provider: "codex".into(), model: "m".into(), latency_ms: 0 })
+        };
+        let log = generate_with(r.dir.path(), None, r.store.as_ref(), &r.repo, ("agent", "?"), &mut judge, &candidates, None, "s").unwrap();
+        assert_eq!(log.proposals.len(), 1, "{a} {b}");
+        assert!(log.error.as_deref().is_some_and(|e| e.contains("at its limit")), "{log:?}");
+        let open = session_candidates(r.store.as_ref(), &r.repo, "s").unwrap();
+        assert_eq!(open.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), vec![format!("d{progress}")], "the unjudged candidate stays open");
+    }
+
+    /// A client's replies count only for the session's own open candidates
+    /// and only while their sources are unchanged; the server builds the
+    /// prompt again and takes the reply for it.
+    #[test]
+    fn client_verdicts_reject_foreign_candidates_and_drop_stale_ones() {
+        let r = Repo::new();
+        let a = r.memory("Pool exhaustion under load", "The connection pool runs out at 50 clients.", at(1.0));
+        let b = r.memory("Connection pool runs out", "At 50 clients the pool is exhausted.", at(0.88));
+        let progress = r.memory("Pool fix shipped", "Shipped the pool fix.", at(0.1));
+        r.store.set_memory_class(&r.repo, progress, MemoryClass::Progress, None).unwrap();
+        r.wrote("s", &[b, progress]);
+        let asked = session_requests(r.store.as_ref(), &r.repo, "s").unwrap();
+        assert_eq!(asked.len(), 2);
+        assert!(asked[0]["prompt"].as_str().unwrap().contains("near-duplicates") && asked[0]["max_tokens"] == 4_096);
+        let verdict = |item: &serde_json::Value, reply: &str| ClientVerdict { candidate_id: item["candidate_id"].as_str().unwrap().into(), digest: item["digest"].as_str().unwrap().into(), reply: reply.into(), input_tokens: 5, output_tokens: 1 };
+        let foreign = ClientVerdict { candidate_id: format!("m{a}-{progress}"), digest: "x".into(), reply: MERGED.into(), input_tokens: 0, output_tokens: 0 };
+        // The progress memory changes after the client was asked.
+        let edited = crate::notes::add_note_with(r.dir.path(), "Pool fix shipped", "Shipped the pool fix, then reverted it.", Some(agentops_notes::NoteType::Gotcha), &[], None, false, crate::notes::AddMode::Write).unwrap().node_id.unwrap();
+        assert_eq!(edited, progress, "an edit in place");
+        let out = apply_client_verdicts(r.dir.path(), None, r.store.as_ref(), &r.repo, "s", "claude-code", "opus", &[verdict(&asked[0], MERGED), verdict(&asked[1], NOT_WORTH), foreign]).unwrap();
+        assert_eq!(out["rejected"], serde_json::json!([format!("m{a}-{progress}")]), "{out}");
+        assert_eq!(out["stale"], serde_json::json!([format!("d{progress}")]), "{out}");
+        let log: RunLog = serde_json::from_value(out["log"].clone()).unwrap();
+        assert_eq!((log.proposals.len(), log.not_worth, log.provider.as_str()), (1, 0, "claude-code (client)"));
+        let proposal = r.node(log.proposals[0]).unwrap();
+        assert_eq!(proposal.curation_reason.as_deref(), Some(format!("proposed by consolidation from {a}, {b}").as_str()));
+        // Nothing for an open candidate: nothing runs.
+        let none = apply_client_verdicts(r.dir.path(), None, r.store.as_ref(), &r.repo, "s", "claude-code", "opus", &[]).unwrap();
+        assert_eq!(none["ran"], false);
     }
 
     #[test]

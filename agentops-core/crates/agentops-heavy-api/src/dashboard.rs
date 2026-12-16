@@ -1155,6 +1155,48 @@ pub(crate) async fn consolidate_json(State(state): State<AppState>, user: Option
 }
 
 #[derive(serde::Deserialize)]
+pub(crate) struct ConsolidateRequestsBody {
+    session_id: String,
+}
+
+/// `POST /repos/{id}/memories/consolidate/requests` -- a session end's
+/// consolidation, for a client that makes the model call itself on an
+/// agent with quota (H5b2): the session's open candidates, each with the
+/// exact request this server would send and its sources' digest. Nothing
+/// is written.
+pub(crate) async fn consolidate_requests_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath(id): AxumPath<String>, Query(q): Query<TenantQuery>, Json(body): Json<ConsolidateRequestsBody>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_and_capability(&state, &user, q.tenant.as_deref()).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let result = tokio::task::spawn_blocking(move || with_connection(&state, &tenant, &id, |_, _, store, repo| Ok(json!({ "requests": agentops_mcp::proposals::session_requests(store, repo, &body.session_id)? })))).await;
+    reply(result)
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct ConsolidateVerdictsBody {
+    session_id: String,
+    provider: String,
+    model: String,
+    items: Vec<agentops_mcp::proposals::ClientVerdict>,
+}
+
+/// `POST /repos/{id}/memories/consolidate/verdicts` -- the replies a client
+/// got for `/requests`. Only the session's own open candidates count (any
+/// other is listed `rejected`), only while their sources are unchanged
+/// (else `stale`, left open), and each reply is parsed and written exactly
+/// as an API reply would be, as needs-review proposals. The provider is
+/// recorded as the client's claim.
+pub(crate) async fn consolidate_verdicts_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath(id): AxumPath<String>, Query(q): Query<TenantQuery>, Json(body): Json<ConsolidateVerdictsBody>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_and_capability(&state, &user, q.tenant.as_deref()).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let result = tokio::task::spawn_blocking(move || with_connection(&state, &tenant, &id, |path, notes, store, repo| agentops_mcp::proposals::apply_client_verdicts(path, Some(notes), store, repo, &body.session_id, &body.provider, &body.model, &body.items))).await;
+    reply(result)
+}
+
+#[derive(serde::Deserialize)]
 pub(crate) struct HandoffBody {
     session_id: String,
     to_agent: String,
@@ -1893,6 +1935,34 @@ mod tests {
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND, "session end is client-only: no store handler");
         let resp = app.oneshot(post("userpromptsubmit", &other_token, json!({ "session_id": "s1", "prompt": "x" }))).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND, "another tenant must never reach the owner's store");
+    }
+
+    #[tokio::test]
+    async fn client_consolidation_asks_nothing_for_a_quiet_session_and_rejects_a_foreign_verdict() {
+        let (store, secrets) = test_state();
+        let checkouts_dir = tempfile::tempdir().unwrap();
+        let accounts = agentops_accounts::AccountStore::open_in_memory().unwrap();
+        let (owner, token) = signup(&accounts, "owner@example.com");
+        let (_, other_token) = signup(&accounts, "other@example.com");
+        let teams = agentops_teams::TeamStore::open_in_memory().unwrap();
+        teams.add_member(&owner.tenant, owner.id, "admin").unwrap();
+        let connection_id = seed_active_indexed_connection(checkouts_dir.path(), &store, secrets.as_ref(), &owner.tenant, "widgets");
+        let app = crate::build_router(store, secrets, None, None, None, std::path::PathBuf::from("unused-docbrain-dir"), Some(accounts), Some(teams), agentops_repo_access::indexing_store::IndexingStore::open_in_memory().unwrap(), checkouts_dir.path().to_path_buf(), None);
+        let post = |rest: &str, token: &str, payload: Value| {
+            let req = Request::builder().method("POST").uri(format!("/repos/{connection_id}/{rest}")).header("authorization", format!("Bearer {token}")).header("content-type", "application/json").body(Body::from(payload.to_string())).unwrap();
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                (resp.status(), body_json(resp).await)
+            }
+        };
+        let (status, body) = post("memories/consolidate/requests", &token, json!({ "session_id": "quiet" })).await;
+        assert_eq!((status, &body["requests"]), (axum::http::StatusCode::OK, &json!([])), "{body:?}");
+        let verdict = json!({ "session_id": "quiet", "provider": "claude-code", "model": "m", "items": [{ "candidate_id": "m1-2", "digest": "d", "reply": "{\"worth\": true, \"kind\": \"gotcha\", \"title\": \"T\", \"body\": \"B\"}" }] });
+        let (status, body) = post("memories/consolidate/verdicts", &token, verdict.clone()).await;
+        assert_eq!((status, &body["ran"], &body["rejected"]), (axum::http::StatusCode::OK, &json!(false), &json!(["m1-2"])), "not this session's candidate: {body:?}");
+        let (status, _) = post("memories/consolidate/verdicts", &other_token, verdict).await;
+        assert!(status.is_client_error(), "another tenant never reaches the owner's store: {status}");
     }
 
     #[tokio::test]

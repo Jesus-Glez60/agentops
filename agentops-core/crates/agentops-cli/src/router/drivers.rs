@@ -92,7 +92,16 @@ impl ClaudeStream {
                 }
             }
             Some("rate_limit_event") => self.outcome.reading = Some(claude_reading(&v["rate_limit_info"])),
+            Some("system") if v["subtype"].as_str() == Some("init") => self.outcome.model = v["model"].as_str().map(String::from),
             Some("result") => {
+                if !v["structured_output"].is_null() {
+                    self.outcome.structured = Some(v["structured_output"].to_string());
+                }
+                let u = &v["usage"];
+                if u.is_object() {
+                    let input = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().filter_map(|k| u[*k].as_u64()).sum();
+                    self.outcome.tokens = Some((input, u["output_tokens"].as_u64().unwrap_or_default()));
+                }
                 if let Some(text) = v["result"].as_str() {
                     if v["is_error"].as_bool() == Some(true) {
                         self.failure().message = text.to_string();
@@ -145,6 +154,8 @@ impl CodexStream {
         match v["type"].as_str() {
             Some("thread.started") => self.outcome.session_id = v["thread_id"].as_str().unwrap_or_default().to_string(),
             Some("item.completed") if v["item"]["type"].as_str() == Some("agent_message") => self.outcome.last_message = v["item"]["text"].as_str().unwrap_or_default().to_string(),
+            // `cached_input_tokens` is part of `input_tokens`.
+            Some("turn.completed") if v["usage"].is_object() => self.outcome.tokens = Some((v["usage"]["input_tokens"].as_u64().unwrap_or_default(), v["usage"]["output_tokens"].as_u64().unwrap_or_default())),
             Some("turn.failed") | Some("error") => {
                 let message = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or("codex reported an error").to_string();
                 self.outcome.failure = Some(Failure { kind: None, http_status: None, message });
@@ -368,6 +379,23 @@ mod tests {
         assert_eq!(o.reading.as_ref().map(|r| (r.status.as_str(), r.blocked_until)), Some(("rejected", Some(1796623200))), "{o:?}");
         assert_eq!(super::super::classify(&o), Some(super::super::FailureClass::Quota { blocked_until: Some(1796623200) }));
         assert_eq!(o.failure.unwrap().http_status, Some(429));
+    }
+
+    /// A real `--json-schema` turn (claude 2.1.311, hooks off): the reply is
+    /// the result's `structured_output`, with its tokens and the model.
+    #[test]
+    fn a_real_structured_claude_turn_gives_the_schema_reply_its_tokens_and_model() {
+        let mut s = ClaudeStream::default();
+        fixture("claude-structured.jsonl").iter().for_each(|v| s.line(v));
+        let o = s.finish();
+        let reply: Value = serde_json::from_str(o.structured.as_deref().unwrap()).unwrap();
+        assert_eq!((reply["worth"].as_bool(), reply["kind"].as_str()), (Some(true), Some("gotcha")), "{reply}");
+        assert_eq!(o.tokens, Some((2 + 26332, 459)));
+        assert_eq!(o.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(o.reading.map(|r| r.status), Some("allowed".into()));
+        let mut c = CodexStream::default();
+        fixture("codex-ok.jsonl").iter().for_each(|v| c.line(v));
+        assert_eq!(c.finish().tokens, Some((16564, 5)), "codex's turn.completed usage");
     }
 
     #[test]

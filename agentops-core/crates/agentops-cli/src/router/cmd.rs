@@ -39,11 +39,10 @@ pub(crate) fn run(o: Options) -> Result<i32> {
     let root = repo_root(&o.path)?;
     refuse_worktree(&root)?;
     let _lock = RouteLock::take(&root)?;
-    let repo_setting = std::fs::read_to_string(root.join(".agentops/router.toml")).ok();
-    let global_setting = dirs::config_dir().and_then(|d| std::fs::read_to_string(d.join("agentops/router.toml")).ok());
+    let (repo_setting, global_setting) = router_tomls(&root);
     let on_reset = resolve_on_reset(o.on_reset.as_deref(), repo_setting.as_deref(), global_setting.as_deref())?;
     let interrupted: Arc<AtomicBool> = Arc::default();
-    let ui = super::tui::wanted(std::io::stdin().is_terminal(), std::io::stdout().is_terminal(), std::io::stderr().is_terminal()).then(|| super::tui::Ui::start(&o.task, codex_reading_now().into_iter().map(|r| (Agent::Codex, r)).collect(), interrupted.clone()));
+    let ui = super::tui::wanted(std::io::stdin().is_terminal(), std::io::stdout().is_terminal(), std::io::stderr().is_terminal()).then(|| super::tui::Ui::start(&o.task, super::rollout::latest_reading(false, crate::recall_eval::unix_secs() as i64).into_iter().map(|r| (Agent::Codex, r)).collect(), interrupted.clone()));
     on_ctrl_c(interrupted.clone(), ui.as_ref().map(|u| u.live()));
     let settings = Settings { max_turns: o.max_turns, switch_threshold: parse_duration(&o.switch_threshold)?.as_secs() as i64, on_reset, handoff_at: o.handoff_at, max_wait: parse_duration(&o.max_wait)?.as_secs() as i64 };
     let mut drivers = Drivers { root: root.clone(), claude: "claude".into(), codex: "codex".into(), permission_mode: o.permission_mode, sandbox: o.sandbox, codex_model: o.codex_model, turn_timeout: parse_duration(&o.turn_timeout)?, interrupted: interrupted.clone(), codex_sessions: super::rollout::sessions_root(), raw_dir: std::env::var_os("AGENTOPS_ROUTE_RAW").map(PathBuf::from), stream: ui.as_ref().map(|u| u.live()) };
@@ -67,7 +66,7 @@ pub(crate) fn run(o: Options) -> Result<i32> {
     Ok(exit as i32)
 }
 
-fn repo_root(path: &Path) -> Result<PathBuf> {
+pub(crate) fn repo_root(path: &Path) -> Result<PathBuf> {
     let out = std::process::Command::new("git").args(["rev-parse", "--show-toplevel"]).current_dir(path).output().context("running git")?;
     anyhow::ensure!(out.status.success(), "{} is not in a git repository", path.display());
     Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
@@ -122,22 +121,32 @@ impl Drop for RouteLock {
 /// `.agentops/router.toml`, then the user's `~/.config/agentops/router.toml`
 /// (`on_reset = "switch-back" | "ask" | "notify"`), else notify.
 pub(crate) fn resolve_on_reset(flag: Option<&str>, repo: Option<&str>, global: Option<&str>) -> Result<OnReset> {
+    match setting("on_reset", flag, repo, global)? {
+        None => Ok(OnReset::Notify),
+        Some(v) => OnReset::parse(&v).with_context(|| format!("on_reset {v:?}: expected switch-back, ask or notify")),
+    }
+}
+
+/// A router setting: this run's flag, then the repo's
+/// `.agentops/router.toml`, then the user's `~/.config/agentops/router.toml`.
+pub(crate) fn setting(key: &str, flag: Option<&str>, repo: Option<&str>, global: Option<&str>) -> Result<Option<String>> {
     let from_toml = |text: Option<&str>, place: &str| -> Result<Option<String>> {
         let Some(text) = text else { return Ok(None) };
         let table: toml::Table = text.parse().with_context(|| format!("reading {place}"))?;
-        Ok(table.get("on_reset").and_then(|v| v.as_str()).map(String::from))
+        Ok(table.get(key).and_then(|v| v.as_str()).map(String::from))
     };
-    let chosen = match flag {
+    Ok(match flag {
         Some(f) => Some(f.to_string()),
         None => match from_toml(repo, ".agentops/router.toml")? {
             Some(v) => Some(v),
             None => from_toml(global, "~/.config/agentops/router.toml")?,
         },
-    };
-    match chosen {
-        None => Ok(OnReset::Notify),
-        Some(v) => OnReset::parse(&v).with_context(|| format!("on_reset {v:?}: expected switch-back, ask or notify")),
-    }
+    })
+}
+
+/// The repo's and the user's `router.toml`, as text, when they exist.
+pub(crate) fn router_tomls(root: &Path) -> (Option<String>, Option<String>) {
+    (std::fs::read_to_string(root.join(".agentops/router.toml")).ok(), dirs::config_dir().and_then(|d| std::fs::read_to_string(d.join("agentops/router.toml")).ok()))
 }
 
 /// `90s`, `15m`, `2h`, or bare seconds.
@@ -205,13 +214,6 @@ fn on_ctrl_c(set: Arc<AtomicBool>, ui: Option<std::sync::mpsc::Sender<String>>) 
     });
 }
 
-/// Codex's usage before the first turn, from its newest rollout.
-fn codex_reading_now() -> Option<super::Reading> {
-    let path = super::rollout::latest(&super::rollout::sessions_root()?)?;
-    let digest = super::rollout::digest(&std::fs::read_to_string(path).ok()?);
-    super::rollout::reading(&digest, false, crate::recall_eval::unix_secs() as i64)
-}
-
 struct SystemClock {
     interrupted: Arc<AtomicBool>,
 }
@@ -264,6 +266,15 @@ mod tests {
         }
         assert!(resolve_on_reset(Some("later"), None, None).is_err());
         assert!(resolve_on_reset(None, Some("on_reset = "), None).is_err());
+    }
+
+    #[test]
+    fn the_consolidation_backend_is_a_router_setting_and_api_by_default() {
+        let repo = Some("consolidate_backend = \"agent\"\ncodex_model = \"gpt-5.6-terra\"");
+        assert_eq!(setting("consolidate_backend", None, None, None).unwrap(), None, "unset: the caller's default (api)");
+        assert_eq!(setting("consolidate_backend", None, repo, Some("consolidate_backend = \"api\"")).unwrap().as_deref(), Some("agent"), "the repo's beats the user's");
+        assert_eq!(setting("consolidate_backend", Some("api"), repo, None).unwrap().as_deref(), Some("api"), "the flag beats both");
+        assert_eq!(setting("codex_model", None, repo, None).unwrap().as_deref(), Some("gpt-5.6-terra"));
     }
 
     #[test]
