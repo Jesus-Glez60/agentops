@@ -66,13 +66,11 @@ const RULES: &[Rule] = &[
     // syntax; code usually spaces it). The name may be the bare keyword
     // (`API_KEY`), and other words may follow the value (`API_KEY=… run`).
     // The value must end at whitespace or a shell character (`;`, a quote,
-    // a backtick, `$(…)`). A value followed by `,` or `)` isn't matched at
-    // all, deliberately: a Python kwarg (`api_key=settings.X,`) mustn't be
-    // masked in scanned code. The value stops at `:` (a URL isn't a secret),
-    // so a value whose next character is `:` isn't matched either. A value
-    // starting with `$` is a placeholder, and `[`/`]` keep a marker from
-    // matching again (gotcha 874143). Known gaps: these non-matches, and
-    // URL passwords holding `/` or a raw `@` (see `url-credentials`).
+    // a backtick, `$(…)`). A value containing `:` or followed by `,`, `)`
+    // or `:` isn't matched at all, deliberately: a URL isn't a secret, and a
+    // Python kwarg (`api_key=settings.X,`) mustn't be masked in scanned
+    // code. A value starting with `$` is a placeholder, and `[`/`]` keep a
+    // marker from matching again (gotcha 874143).
     Rule {
         name: "unquoted-env-credential-assignment",
         pattern: r#"(?im)(?P<pre>^[ \t]*(?:export[ \t]+|env[ \t]+(?:-\S+[ \t]+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+[ \t]+)*[A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd)[A-Za-z0-9_]*=)[^\s'"`;,|&<>()$:\[\]][^\s'"`;,|&<>():\[\]]{15,}(?P<post>[\s;|&<>'"`$]|$)"#,
