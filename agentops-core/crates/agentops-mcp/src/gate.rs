@@ -569,7 +569,10 @@ fn drift_key(cmd: &shell::Cmd) -> String {
         if std::mem::take(&mut skip) {
             continue;
         }
-        if takes_value(&program, a) {
+        // A credential option's value is never the key, listed or not
+        // (`helm --kube-token x list`); a wrong skip only coarsens the key.
+        let secret = a.starts_with('-') && !a.contains('=') && ["token", "password", "secret", "key"].iter().any(|w| a.to_lowercase().contains(w));
+        if takes_value(&program, a) || secret {
             skip = true;
         } else if !a.starts_with(['-', '+']) {
             sub = Some(a.to_lowercase());
@@ -602,9 +605,9 @@ fn takes_value(program: &str, option: &str) -> bool {
         "git" => &["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix"],
         "kubectl" | "helm" => &[
             "-n", "--namespace", "--context", "--kubeconfig", "-s", "--server", "--cluster", "--user", "--as", "--as-group", "--request-timeout", "--token", "--username", "--password", "--client-key", "--client-certificate",
-            "--certificate-authority",
+            "--certificate-authority", "--kube-token",
         ],
-        "gcloud" => &["--project", "--account", "--configuration", "--verbosity", "--format", "--impersonate-service-account", "--billing-project"],
+        "gcloud" => &["--project", "--account", "--configuration", "--verbosity", "--format", "--impersonate-service-account", "--billing-project", "--filter"],
         "aws" => &["--profile", "--region", "--output", "--endpoint-url", "--query"],
         "supabase" => &["--project-ref", "--workdir", "--profile"],
         "npx" => &["-p", "--package"],
@@ -612,7 +615,8 @@ fn takes_value(program: &str, option: &str) -> bool {
         "npm" | "pnpm" | "yarn" => &["--filter", "-F", "--registry", "--prefix", "-C", "--dir", "-w", "--workspace"],
         "gh" => &["-R", "--repo"],
         "http" | "https" | "xh" => &["-a", "--auth", "--timeout", "--session", "--session-read-only", "-o", "--output", "--verify", "--cert", "--cert-key", "--proxy"],
-        "fly" | "flyctl" => &["-a", "--app", "-c", "--config"],
+        "fly" | "flyctl" => &["-a", "--app", "-c", "--config", "--access-token"],
+        "netlify" => &["--auth-token"],
         _ => &[],
     };
     options.contains(&option)
@@ -729,6 +733,11 @@ fn classify_segment(w: &[String], raw: &[String], scope: Option<&Scope>) -> Tier
         "http" | "https" | "xh" => httpie_writes(sub, &positional, &args),
         // Data that can't be got back.
         "shred" => true,
+        // A program whose name is the verb. Not `-h`: for the PostgreSQL
+        // tools it's `--host`.
+        "dropdb" | "dropuser" | "userdel" | "deluser" | "groupdel" => !args.iter().any(|a| matches!(*a, "--help" | "--version")),
+        // awk running a command: `system(…)`, `cmd | getline`, `print | cmd`.
+        "awk" | "gawk" | "mawk" | "nawk" => args.iter().any(|a| awk_runs_commands(a)),
         "dd" => args.iter().any(|a| a.starts_with("of=/dev/")),
         "diskutil" => sub.starts_with("erase") || matches!(sub, "partitiondisk" | "zerodisk" | "secureerase"),
         p if p.starts_with("mkfs") => true,
@@ -788,6 +797,10 @@ const DESTRUCTIVE_VERBS: &[&str] = &[
     "delete", "del", "drop", "destroy", "purge", "wipe", "flush", "flushall", "flushdb", "truncate", "remove", "rm", "rmi", "prune", "erase", "reset", "kill", "uninstall", "terminate", "nuke", "deregister",
 ];
 
+/// CLIs that take global flags between subcommand words (`gcloud compute
+/// --quiet instances delete`), so a flag doesn't end their walk.
+const WALK_THROUGH: &[&str] = &["gcloud", "aws", "supabase"];
+
 /// Programs the verb rule leaves alone: git has its own rules, and these
 /// take words that aren't subcommands (`printf delete`, `sort -k reset`).
 const VERB_RULE_SKIPS: &[&str] = &["git", "printf", "awk", "sed", "find", "sort", "test", "true", "false", "man"];
@@ -808,15 +821,24 @@ fn destructive_verb(program: &str, args: &[&str], raw_args: &[String]) -> bool {
         if std::mem::take(&mut skip) {
             continue;
         }
+        // What follows `--` belongs to another program (`cargo run -- reset`).
+        if *a == "--" {
+            break;
+        }
+        // In a walk-through CLI a bare flag's next word is taken as its
+        // value (`--stack-name reset-env`), and `--opt=value` takes none.
+        let through = WALK_THROUGH.contains(&program) || (matches!(program, "docker" | "podman") && leading.first() == Some(&"compose"));
         if takes_value(program, r) {
             skip = true;
         } else if a.starts_with(['-', '+']) {
-            if !leading.is_empty() {
+            if through {
+                skip = !a.contains('=');
+            } else if !leading.is_empty() {
                 break;
             }
         } else {
             leading.push(a);
-            if leading.len() == 4 {
+            if leading.len() == if through { 6 } else { 4 } {
                 break;
             }
         }
@@ -826,6 +848,30 @@ fn destructive_verb(program: &str, args: &[&str], raw_args: &[String]) -> bool {
             && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | ':' | '_'))
             && w.split(['-', ':', '_']).any(|part| DESTRUCTIVE_VERBS.contains(&part))
     })
+}
+
+/// Whether an awk program runs a command: `system(…)`, `… | getline`, or a
+/// pipe in a `print`/`printf` statement. String contents are blanked first,
+/// so `print $1 "|" $2` and a regex `/a|b/` don't count.
+fn awk_runs_commands(script: &str) -> bool {
+    let mut blanked = String::with_capacity(script.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for c in script.chars() {
+        if quoted && !escaped && c == '"' {
+            quoted = false;
+        } else if !quoted && c == '"' {
+            quoted = true;
+        } else if quoted {
+            escaped = !escaped && c == '\\';
+            blanked.push(' ');
+            continue;
+        }
+        blanked.push(c);
+    }
+    let compact: String = blanked.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("system(")
+        || compact.contains("|getline")
+        || blanked.split([';', '}', '\n']).any(|statement| statement.find("print").is_some_and(|i| statement[i..].replace("||", "").contains('|')))
 }
 
 /// The gate's answer for one tool call, when the gate is on (ADR 0059).
@@ -1454,16 +1500,14 @@ mod tests {
             "cat cmds.txt | redis-cli",
             "redis-cli -x set k",
             "psql -c 'DROP OWNED BY app'",
-            "psql -c 'DROP TABLESPACE t'",
-            "psql -c 'DROP TEXT SEARCH CONFIGURATION c'",
-            "psql -c 'DROP TRANSFORM FOR t LANGUAGE l'",
         ];
         for c in asks {
             assert!(matches!(run(c, Some(&s), false), Decision::Ask(_)), "{c}: should ask, got {:?}", run(c, Some(&s), false));
             assert!(matches!(run(c, Some(&s), true), Decision::Deny(r) if r.contains("can't show the human a prompt")), "{c}: subagent");
         }
         for object in ["table", "materialized view", "sequence", "trigger", "function", "procedure", "type", "extension", "domain", "policy", "foreign table", "event trigger", "publication", "subscription", "server", "routine", "schema", "index", "view", "user", "role", "database"] {
-            let c = format!("psql -c 'DROP {} x'", object.to_uppercase());
+            // `DROP` of anything asks, so only `ALTER` tests the object list.
+            let c = format!("psql -c 'ALTER {} x'", object.to_uppercase());
             assert!(matches!(run(&c, Some(&s), false), Decision::Ask(_)), "{c}");
         }
         for verb in DESTRUCTIVE_VERBS {
@@ -1475,6 +1519,54 @@ mod tests {
             assert!(!matches!(run(c, Some(&s), false), Decision::Ask(_)), "{c}");
         }
         assert_eq!(classify("Bash", &json!({ "command": "agentops gate explain 'rm -rf x'" }), None, Some(&s), None), Tier::Read);
+        // The wrap-4 probes (ADR 0059 amendment 2026-12-16): flags between
+        // subcommand words, verb programs, awk running commands.
+        for c in [
+            "gcloud compute --quiet instances delete x",
+            "gcloud compute --project=p instances delete x",
+            "aws ec2 --region=us-east-1 terminate-instances --instance-ids i",
+            "supabase db --workdir=x reset",
+            "gcloud compute instance-groups managed instance-configs delete x",
+            "docker compose -f docker-compose.yml rm -f",
+            "docker compose -f a -f b -f c rm",
+            "dropdb production",
+            "DROPDB production",
+            "dropdb -h host prod",
+            "userdel bob",
+            "fly --access-token x deploy",
+            "fly --no-token-check deploy",
+            "netlify --auth-token x deploy",
+            "awk 'BEGIN{system(\"x\")}'",
+            "awk 'BEGIN{system (\"x\")}'",
+            "awk -v c=sh 'BEGIN{print | c}'",
+            "awk 'BEGIN{\"date\" | getline d}'",
+            // accepted cost: a pipe to a quoted command
+            "awk '{print $1 | \"sort\"}'",
+            "timeout 10 kubectl delete x",
+            // explicit arms the verb rule's walk doesn't reach
+            "aws s3 --profile=x rm --recursive s3://b",
+            "redis-cli -h host -p 6379 flushall",
+        ] {
+            assert_eq!(classify("Bash", &json!({ "command": c }), None, Some(&s), None), Tier::Irreversible, "{c}");
+        }
+        for c in [
+            "aws cloudformation describe-stacks --stack-name reset-env",
+            "aws s3api list-objects-v2 --bucket logs --prefix reset",
+            "docker compose -p reset up",
+            "docker run --rm img reset",
+            "gcloud compute instances list --filter delete",
+            "dropdb --help",
+            "awk '/a|b/' f",
+            "awk '{print $1 \"|\" $2}' f",
+            "awk -F '|' '{print $1}' f",
+            "test -f reset",
+            // documented misses: a boolean flag right before the verb, `--`
+            "aws ec2 --debug terminate-instances",
+            "cargo run -- reset-db",
+        ] {
+            assert_ne!(classify("Bash", &json!({ "command": c }), None, Some(&s), None), Tier::Irreversible, "{c}");
+        }
+        assert!(matches!(run("dropdb x", Some(&scope("- cmd: dropdb")), false), Decision::Ask(_)), "cmd: dropdb");
         // A `cmd:` line never lowers an opaque command.
         assert!(matches!(run("echo x | sh", Some(&scope("- cmd: sh\n- cmd: echo")), false), Decision::Ask(_)), "cmd: sh");
         let drifts = [
@@ -1557,6 +1649,9 @@ mod tests {
         assert_eq!(key("python3 -c 'print(1)'"), "inline code");
         assert_eq!(key("curl https://x"), "curl");
         assert_eq!(key("KUBECTL -n prod describe pod x"), "kubectl describe");
+        assert_eq!(key("helm --kube-token hunter2x list"), "helm list");
+        assert_eq!(key("kubectl --token=abc get pods"), "kubectl get");
+        assert_eq!(key(&format!("gh {} x", "0123456789abcdef".repeat(2))), "gh", "a 32-hex word is never a key");
         assert_eq!(key(&format!("kubectl --token {} describe x", "ab12".repeat(8))), "kubectl describe");
         assert_eq!(key(&format!("gh {} x", "abcdefghijklmnopqrstuvwxyz")), "gh", "a long unhyphenated word is never a key");
         assert_eq!(key("find . -exec ls {} +"), "eval or find -exec");
