@@ -139,11 +139,25 @@ pub(crate) fn classify(outcome: &TurnOutcome) -> Option<FailureClass> {
     })
 }
 
+/// How one turn runs, beyond the agent's usual settings. The router's
+/// turns use the default; a one-off judgment (consolidation) runs in an
+/// empty directory with its own flags and AgentOps's hooks off.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TurnProfile {
+    /// Where the agent runs; else the repo root.
+    pub(crate) cwd: Option<std::path::PathBuf>,
+    /// Added before the prompt (and before Codex's `resume`).
+    pub(crate) extra_args: Vec<String>,
+    /// The turn runs with AgentOps's hooks off, so it isn't told they
+    /// didn't record it.
+    pub(crate) no_hooks: bool,
+}
+
 /// Runs one turn of an agent. `on_session` is called once the session id
 /// is known (before the turn for a chosen id, at `thread.started` for
 /// Codex); an `Err` from it stops the turn.
 pub(crate) trait AgentDriver {
-    fn run_turn(&mut self, agent: Agent, session: &Session, prompt: &str, on_session: &mut dyn FnMut(&str) -> Result<()>) -> Result<TurnOutcome>;
+    fn run_turn(&mut self, agent: Agent, session: &Session, prompt: &str, profile: &TurnProfile, on_session: &mut dyn FnMut(&str) -> Result<()>) -> Result<TurnOutcome>;
 }
 
 /// H4's handoff calls, as the router uses them.
@@ -322,7 +336,7 @@ impl Router<'_> {
                     }
                     Ok(())
                 };
-                self.driver.run_turn(active, &session, &prompt, &mut on_session)
+                self.driver.run_turn(active, &session, &prompt, &TurnProfile::default(), &mut on_session)
             };
             turns += 1;
             let outcome = match outcome {
@@ -566,7 +580,7 @@ pub(crate) mod tests {
     }
 
     impl AgentDriver for FakeAgent {
-        fn run_turn(&mut self, agent: Agent, session: &Session, _prompt: &str, on_session: &mut dyn FnMut(&str) -> Result<()>) -> Result<TurnOutcome> {
+        fn run_turn(&mut self, agent: Agent, session: &Session, _prompt: &str, _profile: &TurnProfile, on_session: &mut dyn FnMut(&str) -> Result<()>) -> Result<TurnOutcome> {
             self.calls.push((agent, session.clone()));
             self.log.borrow_mut().push(format!("start {}", agent.as_str()));
             let id = match session {
@@ -875,13 +889,13 @@ pub(crate) mod tests {
     }
 
     impl AgentDriver for Failing<'_> {
-        fn run_turn(&mut self, agent: Agent, session: &Session, prompt: &str, on_session: &mut dyn FnMut(&str) -> Result<()>) -> Result<TurnOutcome> {
+        fn run_turn(&mut self, agent: Agent, session: &Session, prompt: &str, profile: &TurnProfile, on_session: &mut dyn FnMut(&str) -> Result<()>) -> Result<TurnOutcome> {
             if agent == self.agent && self.fails > 0 {
                 self.fails -= 1;
                 self.inner.calls.push((agent, session.clone()));
                 return Err((self.error)());
             }
-            self.inner.run_turn(agent, session, prompt, on_session)
+            self.inner.run_turn(agent, session, prompt, profile, on_session)
         }
     }
 
