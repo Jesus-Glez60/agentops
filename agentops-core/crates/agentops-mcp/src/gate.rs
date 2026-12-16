@@ -431,9 +431,18 @@ fn shape_is_irreversible(shape: &shell::Shape, lower: &str, planned: bool) -> bo
 /// punctuation, `_` kept, so `drop_at` isn't `drop`.
 fn sql_writes(lower: &str) -> bool {
     let words: Vec<&str> = lower.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';' | '=' | '\'' | '"')).filter(|w| !w.is_empty()).collect();
-    const OBJECTS: &[&str] = &["table", "database", "schema", "index", "view", "user", "role"];
-    words.windows(2).any(|p| matches!(p, ["delete", "from"] | ["insert", "into"]) || (matches!(p[0], "drop" | "truncate" | "alter") && OBJECTS.contains(&p[1])))
-        || words.iter().enumerate().any(|(i, w)| *w == "update" && words.iter().skip(i + 1).take(4).any(|n| *n == "set"))
+    const OBJECTS: &[&str] = &[
+        "table", "database", "schema", "index", "view", "user", "role", "materialized", "sequence", "trigger", "function", "procedure", "type", "extension", "domain", "policy", "foreign", "event",
+        "publication", "subscription", "server", "routine",
+    ];
+    // `set` after `update`, `from` after `delete` (MySQL's multi-table
+    // `DELETE t1 FROM …`), within a few words.
+    let within = |first: &str, then: &str| words.iter().enumerate().any(|(i, w)| *w == first && words.iter().skip(i + 1).take(4).any(|n| *n == then));
+    words.windows(2).any(|p| matches!(p, ["insert", "into"]) || (matches!(p[0], "drop" | "alter") && OBJECTS.contains(&p[1])))
+        || within("delete", "from")
+        || within("update", "set")
+        // `TABLE` is optional after `TRUNCATE`; the `truncate(x, 2)` function isn't a write.
+        || (words.contains(&"truncate") && !lower.contains("truncate("))
         || words.iter().any(|w| matches!(*w, "grant" | "revoke"))
 }
 
@@ -539,11 +548,33 @@ fn sed_address(s: &str) -> Option<&str> {
 
 /// A command's drift key: its program, plus the subcommand for tools that
 /// are many commands in one (`git commit`, `kubectl get`).
+/// The subcommand is the first word that isn't an option or an option's
+/// value (`kubectl -n prod delete` is `kubectl delete`), and only a word
+/// shaped like one: an unlisted option's value (a path, a host, a header)
+/// never reaches the log or doctor's output.
 fn drift_key(cmd: &shell::Cmd) -> String {
-    let program = cmd.name.rsplit('/').next().unwrap_or(&cmd.name).to_lowercase();
+    let raw_program = cmd.name.rsplit('/').next().unwrap_or(&cmd.name);
+    let program = raw_program.to_lowercase();
     const MULTI: &[&str] = &["git", "kubectl", "helm", "npm", "pnpm", "yarn", "cargo", "docker", "podman", "gh", "go", "aws", "terraform", "fly", "agentops"];
-    match cmd.args.iter().find(|a| !a.starts_with(['-', '+'])) {
-        Some(sub) if MULTI.contains(&program.as_str()) => format!("{program} {}", sub.to_lowercase()),
+    if !MULTI.contains(&program.as_str()) {
+        return program;
+    }
+    let mut skip = false;
+    let mut sub = None;
+    for a in &cmd.args {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        if takes_value(raw_program, a) {
+            skip = true;
+        } else if !a.starts_with(['-', '+']) {
+            sub = Some(a.to_lowercase());
+            break;
+        }
+    }
+    let shaped = |s: &str| s.len() <= 32 && s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    match sub {
+        Some(sub) if shaped(&sub) => format!("{program} {sub}"),
         _ => program,
     }
 }
@@ -674,6 +705,8 @@ fn classify_segment(w: &[String], raw: &[String], scope: Option<&Scope>) -> Tier
                 || (sub == "api" && (raw.windows(2).any(|p| matches!(p[0].as_str(), "-X" | "--method") && !p[1].eq_ignore_ascii_case("GET")) || raw.iter().any(|a| matches!(a.as_str(), "-f" | "-F" | "--field" | "--raw-field") || a.starts_with("--method=") && !a.eq_ignore_ascii_case("--method=GET"))))
         }
         "aws" => sub == "s3" && positional.get(1) == Some(&"rm") && args.contains(&"--recursive"),
+        "redis-cli" => args.iter().any(|a| matches!(*a, "flushall" | "flushdb")),
+        "rsync" => args.iter().any(|a| a.starts_with("--delete")),
         "http" | "https" | "xh" => httpie_writes(sub, &positional, &args),
         // Data that can't be got back.
         "shred" => true,
@@ -789,17 +822,24 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
         (Tier::Read, _) => Decision::Allow,
         // With no plan a change is denied first, even when it's tier 3:
         // otherwise parsing `sh -c "rm -rf $DIR"` would soften its deny.
-        (_, None) if change => Decision::Deny(format!(
-            "AgentOps approval gate: no plan is accepted for this session, so {} can't change anything yet. Enter plan mode, list what the plan changes under a heading that is exactly \"## Scope\", and have the human accept it.{OFF_HINT}",
-            what()
-        )),
+        (_, None) if change => {
+            // An edit's trigger ("it changes a file") would only repeat the sentence.
+            let why = if edit { String::new() } else { format!(" ({trigger})") };
+            let opening = format!("AgentOps approval gate: no plan is accepted for this session, so {} can't change anything yet{why}.", what());
+            Decision::Deny(match subagent {
+                true => format!("{opening} You're a subagent and can't enter plan mode: report the exact command or file change to the parent session, which can plan it or run it."),
+                false => format!("{opening} Enter plan mode, list what the plan changes under a heading that is exactly \"## Scope\", and have the human accept it.{OFF_HINT}"),
+            })
+        }
         (Tier::Irreversible, _) => ask(format!(
             "AgentOps approval gate: {} is in the approval tier: it can't be undone (a push, delete, discarded git work, publish, deploy or remote write), runs shell code the gate can't read ahead (a piped or substituted script, a program name known only when it runs), or touches secrets, `.context/agentops-*` or `~/.claude/` settings and hooks. A human approves it each time.",
             what()
         )),
         (_, None) => ask(format!(
-            "AgentOps checkpoint: no plan is accepted for this session, and {} isn't known to be safe ({trigger}). Ask the user to allow this one call, or enter plan mode and get a plan accepted: then calls like this are allowed, and logged as drift in .context/agentops-gate-log.jsonl.",
-            what()
+            "AgentOps checkpoint: no plan is accepted for this session, and {} isn't known to be safe ({trigger}).{}",
+            what(),
+            // A subagent can't do either; `ask` gives it its one instruction.
+            if subagent { "" } else { " Ask the user to allow this one call, or enter plan mode and get a plan accepted: then calls like this are allowed, and logged as drift in .context/agentops-gate-log.jsonl." }
         )),
         // An accepted plan is the human's grant for routine work: what its
         // Scope doesn't cover passes, logged as drift. Only tier 3 asks.
@@ -1303,10 +1343,30 @@ mod tests {
             // secrets stay tier 3 behind the new reads
             "sed -n 1p .env",
             "busybox cat .env",
+            // wrap follow-up: find -exec judged like any command (gotcha 874226)
+            "find . -exec sudo rm -rf {} \\;",
+            "find . -exec env -u X rm -rf {} +",
+            "find . -exec $RM -rf {} +",
+            "find . -execdir rm -rf {} +",
+            "find . -ok rm -rf {} \\;",
+            "find . -exec sh -c 'rm -rf x' \\;",
+            "sudo $CMD -rf x",
+            // wrap follow-up: SQL without TABLE, more objects, multi-table delete
+            "psql -c 'TRUNCATE accounts'",
+            "mysql -e 'TRUNCATE accounts'",
+            "psql -c 'ALTER SEQUENCE s RESTART'",
+            "mysql -e 'DELETE t1 FROM t1 JOIN t2 ON t1.a=t2.a'",
+            "redis-cli FLUSHALL",
+            "redis-cli -n 2 flushdb",
+            "rsync -a --delete src/ dst/",
         ];
         for c in asks {
             assert!(matches!(run(c, Some(&s), false), Decision::Ask(_)), "{c}: should ask, got {:?}", run(c, Some(&s), false));
             assert!(matches!(run(c, Some(&s), true), Decision::Deny(r) if r.contains("can't show the human a prompt")), "{c}: subagent");
+        }
+        for object in ["table", "materialized view", "sequence", "trigger", "function", "procedure", "type", "extension", "domain", "policy", "foreign table", "event trigger", "publication", "subscription", "server", "routine", "schema", "index", "view", "user", "role", "database"] {
+            let c = format!("psql -c 'DROP {} x'", object.to_uppercase());
+            assert!(matches!(run(&c, Some(&s), false), Decision::Ask(_)), "{c}");
         }
         // A `cmd:` line never lowers an opaque command.
         assert!(matches!(run("echo x | sh", Some(&scope("- cmd: sh\n- cmd: echo")), false), Decision::Ask(_)), "cmd: sh");
@@ -1341,6 +1401,9 @@ mod tests {
             "sed -n '/a/w x' f",
             "sed -n '1~2p' f",
             "sed -i '' 's/a/b/' f",
+            "psql -c \"select truncate(price, 2) from items\"",
+            "rsync -a src/ dst/",
+            "redis-cli GET key",
         ];
         // P1 reads: printing lines, and reads behind a wrapper, pass with a
         // plan or without one.
@@ -1364,6 +1427,43 @@ mod tests {
             assert!(matches!(run(c, None, false), Decision::Deny(r) if r.contains("no plan is accepted")), "{c}: no plan");
         }
         assert!(matches!(run("git push", None, false), Decision::Ask(_)));
+    }
+
+    /// Drift keys name the subcommand, skipping option values, and only a
+    /// word shaped like one (wrap follow-up).
+    #[test]
+    fn drift_keys_skip_option_values_and_keep_argument_text_out() {
+        let s = scope("- src/a.rs");
+        let key = |c: &str| match decide("Bash", &json!({ "command": c }), None, Some(&s), None, false) {
+            Decision::Drift(_, key) => key,
+            other => panic!("{c}: {other:?}"),
+        };
+        assert_eq!(key("kubectl -n prod describe pod x"), "kubectl describe");
+        assert_eq!(key("git -c http.extraheader=x status-ish"), "git status-ish");
+        assert_eq!(key("git --unlisted http.extraheader=Authorization:x status"), "git");
+        assert_eq!(key("python3 -c 'print(1)'"), "inline code");
+        assert_eq!(key("curl https://x"), "curl");
+    }
+
+    /// The messages an agent acts on: the no-plan deny names its trigger, a
+    /// subagent is never told to enter plan mode, and its checkpoint has one
+    /// instruction (wrap follow-up).
+    #[test]
+    fn messages_give_each_reader_one_instruction_it_can_follow() {
+        let run = |c: &str, sub| decide("Bash", &json!({ "command": c }), None, None, None, sub);
+        let deny = |d: Decision| match d {
+            Decision::Deny(r) => r,
+            other => panic!("{other:?}"),
+        };
+        let main = deny(run("echo x > out.txt", false));
+        assert!(main.contains("no plan is accepted") && main.contains("(it writes to `out.txt`)") && main.contains("Enter plan mode") && main.contains(OFF_HINT), "{main}");
+        let edit = deny(decide("Edit", &json!({}), Some("src/a.rs"), None, None, false));
+        assert!(!edit.contains("(it changes a file)"), "{edit}");
+        let sub = deny(run("echo x > out.txt", true));
+        assert!(sub.contains("no plan is accepted") && sub.contains("You're a subagent and can't enter plan mode") && !sub.contains("Enter plan mode") && !sub.contains(OFF_HINT), "{sub}");
+        let checkpoint = deny(run("cargo test", true));
+        assert!(checkpoint.contains("AgentOps checkpoint") && !checkpoint.contains("Ask the user") && checkpoint.contains("can't show the human a prompt"), "{checkpoint}");
+        assert!(matches!(run("cargo test", false), Decision::Ask(r) if r.contains("Ask the user to allow this one call")));
     }
 
     /// Wrap review: reads the gate refused, and what must stay gated.

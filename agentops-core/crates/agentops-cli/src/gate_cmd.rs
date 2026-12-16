@@ -106,7 +106,7 @@ pub(crate) fn log_stop(root: &Path, session: &str, tool: &str, decision: &str, d
     }
     let mut line = json!({ "at": crate::recall_eval::unix_secs(), "session": session, "tool": tool, "decision": decision });
     if let Some((key, reason)) = drift {
-        line["key"] = json!(key);
+        line["key"] = json!(agentops_security::redact(key).text);
         line["reason"] = json!(agentops_security::redact(reason).text.chars().take(200).collect::<String>());
     }
     let line = line.to_string();
@@ -272,7 +272,6 @@ mod tests {
         assert_eq!(stops_since(dir.path(), u64::MAX), Stops::default());
     }
 
-
     /// Drift lines carry a key and a redacted, character-cut reason; doctor
     /// gets the top three keys, ties broken by key.
     #[test]
@@ -296,6 +295,9 @@ mod tests {
         assert!(!reason.contains("ghp_aaaa"), "{reason}");
         assert!(reason.chars().count() <= 200);
         assert_eq!(v["key"], "curl");
+        // The key is redacted too: it's built from the command's words.
+        log_stop(dir.path(), "s3", "Bash", "drift", Some((&format!("gh {}", "ghp_".to_string() + &"a".repeat(36)), "x")));
+        let last = std::fs::read_to_string(log_path(dir.path())).unwrap().lines().last().unwrap().to_string();
+        assert!(!last.contains("ghp_aaaa"), "{last}");
     }
-
 }

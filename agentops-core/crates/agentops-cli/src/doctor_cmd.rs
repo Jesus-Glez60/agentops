@@ -264,6 +264,7 @@ fn report(agent: &str, file: &Path, findings: &[Finding]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// The gate line names the top drift keys, and says nothing about
     /// drift keys when there are none.
@@ -278,7 +279,6 @@ mod tests {
         let line = gate_line(dir.path());
         assert!(line.contains("3 drift") && line.ends_with("; top drift: curl 2, edit outside Scope 1)"), "{line}");
     }
-    use serde_json::json;
 
     fn installed(codex: bool, compress: bool) -> Value {
         let dir = tempfile::tempdir().unwrap();

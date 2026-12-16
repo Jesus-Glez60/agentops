@@ -193,41 +193,57 @@ fn command(node: Node, source: &str, depth: usize, feed: Feed, out: &mut Shape) 
         return;
     };
     let (mut name, dynamic_name) = decode(name_node, source);
+    // zsh's `=rm` runs `rm`.
+    if let Some(stripped) = name.strip_prefix('=') {
+        name = stripped.to_string();
+    }
     let mut cursor = node.walk();
-    let args: Vec<String> = node.children_by_field_name("argument", &mut cursor).map(|a| decode(a, source).0).collect();
+    let args: Vec<(String, bool)> = node.children_by_field_name("argument", &mut cursor).map(|a| decode(a, source)).collect();
     // A herestring hangs off the command itself: `sh <<< "…"`.
     let mut cursor = node.walk();
     let herestring = node.children_by_field_name("redirect", &mut cursor).find(|r| r.kind() == "herestring_redirect").and_then(|r| r.named_child(0)).map(|s| decode(s, source).0);
     let stdin_fed = feed.stdin_fed || herestring.is_some();
     let body = herestring.or_else(|| feed.body.map(String::from));
-    // zsh's `=rm` runs `rm`.
-    if let Some(stripped) = name.strip_prefix('=') {
-        name = stripped.to_string();
-    }
-    // Wrappers (`sudo`, `env -u X`, `su -c '…'` …) give way to what they
-    // run; one that runs a shell string becomes `sh -c`, walked below.
-    let mut words: Vec<String> = std::iter::once(name).chain(args).collect();
-    agentops_retrieval::wrappers::unwrap(&mut words);
-    let mut words = words.into_iter();
-    let (name, args): (String, Vec<String>) = (words.next().unwrap_or_default(), words.collect());
+    let words = std::iter::once((name, dynamic_name)).chain(args).collect();
+    push_command(words, stdin_fed, feed.piped, depth, body.as_deref(), out);
+}
+
+/// One command's words (each with whether it's only known when it runs),
+/// judged the same way wherever they come from: the command itself, or what
+/// `find -exec` runs (gotcha 874226). Wrappers (`sudo`, `env -u X`,
+/// `su -c '…'` …) give way to what they run, keeping each word's flag, so
+/// `sudo $CMD` is still a run-time name; a wrapper that runs a shell string
+/// becomes `sh -c`, walked by `nested`.
+fn push_command(words: Vec<(String, bool)>, stdin_fed: bool, piped: bool, depth: usize, body: Option<&str>, out: &mut Shape) {
+    let original: Vec<String> = words.iter().map(|(w, _)| w.clone()).collect();
+    let mut unwrapped = original.clone();
+    agentops_retrieval::wrappers::unwrap(&mut unwrapped);
+    // `unwrap` drops a prefix, or rewrites to `sh -c '…'`, a name of its own.
+    let offset = original.len().checked_sub(unwrapped.len()).filter(|&o| original[o..] == unwrapped[..]);
+    let flagged: Vec<(String, bool)> = match offset {
+        Some(o) => words[o..].to_vec(),
+        None => unwrapped.iter().map(|w| (w.clone(), false)).collect(),
+    };
+    let Some(((name, dynamic_name), args)) = flagged.split_first() else {
+        return;
+    };
+    let (name, dynamic_name) = (name.clone(), *dynamic_name);
     let base = name.rsplit('/').next().unwrap_or(&name).to_string();
     // A name that is only an expansion (`$v`, `$(…)`) runs a program nobody
     // can name ahead; `$DIR/run.sh` is a script file.
     if dynamic_name && !name.contains('/') {
         out.opaque = true;
     }
-    // `find -exec cmd … ;` runs `cmd`.
+    // `find -exec cmd … ;` runs `cmd`, judged like any command.
     if base == "find" {
-        if let Some(i) = args.iter().position(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")) {
-            let inner: Vec<String> = args[i + 1..].iter().take_while(|a| !matches!(a.as_str(), ";" | "+")).cloned().collect();
-            if let Some((n, a)) = inner.split_first() {
-                nested(n.rsplit('/').next().unwrap_or(n), a, depth, false, None, out);
-                out.commands.push(Cmd { name: n.clone(), args: a.to_vec(), dynamic_name, stdin_fed: false, piped: false });
-            }
+        if let Some(i) = args.iter().position(|(a, _)| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")) {
+            let inner: Vec<(String, bool)> = args[i + 1..].iter().take_while(|(a, _)| !matches!(a.as_str(), ";" | "+")).cloned().collect();
+            push_command(inner, false, false, depth, None, out);
         }
     }
-    nested(&base, &args, depth, feed.piped, body.as_deref(), out);
-    out.commands.push(Cmd { name, args, dynamic_name, stdin_fed, piped: feed.piped });
+    let args: Vec<String> = args.iter().map(|(a, _)| a.clone()).collect();
+    nested(&base, &args, depth, piped, body, out);
+    out.commands.push(Cmd { name, args, dynamic_name, stdin_fed, piped });
 }
 
 /// Shell code a command runs from somewhere other than its own words: an
