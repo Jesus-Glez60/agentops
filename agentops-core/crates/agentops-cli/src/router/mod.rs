@@ -169,8 +169,22 @@ pub(crate) trait Clock {
     fn sleep_until(&mut self, t: i64);
 }
 
+/// What happened, for a UI that shows state rather than lines. Every
+/// event is sent beside the `notify` line that already reports it, so a
+/// notifier that ignores events loses nothing.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RouteEvent {
+    TurnStarted { agent: Agent, session: Option<String>, turn: u32, max: u32 },
+    Reading { agent: Agent, reading: Reading },
+    /// `until`: `None` when the agent is usable again; `Some(None)` when
+    /// benched with no known reset.
+    Benched { agent: Agent, until: Option<Option<i64>> },
+    HandedOff { trigger: HandoffTrigger, receipt_id: i64, from: Agent, to: Agent, to_session: Option<String> },
+}
+
 pub(crate) trait Notifier {
     fn notify(&mut self, line: &str);
+    fn event(&mut self, _event: &RouteEvent) {}
     /// A yes/no question; `false` when there is no one to ask.
     fn ask(&mut self, question: &str) -> bool;
 }
@@ -257,6 +271,7 @@ impl Router<'_> {
                 if let Some(Some(reset)) = benched.get(&original).copied() {
                     if self.clock.now() >= reset {
                         benched.remove(&original);
+                        self.notifier.event(&RouteEvent::Benched { agent: original, until: None });
                         let back = match self.settings.on_reset {
                             OnReset::SwitchBack => true,
                             OnReset::Ask => self.notifier.ask(&format!("{} is usable again; switch back to it?", original.as_str())),
@@ -273,6 +288,11 @@ impl Router<'_> {
                 }
             }
 
+            let current = match &session {
+                Session::New(id) => id.clone(),
+                Session::Resume(id) => Some(id.clone()),
+            };
+            self.notifier.event(&RouteEvent::TurnStarted { agent: active, session: current, turn: turns + 1, max: self.settings.max_turns });
             let bind = pending_bind.take();
             let mut bind_error: Option<String> = None;
             let mut bound = false;
@@ -345,6 +365,9 @@ impl Router<'_> {
                 return Exit::Stopped;
             }
             session = Session::Resume(outcome.session_id.clone());
+            if let Some(r) = &outcome.reading {
+                self.notifier.event(&RouteEvent::Reading { agent: active, reading: r.clone() });
+            }
             for n in &outcome.notices {
                 self.notifier.notify(n);
             }
@@ -391,6 +414,7 @@ impl Router<'_> {
                 continue;
             }
             benched.insert(active, blocked_until);
+            self.notifier.event(&RouteEvent::Benched { agent: active, until: Some(blocked_until) });
             let other = active.other();
             if benched.contains_key(&other) {
                 // Every agent is spent: wait for the earliest known reset.
@@ -405,6 +429,7 @@ impl Router<'_> {
                 self.notifier.notify(&format!("every agent is at its limit; waiting until {} ({} resets)", clock_text(t, self.clock.now()), agent.as_str()));
                 self.clock.sleep_until(t);
                 benched.remove(&agent);
+                self.notifier.event(&RouteEvent::Benched { agent, until: None });
                 if agent == active {
                     continue;
                 }
@@ -481,6 +506,11 @@ impl Router<'_> {
             }
         }
         self.notifier.notify(&format!("handed off from {} to {} (receipt {}, {})", from.as_str(), to.as_str(), receipt.receipt_id, trigger.as_db_str()));
+        let to_session = match session {
+            Session::New(id) => id.clone(),
+            Session::Resume(id) => Some(id.clone()),
+        };
+        self.notifier.event(&RouteEvent::HandedOff { trigger, receipt_id: receipt.receipt_id, from, to, to_session });
         *prompt = format!("{}\n\nYou are taking over this task from {}: {}\n\nWhen it is finished, reply with a line that says only DONE.", guide.unwrap_or_default(), from.as_str(), self.task);
         *active = to;
         Ok(())
@@ -606,6 +636,7 @@ pub(crate) mod tests {
     pub(crate) struct Notes {
         pub(crate) lines: Vec<String>,
         pub(crate) answer: bool,
+        pub(crate) events: Vec<RouteEvent>,
     }
 
     impl Notifier for Notes {
@@ -615,6 +646,9 @@ pub(crate) mod tests {
         fn ask(&mut self, question: &str) -> bool {
             self.lines.push(format!("asked: {question}"));
             self.answer
+        }
+        fn event(&mut self, event: &RouteEvent) {
+            self.events.push(event.clone());
         }
     }
 
@@ -670,6 +704,41 @@ pub(crate) mod tests {
         // started only after it.
         let pos = |s: &str| log.iter().position(|l| l == s).unwrap();
         assert!(log.iter().rposition(|l| l == "exit claude-code").unwrap() < pos("handoff 1") && pos("handoff 1") < log.iter().position(|l| l == "start codex").unwrap(), "{log:?}");
+    }
+
+    #[test]
+    fn a_quota_handoff_sends_turn_reading_bench_handoff_and_unbench_events_in_order() {
+        let reset = 1_000_000 + 4 * 3600;
+        let mut w = world(vec![turn(), limit(Some(reset))], vec![turn(), turn(), turn(), done("")]);
+        w.agent.step = 3600;
+        assert_eq!(w.run(Agent::ClaudeCode), Exit::Done);
+        let kinds: Vec<String> = w
+            .notes
+            .events
+            .iter()
+            .map(|e| match e {
+                RouteEvent::TurnStarted { agent, turn, max, .. } => format!("turn {} {turn}/{max}", agent.as_str()),
+                RouteEvent::Reading { agent, reading } => format!("reading {} {}", agent.as_str(), reading.status),
+                RouteEvent::Benched { agent, until: Some(until) } => format!("benched {} {until:?}", agent.as_str()),
+                RouteEvent::Benched { agent, until: None } => format!("usable {}", agent.as_str()),
+                RouteEvent::HandedOff { trigger, receipt_id, from, to, to_session } => format!("handoff {}->{} #{receipt_id} {} {}", from.as_str(), to.as_str(), trigger.as_db_str(), to_session.is_none()),
+            })
+            .collect();
+        assert_eq!(
+            kinds[..6],
+            [
+                "turn claude-code 1/20".to_string(),
+                "reading claude-code allowed".into(),
+                "turn claude-code 2/20".into(),
+                "reading claude-code rejected".into(),
+                format!("benched claude-code Some({reset})"),
+                // Codex's session id is only known at its first turn.
+                "handoff claude-code->codex #1 quota true".into(),
+            ],
+            "{kinds:?}"
+        );
+        assert!(kinds.contains(&"usable claude-code".to_string()), "the reset passed while on codex: {kinds:?}");
+        assert!(kinds.iter().filter(|k| k.starts_with("turn codex")).count() >= 2, "{kinds:?}");
     }
 
     #[test]
