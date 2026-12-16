@@ -751,6 +751,12 @@ fn memory_kind(kind: Option<&str>) -> Option<MemoryKind> {
     }
 }
 
+/// A memory's title and body as a classifier may see them: both through
+/// the redaction gate, since both leave this machine (gotcha 862707).
+fn redacted_for_classifier(title: &str, body: &str) -> (String, String) {
+    (agentops_security::redact(title).text, agentops_security::redact(body).text)
+}
+
 /// `--llm-classify` with no server: this machine's Anthropic key (cheap tier).
 struct LlmKindClassifier {
     config: agentops_llm::LlmConfig,
@@ -758,7 +764,8 @@ struct LlmKindClassifier {
 
 impl KindClassifier for LlmKindClassifier {
     fn classify(&self, title: &str, body: &str) -> Result<(Option<MemoryKind>, f32)> {
-        let (kind, confidence) = agentops_llm::classify_memory_kind(&self.config, title, &agentops_security::redact(body).text)?;
+        let (title, body) = redacted_for_classifier(title, body);
+        let (kind, confidence) = agentops_llm::classify_memory_kind(&self.config, &title, &body)?;
         Ok((memory_kind(kind.as_deref()), confidence))
     }
 }
@@ -770,7 +777,7 @@ const REMOTE_CLASSIFY_INTERVAL: std::time::Duration = std::time::Duration::from_
 
 /// `--llm-classify` on a connected repo: the server judges with the org's
 /// own key (`POST /memories/classify-kind`), so no LLM key is needed here.
-/// The body is redacted before it leaves this machine.
+/// The title and body are redacted before they leave this machine.
 struct RemoteKindClassifier {
     marker: RemoteMcpMarker,
     last: std::cell::Cell<Option<std::time::Instant>>,
@@ -788,7 +795,10 @@ impl KindClassifier for RemoteKindClassifier {
             .config()
             .http_status_as_error(false)
             .build()
-            .send_json(json!({ "title": title, "body": agentops_security::redact(body).text }))
+            .send_json({
+                let (title, body) = redacted_for_classifier(title, body);
+                json!({ "title": title, "body": body })
+            })
             .with_context(|| format!("calling POST {url}"))?;
         let reply: Value = response.body_mut().read_json().unwrap_or_default();
         if !response.status().is_success() {
@@ -867,6 +877,16 @@ fn unique_dir(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gotcha 862707: a classifier gets the title redacted too, not only
+    /// the body, since both are sent off the machine.
+    #[test]
+    fn a_classifier_never_sees_a_raw_secret_in_the_title_or_body() {
+        let key = format!("sk-ant-api03-{}", "a".repeat(40));
+        let (title, body) = redacted_for_classifier(&format!("Rotate {key} after the move"), &format!("export API_KEY={}", "b".repeat(24)));
+        assert_eq!(title, "Rotate [REDACTED:anthropic-api-key] after the move");
+        assert_eq!(body, "export API_KEY=[REDACTED:unquoted-env-credential-assignment]");
+    }
 
     #[test]
     fn frontmatter_reads_top_level_and_nested_type_and_flags_a_malformed_file() {
