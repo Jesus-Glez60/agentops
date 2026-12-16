@@ -121,7 +121,7 @@ fn remote_with_agent(marker: &crate::remote_marker::RemoteMcpMarker, session: &s
         match judge.judge(r["operation"].as_str().unwrap_or_default(), r["prompt"].as_str().unwrap_or_default(), &r["schema"], max_tokens) {
             Ok(call) => {
                 label = (call.provider.clone(), call.model.clone());
-                items.push(json!({ "candidate_id": r["candidate_id"], "digest": r["digest"], "reply": call.text, "input_tokens": call.input_tokens, "output_tokens": call.output_tokens }));
+                items.push(json!({ "candidate_id": r["candidate_id"], "digest": r["digest"], "reply": call.text, "input_tokens": call.input_tokens, "output_tokens": call.output_tokens, "cache_tokens": call.cache_tokens }));
             }
             Err(e) => {
                 error = Some(format!("{e:#}"));

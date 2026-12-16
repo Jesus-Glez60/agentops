@@ -99,8 +99,8 @@ impl ClaudeStream {
                 }
                 let u = &v["usage"];
                 if u.is_object() {
-                    let input = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().filter_map(|k| u[*k].as_u64()).sum();
-                    self.outcome.tokens = Some((input, u["output_tokens"].as_u64().unwrap_or_default()));
+                    let cache = ["cache_creation_input_tokens", "cache_read_input_tokens"].iter().filter_map(|k| u[*k].as_u64()).sum();
+                    self.outcome.tokens = Some((u["input_tokens"].as_u64().unwrap_or_default(), u["output_tokens"].as_u64().unwrap_or_default(), cache));
                 }
                 if let Some(text) = v["result"].as_str() {
                     if v["is_error"].as_bool() == Some(true) {
@@ -155,7 +155,11 @@ impl CodexStream {
             Some("thread.started") => self.outcome.session_id = v["thread_id"].as_str().unwrap_or_default().to_string(),
             Some("item.completed") if v["item"]["type"].as_str() == Some("agent_message") => self.outcome.last_message = v["item"]["text"].as_str().unwrap_or_default().to_string(),
             // `cached_input_tokens` is part of `input_tokens`.
-            Some("turn.completed") if v["usage"].is_object() => self.outcome.tokens = Some((v["usage"]["input_tokens"].as_u64().unwrap_or_default(), v["usage"]["output_tokens"].as_u64().unwrap_or_default())),
+            Some("turn.completed") if v["usage"].is_object() => {
+                let u = &v["usage"];
+                let (input, cached) = (u["input_tokens"].as_u64().unwrap_or_default(), u["cached_input_tokens"].as_u64().unwrap_or_default());
+                self.outcome.tokens = Some((input.saturating_sub(cached), u["output_tokens"].as_u64().unwrap_or_default(), cached));
+            }
             Some("turn.failed") | Some("error") => {
                 let message = v["error"]["message"].as_str().or(v["message"].as_str()).unwrap_or("codex reported an error").to_string();
                 self.outcome.failure = Some(Failure { kind: None, http_status: None, message });
@@ -390,12 +394,12 @@ mod tests {
         let o = s.finish();
         let reply: Value = serde_json::from_str(o.structured.as_deref().unwrap()).unwrap();
         assert_eq!((reply["worth"].as_bool(), reply["kind"].as_str()), (Some(true), Some("gotcha")), "{reply}");
-        assert_eq!(o.tokens, Some((2 + 26332, 459)));
+        assert_eq!(o.tokens, Some((2, 459, 26332)), "the agent's own prompt is a cache write, kept apart");
         assert_eq!(o.model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(o.reading.map(|r| r.status), Some("allowed".into()));
         let mut c = CodexStream::default();
         fixture("codex-ok.jsonl").iter().for_each(|v| c.line(v));
-        assert_eq!(c.finish().tokens, Some((16564, 5)), "codex's turn.completed usage");
+        assert_eq!(c.finish().tokens, Some((16564 - 9984, 5, 9984)), "codex's turn.completed usage, its cached input apart");
     }
 
     #[test]

@@ -24,7 +24,8 @@ use sha2::{Digest, Sha256};
 pub const MERGE_MIN_SCORE: f32 = 0.85;
 /// Proposals one session's end may write: few enough to review.
 pub const MAX_PROPOSALS_PER_SESSION: usize = 3;
-/// Input plus output tokens one run may spend; checked before each call.
+/// Input plus output tokens one run may spend, prompt-cache tokens not
+/// included; checked before each call.
 pub const RUN_TOKEN_CAP: u64 = 20_000;
 /// The tag every proposal carries.
 pub const PROPOSED_TAG: &str = "proposed-by:consolidation";
@@ -90,6 +91,10 @@ pub struct RunLog {
     pub unreadable: usize,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Prompt-cache tokens (an agent turn's own system prompt), logged but
+    /// not counted against `RUN_TOKEN_CAP`.
+    #[serde(default)]
+    pub cache_tokens: u64,
     /// Estimated, from `agentops_llm::pricing`; `None` for an unpriced model.
     pub usd: Option<f64>,
     pub cap_reached: bool,
@@ -269,6 +274,7 @@ pub fn generate_with(repo_path: &Path, notes_dir: Option<&Path>, store: &dyn Gra
         (log.provider, log.model) = (call.provider.clone(), call.model.clone());
         log.input_tokens += call.input_tokens;
         log.output_tokens += call.output_tokens;
+        log.cache_tokens += call.cache_tokens;
         match agentops_llm::pricing::cost_estimate_usd(&call.provider, &call.model, call.input_tokens as i64, call.output_tokens as i64, 0, 0) {
             Some(cost) => usd += cost,
             None => priced = false,
@@ -324,6 +330,8 @@ pub struct ClientVerdict {
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_tokens: u64,
 }
 
 /// Applies replies a client got: only for the session's own open
@@ -360,7 +368,7 @@ pub fn apply_client_verdicts(repo_path: &Path, notes_dir: Option<&Path>, store: 
     let claimed = format!("{provider} (client)");
     let mut judge = |_: &str, prompt: &str, _: &serde_json::Value, _: u32| -> Result<agentops_llm::LlmCallResult> {
         let v = replies.get(prompt).context("no client reply for this request")?;
-        Ok(agentops_llm::LlmCallResult { text: v.reply.clone(), input_tokens: v.input_tokens, output_tokens: v.output_tokens, provider: claimed.clone(), model: model.to_string(), latency_ms: 0 })
+        Ok(agentops_llm::LlmCallResult { text: v.reply.clone(), input_tokens: v.input_tokens, output_tokens: v.output_tokens, cache_tokens: v.cache_tokens, provider: claimed.clone(), model: model.to_string(), latency_ms: 0 })
     };
     let log = generate_with(repo_path, notes_dir, store, repo, (&claimed, model), &mut judge, &accepted, Some(MAX_PROPOSALS_PER_SESSION), session_id)?;
     Ok(serde_json::json!({ "ran": true, "log": log, "rejected": rejected, "stale": stale }))
@@ -645,12 +653,30 @@ pub(crate) mod tests {
         let mut calls = Vec::new();
         let mut judge = |operation: &str, prompt: &str, _: &serde_json::Value, max_tokens: u32| -> Result<agentops_llm::LlmCallResult> {
             calls.push((operation.to_string(), max_tokens, prompt.contains("Pool")));
-            Ok(agentops_llm::LlmCallResult { text: NOT_WORTH.into(), input_tokens: 10, output_tokens: 2, provider: "claude-code".into(), model: "agent".into(), latency_ms: 0 })
+            Ok(agentops_llm::LlmCallResult { text: NOT_WORTH.into(), input_tokens: 10, output_tokens: 2, cache_tokens: 0, provider: "claude-code".into(), model: "agent".into(), latency_ms: 0 })
         };
         let log = generate_with(r.dir.path(), None, r.store.as_ref(), &r.repo, ("agent", "?"), &mut judge, &candidates, None, "s").unwrap();
         assert_eq!(calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["consolidate_merge", "consolidate_distill"], "{a} {b}");
         assert!(calls.iter().all(|c| c.1 == 4_096 && c.2), "{calls:?}");
         assert_eq!((log.not_worth, log.provider.as_str(), log.usd), (2, "claude-code", None), "an agent turn is unpriced");
+    }
+
+    /// An agent turn's own prompt (a ~26k-token cache write) is logged but
+    /// not counted against the run cap, or one judgment would end the run.
+    #[test]
+    fn prompt_cache_tokens_are_logged_but_not_counted_against_the_cap() {
+        let r = Repo::new();
+        let a = r.memory("Pool exhaustion under load", "The connection pool runs out at 50 clients.", at(1.0));
+        let b = r.memory("Connection pool runs out", "At 50 clients the pool is exhausted.", at(0.88));
+        let progress = r.memory("Pool fix shipped", "Shipped the pool fix.", at(0.1));
+        r.store.set_memory_class(&r.repo, progress, MemoryClass::Progress, None).unwrap();
+        r.wrote("s", &[b, progress]);
+        let candidates = session_candidates(r.store.as_ref(), &r.repo, "s").unwrap();
+        let mut judge = |_: &str, _: &str, _: &serde_json::Value, _: u32| -> Result<agentops_llm::LlmCallResult> {
+            Ok(agentops_llm::LlmCallResult { text: NOT_WORTH.into(), input_tokens: 200, output_tokens: 500, cache_tokens: 26_000, provider: "claude-code".into(), model: "m".into(), latency_ms: 0 })
+        };
+        let log = generate_with(r.dir.path(), None, r.store.as_ref(), &r.repo, ("agent", "?"), &mut judge, &candidates, None, "s").unwrap();
+        assert_eq!((log.not_worth, log.cap_reached, log.cache_tokens, log.input_tokens), (2, false, 52_000, 400), "{a} {b}: both judged");
     }
 
     /// A judge that fails mid-batch (both agents spent) stops the run: what
@@ -670,7 +696,7 @@ pub(crate) mod tests {
             if n > 1 {
                 anyhow::bail!("every agent is at its limit");
             }
-            Ok(agentops_llm::LlmCallResult { text: MERGED.into(), input_tokens: 10, output_tokens: 2, provider: "codex".into(), model: "m".into(), latency_ms: 0 })
+            Ok(agentops_llm::LlmCallResult { text: MERGED.into(), input_tokens: 10, output_tokens: 2, cache_tokens: 0, provider: "codex".into(), model: "m".into(), latency_ms: 0 })
         };
         let log = generate_with(r.dir.path(), None, r.store.as_ref(), &r.repo, ("agent", "?"), &mut judge, &candidates, None, "s").unwrap();
         assert_eq!(log.proposals.len(), 1, "{a} {b}");
@@ -693,8 +719,8 @@ pub(crate) mod tests {
         let asked = session_requests(r.store.as_ref(), &r.repo, "s").unwrap();
         assert_eq!(asked.len(), 2);
         assert!(asked[0]["prompt"].as_str().unwrap().contains("near-duplicates") && asked[0]["max_tokens"] == 4_096);
-        let verdict = |item: &serde_json::Value, reply: &str| ClientVerdict { candidate_id: item["candidate_id"].as_str().unwrap().into(), digest: item["digest"].as_str().unwrap().into(), reply: reply.into(), input_tokens: 5, output_tokens: 1 };
-        let foreign = ClientVerdict { candidate_id: format!("m{a}-{progress}"), digest: "x".into(), reply: MERGED.into(), input_tokens: 0, output_tokens: 0 };
+        let verdict = |item: &serde_json::Value, reply: &str| ClientVerdict { candidate_id: item["candidate_id"].as_str().unwrap().into(), digest: item["digest"].as_str().unwrap().into(), reply: reply.into(), input_tokens: 5, output_tokens: 1, cache_tokens: 0 };
+        let foreign = ClientVerdict { candidate_id: format!("m{a}-{progress}"), digest: "x".into(), reply: MERGED.into(), input_tokens: 0, output_tokens: 0, cache_tokens: 0 };
         // The progress memory changes after the client was asked.
         let edited = crate::notes::add_note_with(r.dir.path(), "Pool fix shipped", "Shipped the pool fix, then reverted it.", Some(agentops_notes::NoteType::Gotcha), &[], None, false, crate::notes::AddMode::Write).unwrap().node_id.unwrap();
         assert_eq!(edited, progress, "an edit in place");

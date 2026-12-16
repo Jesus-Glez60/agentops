@@ -108,8 +108,9 @@ pub(crate) struct TurnOutcome {
     /// The reply to a `--json-schema` request (Claude Code's
     /// `structured_output`), as JSON text.
     pub(crate) structured: Option<String>,
-    /// Input and output tokens, when the agent reports them.
-    pub(crate) tokens: Option<(u64, u64)>,
+    /// Uncached input, output and prompt-cache tokens, when the agent
+    /// reports them.
+    pub(crate) tokens: Option<(u64, u64, u64)>,
     /// The model that answered, when the agent says.
     pub(crate) model: Option<String>,
 }

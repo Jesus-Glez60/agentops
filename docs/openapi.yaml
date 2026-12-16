@@ -1736,6 +1736,7 @@ paths:
                       reply: { type: string, description: The model's JSON reply as text }
                       input_tokens: { type: integer }
                       output_tokens: { type: integer }
+                      cache_tokens: { type: integer, description: "Prompt-cache tokens (the agent's own system prompt): logged, not counted against the run's token cap" }
       responses:
         "200":
           description: "`{ran: true, log, rejected, stale}`, or `{ran: false, reason, rejected, stale}` when no reply was for an open candidate"

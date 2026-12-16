@@ -83,9 +83,9 @@ impl AgentJudge {
             Agent::Codex => Some(outcome.last_message.clone()).filter(|m| !m.trim().is_empty()),
         };
         let text = text.with_context(|| format!("{} gave no structured reply (session {})", agent.as_str(), outcome.session_id))?;
-        let (input_tokens, output_tokens) = outcome.tokens.unwrap_or((UNKNOWN_TOKENS, 0));
+        let (input_tokens, output_tokens, cache_tokens) = outcome.tokens.unwrap_or((UNKNOWN_TOKENS, 0, 0));
         let model = outcome.model.or_else(|| self.drivers.codex_model.clone().filter(|_| agent == Agent::Codex)).unwrap_or_else(|| "default".into());
-        Ok(agentops_llm::LlmCallResult { text, input_tokens, output_tokens, provider: agent.as_str().to_string(), model, latency_ms: started.elapsed().as_millis() as u64 })
+        Ok(agentops_llm::LlmCallResult { text, input_tokens, output_tokens, cache_tokens, provider: agent.as_str().to_string(), model, latency_ms: started.elapsed().as_millis() as u64 })
     }
 }
 
@@ -116,12 +116,12 @@ mod tests {
             p
         };
         let claude = fake("claude", r#"printf '{"type":"system","subtype":"init","session_id":"c1","model":"opus"}\n{"type":"rate_limit_event","session_id":"c1","rate_limit_info":{"status":"rejected","resetsAt":4102444800}}\n{"type":"result","session_id":"c1","is_error":true,"result":"You have hit your limit","api_error_status":429}\n'"#);
-        let codex = fake("codex", r#"printf '{"type":"thread.started","thread_id":"x1"}\n{"type":"item.completed","item":{"type":"agent_message","text":"{\\"worth\\":false,\\"kind\\":\\"gotcha\\",\\"title\\":\\"\\",\\"body\\":\\"%s %s\\"}"}}\n{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":7}}\n' "$(pwd -P)" "$*""#);
+        let codex = fake("codex", r#"printf '{"type":"thread.started","thread_id":"x1"}\n{"type":"item.completed","item":{"type":"agent_message","text":"{\\"worth\\":false,\\"kind\\":\\"gotcha\\",\\"title\\":\\"\\",\\"body\\":\\"%s %s\\"}"}}\n{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":7}}\n' "$(pwd -P)" "$*""#);
         let mut j = AgentJudge::new(Some("gpt-5.6-terra".into()), Agent::ClaudeCode).unwrap();
         j.known.clear();
         (j.drivers.claude, j.drivers.codex) = (claude, codex);
         let call = j.judge("consolidate_merge", "judge these", &serde_json::json!({ "type": "object" }), 4096).unwrap();
-        assert_eq!((call.provider.as_str(), call.model.as_str(), call.input_tokens, call.output_tokens), ("codex", "gpt-5.6-terra", 100, 7));
+        assert_eq!((call.provider.as_str(), call.model.as_str(), call.input_tokens, call.output_tokens, call.cache_tokens), ("codex", "gpt-5.6-terra", 60, 7, 40));
         let reply: Value = serde_json::from_str(&call.text).unwrap();
         let body = reply["body"].as_str().unwrap();
         assert!(body.starts_with(&j.dir.path().canonicalize().unwrap().to_string_lossy().to_string()), "runs in its own empty dir: {body}");

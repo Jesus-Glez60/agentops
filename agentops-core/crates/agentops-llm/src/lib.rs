@@ -223,6 +223,10 @@ pub struct LlmCallResult {
     pub text: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Tokens read from or written to a prompt cache, kept out of
+    /// `input_tokens`: an agent CLI turn writes its own ~26k-token system
+    /// prompt there on every fresh session (gotcha 891758).
+    pub cache_tokens: u64,
     pub provider: String,
     pub model: String,
     pub latency_ms: u64,
@@ -288,7 +292,7 @@ fn send_messages(config: &LlmConfig, operation: &str, prompt: &str, json_schema:
     }
 
     report(input_tokens, output_tokens, None);
-    Ok(LlmCallResult { text, input_tokens, output_tokens, provider: config.provider.name().to_string(), model: config.model.clone(), latency_ms: started.elapsed().as_millis() as u64 })
+    Ok(LlmCallResult { text, input_tokens, output_tokens, cache_tokens: 0, provider: config.provider.name().to_string(), model: config.model.clone(), latency_ms: started.elapsed().as_millis() as u64 })
 }
 
 type SendOutcome = std::result::Result<(String, u64, u64), (LlmErrorKind, anyhow::Error)>;

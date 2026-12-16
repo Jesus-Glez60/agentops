@@ -298,7 +298,7 @@ Consolidation proposals (milestone 4, [ADR 0056](adr/0056-consolidation-proposal
 - `POST /repos/{id}/memories/consolidate` with `{session_id}` runs the session-end pass, at most 3 proposals. With `{candidates: [ids]}` it proposes exactly those dry-run candidates. Without a tenant LLM key it replies `{ran: false, reason}`, status 200; otherwise `{ran: true, log}`, the run's `consolidation_run` record.
 - `POST /repos/{id}/memories/consolidate/candidates` lists the repo's unblocked merge pairs with titles and writes nothing.
 - `POST /repos/{id}/memories/consolidate/requests` with `{session_id}` (H5b2) returns the session-end pass's requests, for a client that makes the model call itself on an agent with quota (`agentops consolidate --backend agent`): `{requests: [{candidate_id, digest, operation, prompt, schema, max_tokens}]}`, at most 3, writing nothing.
-- `POST /repos/{id}/memories/consolidate/verdicts` with `{session_id, provider, model, items: [{candidate_id, digest, reply, input_tokens?, output_tokens?}]}` applies those replies.
+- `POST /repos/{id}/memories/consolidate/verdicts` with `{session_id, provider, model, items: [{candidate_id, digest, reply, input_tokens?, output_tokens?, cache_tokens?}]}` applies those replies.
   - **Trust boundary:** only the session's own open candidates count; any other is listed in `rejected`. A changed source's reply is listed in `stale` and the candidate stays open.
   - The server builds each prompt again and takes the reply only for it, then parses and writes it exactly as an API reply.
   - The provider is recorded as the client's claim (`<provider> (client)`).
