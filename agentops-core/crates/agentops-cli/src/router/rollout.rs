@@ -37,17 +37,27 @@ pub(crate) fn sessions_root() -> Option<PathBuf> {
 
 /// The rollout of `thread_id` under `root` (`YYYY/MM/DD/rollout-…-<thread>.jsonl`).
 pub(crate) fn find(root: &Path, thread_id: &str) -> Option<PathBuf> {
-    let suffix = format!("-{thread_id}.jsonl");
-    let subdirs = |dir: &Path| -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    newest(root, &format!("-{thread_id}.jsonl"))
+}
+
+/// The newest rollout under `root`, for the usage Codex had before this
+/// run started.
+pub(crate) fn latest(root: &Path) -> Option<PathBuf> {
+    newest(root, ".jsonl")
+}
+
+/// The newest `rollout-…<suffix>` under `root`; names sort by time.
+fn newest(root: &Path, suffix: &str) -> Option<PathBuf> {
+    let entries = |dir: &Path, dirs: bool| -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir() == dirs).collect();
         // Newest first: a router thread is usually from today.
         out.sort_by(|a, b| b.cmp(a));
         out
     };
-    for year in subdirs(root) {
-        for month in subdirs(&year) {
-            for day in subdirs(&month) {
-                let hit = std::fs::read_dir(&day).into_iter().flatten().filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rollout-") && n.ends_with(&suffix)));
+    for year in entries(root, true) {
+        for month in entries(&year, true) {
+            for day in entries(&month, true) {
+                let hit = entries(&day, false).into_iter().find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rollout-") && n.ends_with(suffix)));
                 if hit.is_some() {
                     return hit;
                 }

@@ -42,13 +42,27 @@ pub(crate) fn run(o: Options) -> Result<i32> {
     let repo_setting = std::fs::read_to_string(root.join(".agentops/router.toml")).ok();
     let global_setting = dirs::config_dir().and_then(|d| std::fs::read_to_string(d.join("agentops/router.toml")).ok());
     let on_reset = resolve_on_reset(o.on_reset.as_deref(), repo_setting.as_deref(), global_setting.as_deref())?;
-    let interrupted = on_ctrl_c();
+    let interrupted: Arc<AtomicBool> = Arc::default();
+    let ui = super::tui::wanted(std::io::stdin().is_terminal(), std::io::stdout().is_terminal(), std::io::stderr().is_terminal()).then(|| super::tui::Ui::start(&o.task, codex_reading_now().into_iter().map(|r| (Agent::Codex, r)).collect(), interrupted.clone()));
+    on_ctrl_c(interrupted.clone(), ui.as_ref().map(|u| u.live()));
     let settings = Settings { max_turns: o.max_turns, switch_threshold: parse_duration(&o.switch_threshold)?.as_secs() as i64, on_reset, handoff_at: o.handoff_at, max_wait: parse_duration(&o.max_wait)?.as_secs() as i64 };
-    let mut drivers = Drivers { root: root.clone(), claude: "claude".into(), codex: "codex".into(), permission_mode: o.permission_mode, sandbox: o.sandbox, codex_model: o.codex_model, turn_timeout: parse_duration(&o.turn_timeout)?, interrupted: interrupted.clone(), codex_sessions: super::rollout::sessions_root(), raw_dir: std::env::var_os("AGENTOPS_ROUTE_RAW").map(PathBuf::from), stream: None };
+    let mut drivers = Drivers { root: root.clone(), claude: "claude".into(), codex: "codex".into(), permission_mode: o.permission_mode, sandbox: o.sandbox, codex_model: o.codex_model, turn_timeout: parse_duration(&o.turn_timeout)?, interrupted: interrupted.clone(), codex_sessions: super::rollout::sessions_root(), raw_dir: std::env::var_os("AGENTOPS_ROUTE_RAW").map(PathBuf::from), stream: ui.as_ref().map(|u| u.live()) };
     let mut handoffs = RealHandoffs { path: root };
     let mut clock = SystemClock { interrupted };
-    let mut terminal = Terminal;
-    let exit = Router { driver: &mut drivers, handoffs: &mut handoffs, clock: &mut clock, notifier: &mut terminal, settings, task: o.task }.run(start);
+    let exit = match ui {
+        Some(ui) => {
+            let mut notifier = ui.notifier();
+            let exit = Router { driver: &mut drivers, handoffs: &mut handoffs, clock: &mut clock, notifier: &mut notifier, settings, task: o.task }.run(start);
+            drop(notifier);
+            // The screen goes with the terminal: print the run's lines, as
+            // headless would have.
+            for line in ui.finish() {
+                eprintln!("agentops route: {line}");
+            }
+            exit
+        }
+        None => Router { driver: &mut drivers, handoffs: &mut handoffs, clock: &mut clock, notifier: &mut Terminal, settings, task: o.task }.run(start),
+    };
     eprintln!("agentops route: {exit:?}");
     Ok(exit as i32)
 }
@@ -167,22 +181,35 @@ impl Handoffs for RealHandoffs {
 }
 
 /// The first Ctrl-C sets the flag: the running turn stops, and an
-/// unbound receipt is cancelled. A second one exits at once.
-fn on_ctrl_c() -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(false));
-    let set = flag.clone();
+/// unbound receipt is cancelled. A second one exits at once. Under the TUI
+/// (`ui` set) a terminal's Ctrl-C is a key, so this only sees a signal
+/// sent from outside; the notice goes to the live pane, and the terminal
+/// is restored before exiting.
+fn on_ctrl_c(set: Arc<AtomicBool>, ui: Option<std::sync::mpsc::Sender<String>>) {
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
         rt.block_on(async {
             while tokio::signal::ctrl_c().await.is_ok() {
                 if set.swap(true, Ordering::SeqCst) {
+                    if ui.is_some() {
+                        super::tui::restore_terminal();
+                    }
                     std::process::exit(130);
                 }
-                eprintln!("agentops route: stopping (Ctrl-C again to quit now)");
+                match &ui {
+                    Some(live) => drop(live.send("stopping (Ctrl-C again to quit now)".into())),
+                    None => eprintln!("agentops route: stopping (Ctrl-C again to quit now)"),
+                }
             }
         });
     });
-    flag
+}
+
+/// Codex's usage before the first turn, from its newest rollout.
+fn codex_reading_now() -> Option<super::Reading> {
+    let path = super::rollout::latest(&super::rollout::sessions_root()?)?;
+    let digest = super::rollout::digest(&std::fs::read_to_string(path).ok()?);
+    super::rollout::reading(&digest, false, crate::recall_eval::unix_secs() as i64)
 }
 
 struct SystemClock {
@@ -274,5 +301,20 @@ mod tests {
         drop(first);
         std::fs::write(dir.path().join(".context/agentops-route.lock"), "999999").unwrap();
         assert!(RouteLock::take(dir.path()).is_ok(), "a stale lock is taken over");
+    }
+
+    /// A panic in the router (the TUI's hook has restored the terminal by
+    /// then) still releases the lock as it unwinds.
+    #[test]
+    fn a_panic_while_routing_releases_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let result = std::panic::catch_unwind(move || {
+            let _lock = RouteLock::take(&path).unwrap();
+            panic!("router bug");
+        });
+        assert!(result.is_err());
+        assert!(!dir.path().join(".context/agentops-route.lock").exists());
+        assert!(RouteLock::take(dir.path()).is_ok());
     }
 }

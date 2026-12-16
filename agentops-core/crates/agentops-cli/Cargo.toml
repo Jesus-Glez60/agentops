@@ -58,5 +58,9 @@ ureq = { version = "3", features = ["json"] }
 # no interaction with this workspace's rustls-only policy.
 open = "5"
 
+# `agentops route`'s full-screen terminal UI (H5b2). Re-exports crossterm,
+# and its init()/restore() put the terminal back on a panic.
+ratatui = "0.30"
+
 # (`docgen` command goes through agentops-mcp::generate_docs, no direct
 # agentops-docgen dep needed here.)

@@ -13,6 +13,7 @@
 pub(crate) mod cmd;
 pub(crate) mod drivers;
 pub(crate) mod rollout;
+pub(crate) mod tui;
 
 use std::collections::HashMap;
 
@@ -539,7 +540,7 @@ pub(crate) fn new_session_id() -> String {
 
 /// `HH:MM UTC` for a waiting notice, with the days to go when it's not
 /// within a day.
-fn clock_text(t: i64, now: i64) -> String {
+pub(crate) fn clock_text(t: i64, now: i64) -> String {
     let secs = t.rem_euclid(86_400);
     let days = (t - now) / 86_400;
     let hm = format!("{:02}:{:02} UTC", secs / 3600, secs % 3600 / 60);
@@ -852,6 +853,46 @@ pub(crate) mod tests {
                 assert!(!later.is_empty() && later.iter().all(|c| matches!(&c.1, Session::New(Some(id)) if id != "claude-code-1")), "{:?}", w.agent.calls);
             } else {
                 assert!(w.notes.lines.iter().any(|l| l.contains("usable again; staying on codex")), "{:?}", w.notes.lines);
+            }
+        }
+    }
+
+    /// D2: `--on-reset ask` answered in the TUI. The real `TuiNotifier`
+    /// talks to a real `App` on another thread, where the "user" presses y
+    /// (or nothing, and the question times out as no).
+    #[test]
+    fn ask_on_reset_is_answered_in_the_tui_and_a_timeout_stays() {
+        use super::tui::{App, Msg, TuiNotifier};
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        for (key, switches_back) in [(Some('y'), true), (Some('n'), false), (None, false)] {
+            let reset = 1_000_000 + 3 * 3600;
+            let mut w = world(vec![turn(), limit(Some(reset)), done("")], vec![turn(), turn(), done("")]);
+            w.agent.step = 3600;
+            w.settings.on_reset = OnReset::Ask;
+            let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+            let ui = std::thread::spawn(move || {
+                let mut app = App::new("t", 0);
+                while let Ok(msg) = rx.recv() {
+                    app.apply(msg);
+                    if app.question.is_some() {
+                        match key {
+                            Some(c) => {
+                                app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+                            }
+                            None => app.question = None, // walk away; the reply sender drops unanswered
+                        }
+                    }
+                }
+                app.log
+            });
+            let mut notifier = TuiNotifier { tx, ask_timeout: std::time::Duration::from_millis(200) };
+            let exit = Router { driver: &mut w.agent, handoffs: &mut w.handoffs, clock: &mut w.clock, notifier: &mut notifier, settings: w.settings.clone(), task: "t".into() }.run(Agent::ClaudeCode);
+            drop(notifier);
+            let log = ui.join().unwrap();
+            assert_eq!(exit, Exit::Done, "{key:?}");
+            assert_eq!(w.handoffs.handed.len() == 2, switches_back, "{key:?}: {:?}", w.handoffs.handed);
+            if !switches_back {
+                assert!(log.iter().any(|l| l.contains("usable again; staying on codex")), "{key:?}: {log:?}");
             }
         }
     }
