@@ -87,8 +87,8 @@ const GATE_STATE: &[&str] = &["agentops-gate", "agentops-plans", ".claude/settin
 /// `find` flags that only select or print. Any other flag (`-fprint`,
 /// `-exec`, `-delete`, `-ok`, ...) can write or run something.
 const FIND_READ_FLAGS: &[&str] = &["-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth", "-newer", "-size", "-print", "-print0", "-not", "-o", "-a", "-and", "-or"];
-/// How every deny ends: the human's way out.
-pub const OFF_HINT: &str = " Or ask the human to run `agentops gate off --reason <why>`.";
+/// How every deny ends: the human's way out, which an agent mustn't take.
+pub const OFF_HINT: &str = " (For the human: `agentops gate off --reason <why>` turns the gate off; an agent shouldn't run it.)";
 
 /// Whether `plan` has a heading that is exactly "Scope" once its `#`s are
 /// stripped ("Out of scope" isn't one), outside fenced code.
@@ -416,6 +416,8 @@ fn shape_is_irreversible(shape: &shell::Shape, lower: &str, planned: bool) -> bo
             || lower.contains(".read ")
             || shape.commands.iter().any(|c| c.args.iter().any(|a| a == "-f" || a == "--file" || a.starts_with("--file="))));
     let httpie_stdin = shape.commands.iter().any(|c| matches!(base(c).as_str(), "http" | "https" | "xh") && (c.piped || c.stdin_fed || !shape.inputs.is_empty()) && !c.args.iter().any(|a| a == "--ignore-stdin" || a == "-I"));
+    // Commands fed to redis-cli on stdin are read only when it runs.
+    let redis_stdin = shape.commands.iter().any(|c| base(c) == "redis-cli" && (c.piped || c.stdin_fed || !shape.inputs.is_empty()));
     let device = shape.writes.iter().any(|w| w.starts_with("/dev/") && !matches!(w.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty"));
     // `> .cl*ude/settings.json`, `> $(echo .cl)aude/…`: a path the shell
     // only resolves when it runs, pointed at a dot directory starting `.c`.
@@ -424,7 +426,7 @@ fn shape_is_irreversible(shape: &shell::Shape, lower: &str, planned: bool) -> bo
         t.split('/').any(|part| part.starts_with(".c") && part.contains(['*', '?', '['])) || ((t.contains("$(") || t.contains('`')) && t.contains(".c"))
     };
     let steered_to_gate = planned && shape.writes.iter().chain(shape.commands.iter().flat_map(|c| c.args.iter())).any(steered);
-    sql || httpie_stdin || device || steered_to_gate
+    sql || httpie_stdin || redis_stdin || device || steered_to_gate
 }
 
 /// A SQL write statement in `lower`: words split on spacing and SQL
@@ -438,7 +440,9 @@ fn sql_writes(lower: &str) -> bool {
     // `set` after `update`, `from` after `delete` (MySQL's multi-table
     // `DELETE t1 FROM …`), within a few words.
     let within = |first: &str, then: &str| words.iter().enumerate().any(|(i, w)| *w == first && words.iter().skip(i + 1).take(4).any(|n| *n == then));
-    words.windows(2).any(|p| matches!(p, ["insert", "into"]) || (matches!(p[0], "drop" | "alter") && OBJECTS.contains(&p[1])))
+    // `DROP <anything>` is always DDL; `ALTER` only of a listed object. A
+    // word after `drop` must start with a letter (`-v drop=1` isn't SQL).
+    words.windows(2).any(|p| matches!(p, ["insert", "into"]) || (p[0] == "drop" && p[1].starts_with(|c: char| c.is_ascii_alphabetic())) || (p[0] == "alter" && OBJECTS.contains(&p[1])))
         || within("delete", "from")
         || within("update", "set")
         // `TABLE` is optional after `TRUNCATE`; the `truncate(x, 2)` function isn't a write.
@@ -565,14 +569,16 @@ fn drift_key(cmd: &shell::Cmd) -> String {
         if std::mem::take(&mut skip) {
             continue;
         }
-        if takes_value(raw_program, a) {
+        if takes_value(&program, a) {
             skip = true;
         } else if !a.starts_with(['-', '+']) {
             sub = Some(a.to_lowercase());
             break;
         }
     }
-    let shaped = |s: &str| s.len() <= 32 && s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    // A token is never a key: nothing long and unhyphenated, all-hex, or digit-heavy.
+    let token_like = |s: &str| (s.len() > 20 && !s.contains('-')) || (s.len() > 8 && s.chars().all(|c| c.is_ascii_hexdigit())) || s.chars().take(12).filter(char::is_ascii_digit).count() >= 4;
+    let shaped = |s: &str| s.len() <= 32 && s.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()) && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && !token_like(s);
     match sub {
         Some(sub) if shaped(&sub) => format!("{program} {sub}"),
         _ => program,
@@ -594,7 +600,14 @@ fn classify_cmd(cmd: &shell::Cmd, scope: Option<&Scope>) -> Tier {
 fn takes_value(program: &str, option: &str) -> bool {
     let options: &[&str] = match program {
         "git" => &["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--super-prefix"],
-        "kubectl" | "helm" => &["-n", "--namespace", "--context", "--kubeconfig", "-s", "--server", "--cluster", "--user", "--as", "--as-group", "--request-timeout"],
+        "kubectl" | "helm" => &[
+            "-n", "--namespace", "--context", "--kubeconfig", "-s", "--server", "--cluster", "--user", "--as", "--as-group", "--request-timeout", "--token", "--username", "--password", "--client-key", "--client-certificate",
+            "--certificate-authority",
+        ],
+        "gcloud" => &["--project", "--account", "--configuration", "--verbosity", "--format", "--impersonate-service-account", "--billing-project"],
+        "aws" => &["--profile", "--region", "--output", "--endpoint-url", "--query"],
+        "supabase" => &["--project-ref", "--workdir", "--profile"],
+        "npx" => &["-p", "--package"],
         "docker" | "podman" => &["-H", "--host", "--context", "-c", "--config", "-l", "--log-level"],
         "npm" | "pnpm" | "yarn" => &["--filter", "-F", "--registry", "--prefix", "-C", "--dir", "-w", "--workspace"],
         "gh" => &["-R", "--repo"],
@@ -688,6 +701,9 @@ fn classify_segment(w: &[String], raw: &[String], scope: Option<&Scope>) -> Tier
                 || (sub == "reflog" && positional.get(1).is_some_and(|p| matches!(*p, "expire" | "delete")))
                 || (sub == "gc" && args.iter().any(|a| a.starts_with("--prune")))
                 || (sub == "worktree" && positional.get(1) == Some(&"remove") && raw.iter().any(|a| a == "-f" || a == "--force"))
+                // History rewritten, or a ref dropped outright.
+                || sub == "filter-branch"
+                || (sub == "update-ref" && raw.iter().any(|a| a == "-d" || a == "--delete"))
         }
         "docker" | "podman" => {
             matches!(sub, "rm" | "rmi" | "prune" | "kill")
@@ -705,8 +721,11 @@ fn classify_segment(w: &[String], raw: &[String], scope: Option<&Scope>) -> Tier
                 || (sub == "api" && (raw.windows(2).any(|p| matches!(p[0].as_str(), "-X" | "--method") && !p[1].eq_ignore_ascii_case("GET")) || raw.iter().any(|a| matches!(a.as_str(), "-f" | "-F" | "--field" | "--raw-field") || a.starts_with("--method=") && !a.eq_ignore_ascii_case("--method=GET"))))
         }
         "aws" => sub == "s3" && positional.get(1) == Some(&"rm") && args.contains(&"--recursive"),
-        "redis-cli" => args.iter().any(|a| matches!(*a, "flushall" | "flushdb")),
-        "rsync" => args.iter().any(|a| a.starts_with("--delete")),
+        // `-x` sends stdin as the last argument: a value the gate never sees.
+        "redis-cli" => args.iter().any(|a| matches!(*a, "flushall" | "flushdb")) || raw.iter().any(|a| a == "-x"),
+        // `--del` and other abbreviations of `--delete`. The length check is
+        // load-bearing: without it `--`, `--d` and `--de` would match.
+        "rsync" => args.iter().any(|a| a.starts_with("--delete") || (a.len() >= 5 && "--delete".starts_with(a))),
         "http" | "https" | "xh" => httpie_writes(sub, &positional, &args),
         // Data that can't be got back.
         "shred" => true,
@@ -752,10 +771,61 @@ fn classify_segment(w: &[String], raw: &[String], scope: Option<&Scope>) -> Tier
     // flag itself: `- cmd: python` grants scripts, not whatever `-c` runs.
     let inline = inline_code(w);
     let covered = scope.is_some_and(|s| s.covers_command(&joined) && (inline.is_none() || inline.is_some_and(|flag| s.commands.iter().any(|c| joined.starts_with(c.as_str()) && c.split_whitespace().any(|t| t == flag)))));
+    // A destructive verb leads the command (`gcloud … instances delete`,
+    // `manage.py flush`, `rails db:reset`): tier 3 whatever the program, which
+    // a `cmd:` line can't lower. A repo check (`cargo test delete-user`) isn't.
+    if !checks && destructive_verb(program, &args, &raw[1..]) {
+        return Tier::Irreversible;
+    }
     if checks || covered {
         return Tier::ScopedWrite;
     }
     Tier::Elevated
+}
+
+/// Verbs that delete, discard or wipe, wherever a CLI puts them.
+const DESTRUCTIVE_VERBS: &[&str] = &[
+    "delete", "del", "drop", "destroy", "purge", "wipe", "flush", "flushall", "flushdb", "truncate", "remove", "rm", "rmi", "prune", "erase", "reset", "kill", "uninstall", "terminate", "nuke", "deregister",
+];
+
+/// Programs the verb rule leaves alone: git has its own rules, and these
+/// take words that aren't subcommands (`printf delete`, `sort -k reset`).
+const VERB_RULE_SKIPS: &[&str] = &["git", "printf", "awk", "sed", "find", "sort", "test", "true", "false", "man"];
+
+/// Whether a destructive verb is among the command's leading words (ADR
+/// 0059): up to 4 positional words, skipping known options' values and any
+/// flag before the first positional, ending at the first flag after it. A
+/// word counts only if shaped like a subcommand (lowercase letters, digits,
+/// `-`, `:`, `_`; never a file like `reset-password.md`), and hits when one
+/// of its `-`/`:`/`_` parts is a verb (`delete-bucket`, `db:reset`).
+fn destructive_verb(program: &str, args: &[&str], raw_args: &[String]) -> bool {
+    if VERB_RULE_SKIPS.contains(&program) {
+        return false;
+    }
+    let mut leading: Vec<&str> = Vec::new();
+    let mut skip = false;
+    for (a, r) in args.iter().zip(raw_args) {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        if takes_value(program, r) {
+            skip = true;
+        } else if a.starts_with(['-', '+']) {
+            if !leading.is_empty() {
+                break;
+            }
+        } else {
+            leading.push(a);
+            if leading.len() == 4 {
+                break;
+            }
+        }
+    }
+    leading.iter().any(|w| {
+        w.starts_with(|c: char| c.is_ascii_lowercase())
+            && w.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | ':' | '_'))
+            && w.split(['-', ':', '_']).any(|part| DESTRUCTIVE_VERBS.contains(&part))
+    })
 }
 
 /// The gate's answer for one tool call, when the gate is on (ADR 0059).
@@ -775,7 +845,7 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
         _ => tool_name.to_string(),
     };
     let ask = |reason: String| match subagent {
-        true => Decision::Deny(format!("{reason} You're a subagent and can't show the human a prompt, so this is denied. Don't retry it another way: report the exact command to the parent session, which can run it.")),
+        true => Decision::Deny(format!("{reason} You're a subagent and can't show the human a prompt, so this is denied. Don't retry it another way: report the exact command to the parent session; running it needs the human's approval there.")),
         false => Decision::Ask(reason),
     };
     // What made it unsafe to pass without a plan, and the drift key: a
@@ -790,18 +860,18 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
             } else if let Some(target) = shape.writes.first() {
                 (format!("it writes to `{target}`"), "redirect".to_string())
             } else if shape.opaque || shape.substitution || shape.heredoc || shape.commands.iter().any(runs_code) {
-                let class = if shape.opaque {
-                    "opaque"
+                let (why, class) = if shape.opaque {
+                    ("it runs shell code the gate can't read ahead (a piped or eval'd script, or a program name known only when it runs)", "opaque")
                 } else if shape.commands.iter().any(code) {
-                    "inline code"
+                    ("it runs inline code (`-c`/`-e`) the gate can't read ahead", "inline code")
                 } else if shape.heredoc {
-                    "heredoc"
+                    ("it feeds a heredoc to a program the gate can't read ahead", "heredoc")
                 } else if shape.substitution {
-                    "substitution"
+                    ("it runs a `$(…)` substitution the gate can't read ahead", "substitution")
                 } else {
-                    "inline code"
+                    ("it runs a command the gate judges separately (find -exec, eval)", "eval or find -exec")
                 };
-                ("it runs code the gate can't read ahead (a substitution, eval, piped shell or inline code)".to_string(), class.to_string())
+                (why.to_string(), class.to_string())
             } else {
                 let mut top: Option<(&shell::Cmd, Tier)> = None;
                 for cmd in &shape.commands {
@@ -832,7 +902,7 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
             })
         }
         (Tier::Irreversible, _) => ask(format!(
-            "AgentOps approval gate: {} is in the approval tier: it can't be undone (a push, delete, discarded git work, publish, deploy or remote write), runs shell code the gate can't read ahead (a piped or substituted script, a program name known only when it runs), or touches secrets, `.context/agentops-*` or `~/.claude/` settings and hooks. A human approves it each time.",
+            "AgentOps approval gate: {} is in the approval tier: it may not be undoable (a push, delete, discarded git work, publish, deploy, remote write, or a destructive verb such as delete, drop, reset or uninstall), runs shell code the gate can't read ahead (a piped or substituted script, a program name known only when it runs), or touches secrets or the gate's own state (`.context/agentops-*`, `~/.claude/` settings and hooks). A human approves it each time.",
             what()
         )),
         (_, None) => ask(format!(
@@ -1359,6 +1429,34 @@ mod tests {
             "redis-cli FLUSHALL",
             "redis-cli -n 2 flushdb",
             "rsync -a --delete src/ dst/",
+            // wrap-3: the destructive-verb rule, and the gaps it found
+            "gcloud compute instances delete x",
+            "gcloud --project p compute instances delete x",
+            "gcloud beta compute instances delete x",
+            "aws s3api delete-bucket --bucket b",
+            "aws --profile p ec2 terminate-instances --instance-ids i",
+            "supabase --project-ref x db reset",
+            "npx -y prisma migrate reset",
+            "./manage.py flush",
+            "python manage.py reset_db",
+            "rails db:reset",
+            "rake db:drop",
+            "heroku apps:destroy",
+            "brew uninstall node",
+            "gh secret delete X",
+            "docker volume remove v",
+            "somecli purge all",
+            "git filter-branch --tree-filter x HEAD",
+            "git update-ref -d refs/x",
+            "rsync -a --del src/ dst/",
+            "rsync -a --dele src/ dst/",
+            "redis-cli < cmds.txt",
+            "cat cmds.txt | redis-cli",
+            "redis-cli -x set k",
+            "psql -c 'DROP OWNED BY app'",
+            "psql -c 'DROP TABLESPACE t'",
+            "psql -c 'DROP TEXT SEARCH CONFIGURATION c'",
+            "psql -c 'DROP TRANSFORM FOR t LANGUAGE l'",
         ];
         for c in asks {
             assert!(matches!(run(c, Some(&s), false), Decision::Ask(_)), "{c}: should ask, got {:?}", run(c, Some(&s), false));
@@ -1368,6 +1466,15 @@ mod tests {
             let c = format!("psql -c 'DROP {} x'", object.to_uppercase());
             assert!(matches!(run(&c, Some(&s), false), Decision::Ask(_)), "{c}");
         }
+        for verb in DESTRUCTIVE_VERBS {
+            let c = format!("somecli {verb} x");
+            assert!(matches!(run(&c, Some(&s), false), Decision::Ask(_)), "{c}");
+        }
+        // Checks, reads and verbs after a flag aren't the verb rule's.
+        for c in ["cargo test delete-user", "vitest run delete-user", "pytest -k delete", "echo delete", "rg remove", "git checkout reset-ui", "ls rm/", "make test"] {
+            assert!(!matches!(run(c, Some(&s), false), Decision::Ask(_)), "{c}");
+        }
+        assert_eq!(classify("Bash", &json!({ "command": "agentops gate explain 'rm -rf x'" }), None, Some(&s), None), Tier::Read);
         // A `cmd:` line never lowers an opaque command.
         assert!(matches!(run("echo x | sh", Some(&scope("- cmd: sh\n- cmd: echo")), false), Decision::Ask(_)), "cmd: sh");
         let drifts = [
@@ -1404,6 +1511,12 @@ mod tests {
             "psql -c \"select truncate(price, 2) from items\"",
             "rsync -a src/ dst/",
             "redis-cli GET key",
+            // wrap-3: what the verb rule leaves alone
+            "cp reset-password.md backup/",
+            "rm remove-me.txt",
+            "printf delete",
+            "psql -c 'select 1' < /dev/null",
+            "rsync -a --delay-updates src/ dst/",
         ];
         // P1 reads: printing lines, and reads behind a wrapper, pass with a
         // plan or without one.
@@ -1443,6 +1556,10 @@ mod tests {
         assert_eq!(key("git --unlisted http.extraheader=Authorization:x status"), "git");
         assert_eq!(key("python3 -c 'print(1)'"), "inline code");
         assert_eq!(key("curl https://x"), "curl");
+        assert_eq!(key("KUBECTL -n prod describe pod x"), "kubectl describe");
+        assert_eq!(key(&format!("kubectl --token {} describe x", "ab12".repeat(8))), "kubectl describe");
+        assert_eq!(key(&format!("gh {} x", "abcdefghijklmnopqrstuvwxyz")), "gh", "a long unhyphenated word is never a key");
+        assert_eq!(key("find . -exec ls {} +"), "eval or find -exec");
     }
 
     /// The messages an agent acts on: the no-plan deny names its trigger, a
@@ -1464,6 +1581,11 @@ mod tests {
         let checkpoint = deny(run("cargo test", true));
         assert!(checkpoint.contains("AgentOps checkpoint") && !checkpoint.contains("Ask the user") && checkpoint.contains("can't show the human a prompt"), "{checkpoint}");
         assert!(matches!(run("cargo test", false), Decision::Ask(r) if r.contains("Ask the user to allow this one call")));
+        assert!(OFF_HINT.contains("an agent shouldn't run it"));
+        let exec = deny(run("find . -exec ls {} +", false));
+        assert!(exec.contains("judges separately") && !exec.contains("inline code"), "{exec}");
+        let tier3 = deny(run("git push", true));
+        assert!(tier3.contains("the human's approval") && tier3.contains("may not be undoable"), "{tier3}");
     }
 
     /// Wrap review: reads the gate refused, and what must stay gated.

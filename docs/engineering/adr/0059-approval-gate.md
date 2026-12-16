@@ -12,7 +12,9 @@ Accepted, 2026-12-14. It supersedes part of [ADR 0049](0049-hooks-may-block-two-
 - **`mcp__agentops__*` is trusted by server name.** A different server registered as `agentops` would pass too.
 - **A `tool:` line fully trusts the tool it names, irreversible MCP tools included.** Tier 3 can't be covered only for Bash and file edits. `tool: *`, `tool: mcp__*` and lines naming Bash or an edit tool are dropped and reported.
 
-**Amended 2026-12-15: the gate is a checkpoint.** Live use showed hard denies dead-ending on misjudged reads, and blocking every subagent's report (gotcha 811361). Without an accepted plan, a change is denied and any other uncovered call stops and asks the human, who allows that one call (the requirement doc's "plan amendment or step approval"). With one, only tier 3 asks. The table below is superseded by the session table in the approved-plan amendment.
+**Amended 2026-12-15: the gate is a checkpoint.** Live use showed hard denies dead-ending on misjudged reads, and blocking every subagent's report (gotcha 811361). Without an accepted plan, a change is denied and any other uncovered call stops and asks the human, who allows that one call (the requirement doc's "plan amendment or step approval"). With one, only tier 3 asks (a subagent is denied instead).
+
+**Historical (superseded by the session table below).**
 
 | Case | Result |
 |---|---|
@@ -26,7 +28,7 @@ Accepted, 2026-12-14. It supersedes part of [ADR 0049](0049-hooks-may-block-two-
 | Broken gate state | deny writes, reads stay open; a payload that can't be parsed is denied outright, since nothing tells it is a read |
 
 - **A yes covers one call.** With no plan, getting a plan accepted is how to stop being asked; under a plan nothing outside tier 3 asks.
-- A deny with no plan ends with a hint that the human can turn the gate off (`agentops gate off --reason <why>`, `OFF_HINT` in `gate.rs`). A subagent's deny leaves it out, since a subagent can't act on it, and tells it to report the command to the parent session instead.
+- A deny with no plan ends with a note addressed to the human, saying how to turn the gate off and that an agent shouldn't run it (`OFF_HINT` in `gate.rs`). A subagent's deny leaves it out and tells it to report the command to the parent session, where running it needs the human's approval.
 - Every decision (allow, drift, ask, deny) is appended to `.context/agentops-gate-log.jsonl`. A drift line also carries a short key (`curl`, `git commit`, `redirect`, `edit outside Scope`) and its reason, redacted and cut to 200 characters; doctor names the top three keys, so tier 3 can be tuned from what actually drifts. `agentops doctor hooks` shows the last 7 days' counts. The target is at most one ask per 25 tool calls. Above that, widen the read list or the plan's Scope.
 - Quoted and escaped separators no longer split or redirect a command (`grep "a\|b"`). Substitution (`$(…)`, `<(…)`, `>(…)`), backticks, heredocs and new lines are still caught inside quotes, and a lone `&` separates commands as it does in the shell.
 - MCP tool names with a second action (`list_and_close`, `read_then_reset`) are never reads.
@@ -102,6 +104,19 @@ A replay of one long session's 299 Bash commands through the old and new parsers
   - **ask→allow:** `sed -n` reads, and reads behind a wrapper (`setsid ls`, `busybox cat f`);
   - **ask→deny:** shell-string wrappers (`su -c ls`, `env -S ls`, `watch git status`), since `sh -c` is a change.
 - **Wrap follow-up:** `find -exec`/`-execdir`/`-ok` run their command through the same path as any command, so `find . -exec sudo rm -rf {} \;` and `find . -exec $RM -rf {} +` are tier 3, and a wrapper keeps each word's run-time flag (`sudo $CMD` is opaque). SQL counts a bare `TRUNCATE` (not the `truncate(x)` function), `DROP`/`ALTER` of more objects (sequences, materialized views, foreign tables, event triggers, functions, …) and MySQL's `DELETE t1 FROM …`. `redis-cli FLUSHALL/FLUSHDB` and `rsync --delete` are tier 3. Drift keys skip option values and only take a subcommand-shaped word.
+
+**Amended 2026-12-16: a destructive verb is tier 3 wherever a CLI puts it** (wrap 3; gotchas 851150, 880032). Three reviews kept finding new spellings of the same commands (`rsync --del`, `redis-cli -x`, `DROP OWNED`), so a list per program wouldn't converge. The rule is structural:
+
+- **Leading words:** walk the command's arguments, skipping a known option's value (`gcloud --project p`, `aws --profile p`, `kubectl -n ns`) and any flag before the first positional word; the first flag after it ends the walk. At most 4 positional words count (`gcloud beta compute instances delete`).
+- **Candidate:** a leading word of ASCII lowercase letters, digits, `-`, `:` and `_`, starting with a letter. A file (`reset-password.md`), a path or a `key=value` never counts.
+- **Hit:** a candidate split on `-`, `:` and `_` has a part in the verb list (delete, del, drop, destroy, purge, wipe, flush, flushall, flushdb, truncate, remove, rm, rmi, prune, erase, reset, kill, uninstall, terminate, nuke, deregister). So `aws s3api delete-bucket`, `rails db:reset`, `manage.py reset_db` and `heroku apps:destroy` are tier 3.
+- **Not checked:** reads (`agentops gate explain …`, `rg remove`), repo checks (`cargo test delete-user`, `pytest -k delete`), git (it has its own rows), and `printf`, `awk`, `sed`, `find`, `sort`, `test`, `true`, `false`, `man`. A `cmd:` line doesn't lower it. With no plan nothing loosens.
+- **Known miss:** `--opt=value` for an option the gate doesn't list ends the walk (`gcloud --project=p … delete`).
+- **Accepted cost:** reversible commands ask too (`npm uninstall`, `cargo remove`, `npm run reset`, `make reset`, `mkdir delete-me`). The tier-3 ask says "may not be undoable" for that reason.
+- **Convergence (decision 880034):** further tier-3 rules come from evidence (doctor's drift keys, and once logged, the keys of asks), not from new spellings.
+- SQL `DROP` of any object counts (`DROP OWNED`, `DROP TEXT SEARCH …`); `< /dev/null` isn't input. Drift keys never carry an all-hex, long unhyphenated or digit-heavy word, and kubectl/helm credential flags consume their value.
+- **Deferred:** logging a key on ask and deny lines (what will measure this rule's false asks); `awk` running shell code (`system(`, gotcha 880084); redacting the logs of `hook-capture`'s session-end children, which are the agentops binary itself, so they can redact where they print (see `09-auth-teams-security.md`).
+- The gate's runs-code reasons now name their class (opaque, inline code, heredoc, substitution, or a command judged separately such as `find -exec`), and the `find -exec` drift key is `eval or find -exec`.
 - A check behind a wrapper (`nohup cargo test`) counts as checks run for the verify gate (once work recall reads the shared table). It does run them.
 
 ## Context
@@ -118,7 +133,7 @@ Claude Code already has the approval step. The human accepts a plan through Exit
 
 | Tier | What | With the gate on |
 |---|---|---|
-| 3: the approval tier | Irreversible: `rm -r`, `git push`/`rebase`/`reset`/`clean` and the discarding forms (amendments above), SQL `DROP`/`TRUNCATE`, deploy and publish CLIs, remote writes (`curl`/`gh api` writes, `kill`, `docker rm`/`kill`), `agentops gate`/`connect`/`disconnect`/`hook-capture`. Also secrets, the gate's own state (a write target or argument in `.context/` or `.claude/`, or text naming `agentops-gate`, `agentops-plans`, `.claude/settings` or `.claude/hooks`), and opaque shell code | Asks every time (a subagent is denied). With no plan, a tier-3 change is denied first |
+| 3: the approval tier | Irreversible: `rm -r`, `git push`/`rebase`/`reset`/`clean` and the discarding forms (amendments above), SQL `DROP` of anything, `ALTER` of a listed object and `TRUNCATE` (SQL clients), redis-cli flush, `-x` or stdin, `rsync --delete` and its abbreviations, git `filter-branch`/`update-ref -d`, a destructive verb among the leading words (amendment below), deploy and publish CLIs, remote writes (`curl`/`gh api` writes, `kill`, `docker rm`/`kill`), `agentops gate`/`connect`/`disconnect`/`hook-capture`. Also secrets, the gate's own state (a write target or argument in `.context/` or `.claude/`, or text naming `agentops-gate`, `agentops-plans`, `.claude/settings` or `.claude/hooks`), and opaque shell code | Asks every time (a subagent is denied). With no plan, a tier-3 change is denied first |
 | 0: read | Read, search and planning tools, `SubagentHandback`, `TaskStop`, every `mcp__agentops__*` tool, MCP tools whose names say they read, and read-only Bash with no redirect, substitution, `tee` or output flag (`find` limited to an allowlist of flags) | Always allowed |
 | 1: scoped write | Edit, Write, MultiEdit and NotebookEdit; the repo's checks; `git add`/`commit`; `cmd:` lines | No plan: an edit is denied, a check asks. Plan: allowed; an edit outside Scope is drift |
 | 2: everything else | Unknown commands and tools, every shell redirect, inline code, script files | No plan: a change is denied, the rest asks. Plan: allowed as drift |

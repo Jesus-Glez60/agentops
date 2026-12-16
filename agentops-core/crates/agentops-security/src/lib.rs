@@ -65,11 +65,14 @@ const RULES: &[Rule] = &[
     // earlier `NAME=value ` words, and `=` has no spaces around it (shell
     // syntax; code usually spaces it). The name may be the bare keyword
     // (`API_KEY`), and other words may follow the value (`API_KEY=… run`).
-    // The value ends at whitespace or a shell character (`;`, a quote, a
-    // backtick, `$(…)`); `,` and `)` don't end it, so a Python kwarg
-    // (`api_key=settings.X,`) isn't masked in scanned code. A value that
-    // starts with `$` is a placeholder, a value with `:` (a URL) isn't a
-    // secret, and `[`/`]` keep a marker from matching again (gotcha 874143).
+    // The value must end at whitespace or a shell character (`;`, a quote,
+    // a backtick, `$(…)`). A value followed by `,` or `)` isn't matched at
+    // all, deliberately: a Python kwarg (`api_key=settings.X,`) mustn't be
+    // masked in scanned code. The value stops at `:` (a URL isn't a secret),
+    // so a value whose next character is `:` isn't matched either. A value
+    // starting with `$` is a placeholder, and `[`/`]` keep a marker from
+    // matching again (gotcha 874143). Known gaps: these non-matches, and
+    // URL passwords holding `/` or a raw `@` (see `url-credentials`).
     Rule {
         name: "unquoted-env-credential-assignment",
         pattern: r#"(?im)(?P<pre>^[ \t]*(?:export[ \t]+|env[ \t]+(?:-\S+[ \t]+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+[ \t]+)*[A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd)[A-Za-z0-9_]*=)[^\s'"`;,|&<>()$:\[\]][^\s'"`;,|&<>():\[\]]{15,}(?P<post>[\s;|&<>'"`$]|$)"#,
@@ -248,7 +251,7 @@ mod tests {
             ("curl-user-credentials", "curl -u 'deploy:s3cretpass' https://x".into(), "curl -u 'deploy:[REDACTED:curl-user-credentials]' https://x".into()),
             ("curl-user-credentials", "curl --user=deploy:s3cretpass https://x".into(), "curl --user=deploy:[REDACTED:curl-user-credentials] https://x".into()),
             ("curl-user-credentials", "curl -udeploy:s3cretpass https://x".into(), "curl -udeploy:[REDACTED:curl-user-credentials] https://x".into()),
-            // This older rule replaces the name with the value (unchanged behaviour).
+            // This older rule replaces the whole assignment, name included, with the marker.
             ("generic-credential-assignment", format!(r#"const password = "{}";"#, a(20)), "const [REDACTED:generic-credential-assignment];".into()),
             ("generic-credential-assignment", format!(r#"{{"server_url": "https://x", "api_key": "ao_{}"}}"#, a(64)), r#"{"server_url": "https://x", "[REDACTED:generic-credential-assignment]}"#.into()),
             ("unquoted-env-credential-assignment", format!("API_KEY={} run", a(32)), "API_KEY=[REDACTED:unquoted-env-credential-assignment] run".into()),
@@ -278,6 +281,8 @@ mod tests {
         for name in rule_names() {
             assert!(rows.iter().any(|(rule, _, _)| *rule == name), "rule {name} has no row in this table");
         }
+        // Rules see newlines as spacing: a header and its token on two lines.
+        assert_eq!(redact(&format!("Authorization: Bearer\n{bearer}")).text, "Authorization: Bearer\n[REDACTED:bearer-token]");
         // Adjacent assignments: both go, counted twice.
         let r = redact(&format!("env MY_API_KEY={} B_TOKEN={} cmd", a(20), "z".repeat(20)));
         assert_eq!(r.text, "env MY_API_KEY=[REDACTED:unquoted-env-credential-assignment] B_TOKEN=[REDACTED:unquoted-env-credential-assignment] cmd");
@@ -317,6 +322,10 @@ mod tests {
             "TOKEN_URL=https://auth.example.com/oauth/token",
             "API_KEY=${VAULT_API_KEY_VALUE}",
             "curl --url https://x",
+            // Deliberate non-matches: a value followed by `,`, `)` or `:`.
+            "api_key=abcdefghijklmnopqrstuvwx,",
+            "api_key=abcdefghijklmnopqrstuvwx)",
+            "PASSWORD=abcdefghijklmnopqrstuvwx:tail",
         ] {
             let r = redact(text);
             assert_eq!((r.text.as_str(), r.redacted_count), (text, 0), "{text}");

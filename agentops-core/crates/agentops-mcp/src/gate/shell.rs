@@ -174,7 +174,8 @@ fn file_redirect(node: Node, source: &str, out: &mut Shape) {
     let mut cursor = node.walk();
     let operator = node.children(&mut cursor).find(|c| !c.is_named()).map(|c| text(c, source).to_string()).unwrap_or_default();
     let destination = node.child_by_field_name("destination").map(|d| decode(d, source).0).unwrap_or_default();
-    if operator == "<" {
+    // `< /dev/null` reads nothing.
+    if operator == "<" && destination != "/dev/null" {
         out.inputs.push(destination.clone());
     }
     let writes = match operator.as_str() {
