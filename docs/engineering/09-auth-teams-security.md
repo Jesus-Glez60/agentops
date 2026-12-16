@@ -211,9 +211,9 @@ Repo content passes `agentops_security::redact` before it is stored or shown. Cr
 - `scheme://user:password@` URLs and `curl -u user:password`;
 - quoted credential assignments, and unquoted `KEY=value` at the start of a line (after `export`/`env` or other assignments; the bare keyword counts).
 
-Headers, flags and names stay readable (`Bearer [REDACTED:bearer-token]`), and rules repeat until stable, so adjacent secrets don't hide each other.
+Headers, flags and unquoted names stay readable (`Bearer [REDACTED:bearer-token]`, `API_KEY=[REDACTED:…]`); the quoted-assignment rule replaces the name with the value. Each rule repeats (up to 8 passes) until the text stops changing, so adjacent secrets don't hide each other, and a marker never matches a later rule. An unquoted value ends at whitespace or a shell character (`;`, a quote, a backtick, `$(…)`), but not at `,` or `)`, so Python keyword arguments in scanned code aren't masked. `agentops redaction-scan <files>` reports where secrets sit (rule, path, line, count; `*` for a match across lines) without printing them.
 
-Known gaps: a raw `@` inside a URL password, URL passwords under 3 characters, placeholder prose (`api-key: your-api-key-here`), and shell assignments written with spaces around `=`. `wrap_repo_content` frames untrusted repo text before it reaches a prompt.
+Known gaps and over-matches: a raw `@` inside a URL password and URL passwords under 3 characters aren't caught; an unquoted value followed by `,` or `)` isn't caught; shell assignments written with spaces around `=` aren't caught. Placeholders like `api-key: your-api-key-here` and `postgres://u:$PGPASSWORD@h` are masked although they hold no secret (a `${PASSWORD}` placeholder isn't). Coverage depends on callers: the redactor runs where a caller calls it, and the server's writers other than `add_note` don't (gotcha 862708). `wrap_repo_content` frames untrusted repo text before it reaches a prompt.
 
 ## Repository access
 

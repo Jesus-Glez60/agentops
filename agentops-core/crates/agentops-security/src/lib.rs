@@ -45,9 +45,11 @@ const RULES: &[Rule] = &[
     Rule { name: "api-key-header", pattern: r#"(?i)(?P<pre>\b(?:x-api-key|api-key|x-auth-token|private-token)["']?\s*:\s*["']?)[A-Za-z0-9_\-./+=]{16,}"# },
     // `scheme://user:password@host`; a `${PASSWORD}` placeholder isn't one,
     // and neither is a marker an earlier rule left (`[REDACTED:…]`).
-    Rule { name: "url-credentials", pattern: r#"(?P<pre>\b[a-z][a-z0-9+.\-]*://[^\s:/@'"\[\]]+:)[^\s@/'"${}\[\]]{3,}(?P<post>@)"# },
+    // A password may hold `$` mid-value (`pa$$word`) and is still caught;
+    // a `${PASSWORD}` placeholder (braces) isn't. The scheme's case is free.
+    Rule { name: "url-credentials", pattern: r#"(?P<pre>\b[A-Za-z][A-Za-z0-9+.\-]*://[^\s:/@'"\[\]]+:)[^\s@/'"{}\[\]]{3,}(?P<post>@)"# },
     // `curl -u user:secret`, `--user=…`, `-uuser:secret` (gotcha 450213).
-    Rule { name: "curl-user-credentials", pattern: r#"(?P<pre>\bcurl\b[^\n]*?\s(?:-u|--user)(?:\s+|=)?['"]?[^\s:'"\[\]]+:)[^\s'"\[\]]{4,}"# },
+    Rule { name: "curl-user-credentials", pattern: r#"(?P<pre>\bcurl\b[^\n]*?\s(?:-[A-Za-z]*u|--user)(?:\s+|=)?['"]?[^\s:'"\[\]]+:)[^\s'"\[\]]{4,}"# },
     // Generic "key/token/secret/password = <long opaque string>" assignment — deliberately
     // broad since specific-vendor patterns above can't cover every custom secret shape.
     Rule {
@@ -63,9 +65,14 @@ const RULES: &[Rule] = &[
     // earlier `NAME=value ` words, and `=` has no spaces around it (shell
     // syntax; code usually spaces it). The name may be the bare keyword
     // (`API_KEY`), and other words may follow the value (`API_KEY=… run`).
+    // The value ends at whitespace or a shell character (`;`, a quote, a
+    // backtick, `$(…)`); `,` and `)` don't end it, so a Python kwarg
+    // (`api_key=settings.X,`) isn't masked in scanned code. A value that
+    // starts with `$` is a placeholder, a value with `:` (a URL) isn't a
+    // secret, and `[`/`]` keep a marker from matching again (gotcha 874143).
     Rule {
         name: "unquoted-env-credential-assignment",
-        pattern: r"(?im)(?P<pre>^[ \t]*(?:export[ \t]+|env[ \t]+(?:-\S+[ \t]+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+[ \t]+)*[A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd)[A-Za-z0-9_]*=)[A-Za-z0-9_\-/+=.]{16,}(?P<post>[ \t]|$)",
+        pattern: r#"(?im)(?P<pre>^[ \t]*(?:export[ \t]+|env[ \t]+(?:-\S+[ \t]+)*)?(?:[A-Za-z_][A-Za-z0-9_]*=\S+[ \t]+)*[A-Za-z0-9_]*(?:api[_-]?key|secret|token|password|passwd)[A-Za-z0-9_]*=)[^\s'"`;,|&<>()$:\[\]][^\s'"`;,|&<>():\[\]]{15,}(?P<post>[\s;|&<>'"`$]|$)"#,
     },
 ];
 
@@ -241,18 +248,34 @@ mod tests {
             ("curl-user-credentials", "curl -u 'deploy:s3cretpass' https://x".into(), "curl -u 'deploy:[REDACTED:curl-user-credentials]' https://x".into()),
             ("curl-user-credentials", "curl --user=deploy:s3cretpass https://x".into(), "curl --user=deploy:[REDACTED:curl-user-credentials] https://x".into()),
             ("curl-user-credentials", "curl -udeploy:s3cretpass https://x".into(), "curl -udeploy:[REDACTED:curl-user-credentials] https://x".into()),
+            // This older rule replaces the name with the value (unchanged behaviour).
             ("generic-credential-assignment", format!(r#"const password = "{}";"#, a(20)), "const [REDACTED:generic-credential-assignment];".into()),
             ("generic-credential-assignment", format!(r#"{{"server_url": "https://x", "api_key": "ao_{}"}}"#, a(64)), r#"{"server_url": "https://x", "[REDACTED:generic-credential-assignment]}"#.into()),
             ("unquoted-env-credential-assignment", format!("API_KEY={} run", a(32)), "API_KEY=[REDACTED:unquoted-env-credential-assignment] run".into()),
             ("unquoted-env-credential-assignment", format!("export TOKEN={}", a(20)), "export TOKEN=[REDACTED:unquoted-env-credential-assignment]".into()),
             ("unquoted-env-credential-assignment", format!("PASSWORD={}.x", a(20)), "PASSWORD=[REDACTED:unquoted-env-credential-assignment]".into()),
+            // Wrap follow-up: the value ends at a shell character, not only a space.
+            ("unquoted-env-credential-assignment", format!("export API_KEY={};", a(24)), "export API_KEY=[REDACTED:unquoted-env-credential-assignment];".into()),
+            ("unquoted-env-credential-assignment", format!("export API_KEY={}\"", a(24)), "export API_KEY=[REDACTED:unquoted-env-credential-assignment]\"".into()),
+            ("unquoted-env-credential-assignment", format!("export API_KEY={}'", a(24)), "export API_KEY=[REDACTED:unquoted-env-credential-assignment]'".into()),
+            ("unquoted-env-credential-assignment", format!("export API_KEY={}`", a(24)), "export API_KEY=[REDACTED:unquoted-env-credential-assignment]`".into()),
+            ("unquoted-env-credential-assignment", format!("TOKEN={}$(date)", a(20)), "TOKEN=[REDACTED:unquoted-env-credential-assignment]$(date)".into()),
+            ("url-credentials", "postgres://app:pa$$wordword1@db/x".into(), "postgres://app:[REDACTED:url-credentials]@db/x".into()),
+            ("url-credentials", "HTTPS://app:hunter2secret@db/x".into(), "HTTPS://app:[REDACTED:url-credentials]@db/x".into()),
+            ("curl-user-credentials", "curl -sku deploy:s3cretpass https://x".into(), "curl -sku deploy:[REDACTED:curl-user-credentials] https://x".into()),
+            // The older vendor rules, so every rule has a row.
+            ("github-token", format!("git push https://{}@github.com/o/r", format!("ghp_{}", a(36))), "git push https://[REDACTED:github-token]@github.com/o/r".into()),
+            ("slack-token", format!("curl -d token={} x", format!("xoxb-{}", a(24))), "curl -d token=[REDACTED:slack-token] x".into()),
+            ("google-api-key", format!("key {}", format!("AIza{}", a(35))), "key [REDACTED:google-api-key]".into()),
+            ("private-key-header", "-----BEGIN OPENSSH PRIVATE KEY-----".into(), "[REDACTED:private-key-header]".into()),
+            ("jwt", format!("jwt eyJ{}.{}.{}", a(12), a(12), a(12)), "jwt [REDACTED:jwt]".into()),
         ];
         for (rule, input, expected) in &rows {
             let r = redact(input);
             assert_eq!(&r.text, expected, "{rule}");
             assert!(r.redacted_count >= 1, "{rule}");
         }
-        for name in rule_names().filter(|n| !matches!(*n, "github-token" | "slack-token" | "google-api-key" | "private-key-header" | "jwt")) {
+        for name in rule_names() {
             assert!(rows.iter().any(|(rule, _, _)| *rule == name), "rule {name} has no row in this table");
         }
         // Adjacent assignments: both go, counted twice.
@@ -290,6 +313,10 @@ mod tests {
             "git@github.com:org/repo.git",
             "docker run -u 1000:1000 img",
             "chown www-data:www-data f",
+            "    api_key=settings.OPENAI_API_KEY,",
+            "TOKEN_URL=https://auth.example.com/oauth/token",
+            "API_KEY=${VAULT_API_KEY_VALUE}",
+            "curl --url https://x",
         ] {
             let r = redact(text);
             assert_eq!((r.text.as_str(), r.redacted_count), (text, 0), "{text}");

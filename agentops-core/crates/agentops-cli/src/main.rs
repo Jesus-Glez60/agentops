@@ -4244,12 +4244,25 @@ mod tests {
 /// `agentops redaction-scan`: each credential-shaped hit as
 /// `rule<TAB>path<TAB>line<TAB>count`, through
 /// `agentops_security::rule_hits`, so an audit says where secrets are and
-/// never what they are. A file it can't read prints `path<TAB>unreadable`.
+/// never what they are. A match that spans lines (a header on one line, its
+/// token on the next) prints `*` for the line: the whole text is scanned
+/// too, and a rule finding more there than in the lines adds the
+/// difference, a lower bound. A file it can't read prints
+/// `path<TAB>unreadable`.
 fn redaction_scan(paths: &[PathBuf], out: &mut impl std::io::Write) -> Result<()> {
     fn scan(out: &mut impl std::io::Write, label: &str, bytes: &[u8]) -> Result<()> {
-        for (i, line) in String::from_utf8_lossy(bytes).lines().enumerate() {
+        let text = String::from_utf8_lossy(bytes);
+        let mut by_rule: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for (i, line) in text.lines().enumerate() {
             for (rule, n) in agentops_security::rule_hits(line) {
                 writeln!(out, "{rule}\t{label}\t{}\t{n}", i + 1)?;
+                *by_rule.entry(rule).or_default() += n;
+            }
+        }
+        for (rule, n) in agentops_security::rule_hits(&text) {
+            let extra = n.saturating_sub(by_rule.get(rule).copied().unwrap_or(0));
+            if extra > 0 {
+                writeln!(out, "{rule}\t{label}\t*\t{extra}")?;
             }
         }
         Ok(())
@@ -4283,5 +4296,17 @@ mod redaction_scan_tests {
         let out = String::from_utf8(out).unwrap();
         assert_eq!(out, format!("anthropic-api-key\t{}\t2\t1\n{}\tunreadable\n", file.display(), missing.display()));
         assert!(!out.contains(&key));
+    }
+
+    /// A header on one line and its token on the next is still found, with
+    /// `*` for the line.
+    #[test]
+    fn a_secret_split_across_lines_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("headers.txt");
+        std::fs::write(&file, format!("Authorization: Bearer\n{}\n", "a".repeat(40))).unwrap();
+        let mut out = Vec::new();
+        super::redaction_scan(std::slice::from_ref(&file), &mut out).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), format!("bearer-token\t{}\t*\t1\n", file.display()));
     }
 }
