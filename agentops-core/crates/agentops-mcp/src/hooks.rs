@@ -1107,7 +1107,7 @@ const SHORT_PATH_SKILLS: &[&str] = &["plan"];
 /// Required on either path when the repo's approval gate is on (the CLI
 /// says so in `GATE_ENABLED_FIELD`): the files and commands the plan may
 /// change once accepted (ADR 0059).
-static SCOPE_SECTION: (&str, &str) = ("Scope", "list every file the plan changes, plus `cmd: <command>` lines for commands it runs and `tool: <name>` lines for other tools that write, under a heading that is exactly \"Scope\", because this repo's approval gate needs an accepted plan before anything changes; under an accepted plan only approval-tier calls ask: irreversible or destructive actions, secrets, the gate's own state, and shell code the gate can't read ahead (`agentops gate explain '<cmd>'` shows how a command is judged); anything else outside the Scope is allowed and logged as drift in .context/agentops-gate-log.jsonl");
+static SCOPE_SECTION: (&str, &str) = ("Scope", "list every file the plan changes, plus `cmd: <command>` lines for commands it runs and `tool: <name>` lines for other tools that write, under a heading that is exactly \"Scope\", because this repo's approval gate needs an accepted plan before anything changes; under an accepted plan only calls in the approval tier ask: anything that may not be undoable, a command whose leading words include a destructive verb (delete, drop, reset, remove, kill, uninstall and similar) even when it's reversible, secrets, the gate's own state, and shell code the gate can't read ahead (`agentops gate explain '<cmd>'` shows how a command is judged); a `cmd:` line doesn't lower these, and a subagent is denied instead; anything else outside the Scope is allowed and logged as drift in .context/agentops-gate-log.jsonl");
 
 /// The files a short-path plan may never touch: the flow's own enforcement
 /// (decision 722386). They're fixed names, so unlike the other criteria
@@ -2389,7 +2389,7 @@ mod tests {
                 assert!(out.is_none(), "{plan:?} {flag:?}: {out:?}");
             } else {
                 let reason = out.as_ref().and_then(|o| o["hookSpecificOutput"]["permissionDecisionReason"].as_str()).unwrap_or_default();
-                assert!(reason.contains("\"Scope\"") && reason.contains("approval gate") && reason.contains("agentops gate explain"), "{plan:?} {flag:?}: {out:?}");
+                assert!(reason.contains("\"Scope\"") && reason.contains("approval gate") && reason.contains("agentops gate explain") && reason.contains("even when it's reversible") && reason.contains("a subagent is denied instead"), "{plan:?} {flag:?}: {out:?}");
             }
         }
     }

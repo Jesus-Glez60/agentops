@@ -87,7 +87,8 @@ const GATE_STATE: &[&str] = &["agentops-gate", "agentops-plans", ".claude/settin
 /// `find` flags that only select or print. Any other flag (`-fprint`,
 /// `-exec`, `-delete`, `-ok`, ...) can write or run something.
 const FIND_READ_FLAGS: &[&str] = &["-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth", "-newer", "-size", "-print", "-print0", "-not", "-o", "-a", "-and", "-or"];
-/// How every deny ends: the human's way out, which an agent mustn't take.
+/// How a main session's no-plan deny ends: the human's way out, which an
+/// agent mustn't take.
 pub const OFF_HINT: &str = " (For the human: `agentops gate off --reason <why>` turns the gate off; an agent shouldn't run it.)";
 
 /// Whether `plan` has a heading that is exactly "Scope" once its `#`s are
@@ -907,7 +908,7 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
                 (format!("it writes to `{target}`"), "redirect".to_string())
             } else if shape.opaque || shape.substitution || shape.heredoc || shape.commands.iter().any(runs_code) {
                 let (why, class) = if shape.opaque {
-                    ("it runs shell code the gate can't read ahead (a piped or eval'd script, or a program name known only when it runs)", "opaque")
+                    ("it runs shell code the gate can't read ahead (a piped or eval'd script, or a program name known only when it runs, such as `$CMD`)", "opaque")
                 } else if shape.commands.iter().any(code) {
                     ("it runs inline code (`-c`/`-e`) the gate can't read ahead", "inline code")
                 } else if shape.heredoc {
@@ -943,12 +944,12 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
             let why = if edit { String::new() } else { format!(" ({trigger})") };
             let opening = format!("AgentOps approval gate: no plan is accepted for this session, so {} can't change anything yet{why}.", what());
             Decision::Deny(match subagent {
-                true => format!("{opening} You're a subagent and can't enter plan mode: report the exact command or file change to the parent session, which can plan it or run it."),
+                true => format!("{opening} You're a subagent and can't enter plan mode: report the exact command or file change to the parent session, which can plan it."),
                 false => format!("{opening} Enter plan mode, list what the plan changes under a heading that is exactly \"## Scope\", and have the human accept it.{OFF_HINT}"),
             })
         }
         (Tier::Irreversible, _) => ask(format!(
-            "AgentOps approval gate: {} is in the approval tier: it may not be undoable (a push, delete, discarded git work, publish, deploy, remote write, or a destructive verb such as delete, drop, reset or uninstall), runs shell code the gate can't read ahead (a piped or substituted script, a program name known only when it runs), or touches secrets or the gate's own state (`.context/agentops-*`, `~/.claude/` settings and hooks). A human approves it each time.",
+            "AgentOps approval gate: {} is in the approval tier: it may not be undoable (a push, delete, discarded git work, publish, deploy, remote write, or a destructive verb such as delete, drop, reset or uninstall, even when it's reversible), runs shell code the gate can't read ahead (a piped or eval'd script, or a program name known only when it runs, such as `$CMD`), or touches secrets or the gate's own state (a write or argument inside `.context/` or `.claude/`, or `agentops-gate`, `agentops-plans`, `.claude/settings` or `.claude/hooks` named anywhere in the text). A human approves it each time.",
             what()
         )),
         (_, None) => ask(format!(

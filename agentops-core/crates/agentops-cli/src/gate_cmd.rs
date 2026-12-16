@@ -197,7 +197,7 @@ pub(crate) fn default_on(root: &Path, fresh: bool, agents: &[String], with_hooks
         return Ok(());
     }
     write_gate(root, &GateState { enabled: true, reason: "on by default for a new connect".into(), actor: "agentops connect".into(), set_at: crate::recall_eval::unix_secs() })?;
-    println!("Approval gate: on. Claude Code here changes only what an accepted plan lists under `## Scope`. Turn it off with `agentops gate off --reason <why>`.");
+    println!("Approval gate: on. Under an accepted plan, Claude Code asks you only for approval-tier calls and logs other work outside `## Scope` as drift; with no plan it can't change anything. Turn it off with `agentops gate off --reason <why>`.");
     Ok(())
 }
 

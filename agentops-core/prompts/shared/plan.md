@@ -75,10 +75,13 @@ changes (an exact path, or `dir/` for everything under it), plus a
 and commits, and a `tool: <name>` line (or `tool: mcp__<server>__*` for a
 whole MCP server) for any other tool it uses that writes. MCP tools whose
 names say they read (`get_…`, `list_…`, `search_…`) need no line. Once the
-human accepts the plan, only the approval tier asks: irreversible actions
-(push, `rm -r`, discarding git work, publishing, deploys, remote writes),
-secrets, the gate's own files, and shell code the gate can't read ahead (see
-ADR 0059's tier list). Outside-Scope work is allowed and logged as drift in
+human accepts the plan, only calls in the approval tier ask: anything that
+may not be undoable, a command whose leading words include a destructive verb
+(delete, drop, reset, remove, kill, uninstall and similar) even when it's
+reversible, secrets, the gate's own state, and shell code the gate can't read
+ahead (`agentops gate explain '<cmd>'` shows how a command is judged); a
+`cmd:` line doesn't lower these, and a subagent is denied instead.
+Outside-Scope work is allowed and logged as drift in
 `.context/agentops-gate-log.jsonl`, not blocked; keep the Scope accurate so the
 drift count means something. With no plan at all, any change is denied until a
 plan is accepted.
