@@ -493,3 +493,51 @@ CREATE TABLE IF NOT EXISTS review_findings (
 -- created_at::text, never through SELECT * (gotcha 53953).
 ALTER TABLE nodes ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ;
 ALTER TABLE nodes ALTER COLUMN created_at SET DEFAULT now();
+
+-- Plans (Super plan mode, ADR 0060): soft-keyed like session_handoffs,
+-- times in unix seconds (no ::text casts). A milestone is approved while
+-- approved_rev equals rev. Cleared by wipe_repo, copied by migrate-graph.
+CREATE TABLE IF NOT EXISTS plans (
+    id BIGSERIAL PRIMARY KEY,
+    repo TEXT NOT NULL,
+    title TEXT NOT NULL,
+    goal TEXT NOT NULL DEFAULT '',
+    decided TEXT NOT NULL DEFAULT '[]',
+    created_session TEXT,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plans_repo ON plans(repo);
+CREATE TABLE IF NOT EXISTS plan_milestones (
+    id BIGSERIAL PRIMARY KEY,
+    repo TEXT NOT NULL,
+    plan_id BIGINT NOT NULL,
+    position BIGINT NOT NULL,
+    title TEXT NOT NULL,
+    goal TEXT NOT NULL DEFAULT '',
+    rev BIGINT NOT NULL DEFAULT 1,
+    approved_rev BIGINT,
+    approved_at BIGINT,
+    approved_by TEXT,
+    approved_session TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_plan_milestones_plan ON plan_milestones(plan_id);
+CREATE TABLE IF NOT EXISTS plan_phases (
+    id BIGSERIAL PRIMARY KEY,
+    repo TEXT NOT NULL,
+    milestone_id BIGINT NOT NULL,
+    position BIGINT NOT NULL,
+    title TEXT NOT NULL,
+    contract TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    result TEXT,
+    updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plan_phases_milestone ON plan_phases(milestone_id);
+CREATE TABLE IF NOT EXISTS plan_links (
+    repo TEXT NOT NULL,
+    plan_id BIGINT NOT NULL,
+    node_id BIGINT NOT NULL,
+    relation TEXT NOT NULL,
+    UNIQUE (plan_id, node_id, relation)
+);

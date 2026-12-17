@@ -538,6 +538,55 @@ const MIGRATIONS_SLICE: &[M<'_>] = &[
     // SQLite refuses a non-constant default in ALTER (gotchas 54087/54088),
     // so add_node sets it; rows from before stay NULL, which means unknown.
     M::up("ALTER TABLE nodes ADD COLUMN created_at TEXT;"),
+    // Plans (Super plan mode, ADR 0060): soft-keyed like session_handoffs,
+    // times in unix seconds. A milestone is approved while approved_rev
+    // equals rev.
+    M::up(
+        "CREATE TABLE plans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo TEXT NOT NULL,
+            title TEXT NOT NULL,
+            goal TEXT NOT NULL DEFAULT '',
+            decided TEXT NOT NULL DEFAULT '[]',
+            created_session TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX idx_plans_repo ON plans(repo);
+        CREATE TABLE plan_milestones (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo TEXT NOT NULL,
+            plan_id INTEGER NOT NULL,
+            position INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            goal TEXT NOT NULL DEFAULT '',
+            rev INTEGER NOT NULL DEFAULT 1,
+            approved_rev INTEGER,
+            approved_at INTEGER,
+            approved_by TEXT,
+            approved_session TEXT
+        );
+        CREATE INDEX idx_plan_milestones_plan ON plan_milestones(plan_id);
+        CREATE TABLE plan_phases (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            repo TEXT NOT NULL,
+            milestone_id INTEGER NOT NULL,
+            position INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            contract TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            result TEXT,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX idx_plan_phases_milestone ON plan_phases(milestone_id);
+        CREATE TABLE plan_links (
+            repo TEXT NOT NULL,
+            plan_id INTEGER NOT NULL,
+            node_id INTEGER NOT NULL,
+            relation TEXT NOT NULL,
+            UNIQUE (plan_id, node_id, relation)
+        );",
+    ),
 ];
 
 /// An unbound handoff still waiting for its incoming session: the one rule
@@ -1327,6 +1376,166 @@ impl GraphStore for SqliteGraphStore {
 
     fn cancel_handoff(&self, repo: &str, receipt_id: i64) -> Result<bool> {
         Ok(self.conn.execute(&format!("UPDATE session_handoffs SET cancelled_at = CURRENT_TIMESTAMP WHERE repo = ?1 AND receipt_id = ?2 AND {}", handoff_live()), rusqlite::params![repo, receipt_id])? == 1)
+    }
+
+    fn create_plan(&self, repo: &str, title: &str, goal: &str, decided: &[String], session: Option<&str>, milestones: &[crate::NewMilestone]) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let now = crate::unix_now();
+        tx.execute("INSERT INTO plans (repo, title, goal, decided, created_session, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)", rusqlite::params![repo, title, goal, serde_json::to_string(decided)?, session, now])?;
+        let plan_id = tx.last_insert_rowid();
+        for (i, m) in milestones.iter().enumerate() {
+            tx.execute("INSERT INTO plan_milestones (repo, plan_id, position, title, goal) VALUES (?1, ?2, ?3, ?4, ?5)", rusqlite::params![repo, plan_id, i as i64 + 1, m.title, m.goal])?;
+            let milestone_id = tx.last_insert_rowid();
+            for (j, p) in m.phases.iter().enumerate() {
+                tx.execute("INSERT INTO plan_phases (repo, milestone_id, position, title, contract, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", rusqlite::params![repo, milestone_id, j as i64 + 1, p.title, p.contract, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(plan_id)
+    }
+
+    fn plans(&self, repo: &str, plan_id: Option<i64>) -> Result<Vec<crate::Plan>> {
+        let mut stmt = self.conn.prepare("SELECT id, title, goal, decided, created_session, created_at, updated_at FROM plans WHERE repo = ?1 AND (?2 IS NULL OR id = ?2) ORDER BY id")?;
+        let plans = stmt
+            .query_map(rusqlite::params![repo, plan_id], |r| Ok(crate::Plan { id: r.get(0)?, title: r.get(1)?, goal: r.get(2)?, decided: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(), created_session: r.get(4)?, created_at: r.get(5)?, updated_at: r.get(6)?, milestones: Vec::new(), links: Vec::new() }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut stmt = self.conn.prepare("SELECT plan_id, id, position, title, goal, rev, approved_rev, approved_at, approved_by, approved_session FROM plan_milestones WHERE repo = ?1 AND (?2 IS NULL OR plan_id = ?2) ORDER BY plan_id, position, id")?;
+        let milestones = stmt
+            .query_map(rusqlite::params![repo, plan_id], |r| Ok((r.get(0)?, crate::Milestone { id: r.get(1)?, position: r.get(2)?, title: r.get(3)?, goal: r.get(4)?, rev: r.get(5)?, approved_rev: r.get(6)?, approved_at: r.get(7)?, approved_by: r.get(8)?, approved_session: r.get(9)?, phases: Vec::new() })))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut stmt = self.conn.prepare("SELECT p.milestone_id, p.id, p.position, p.title, p.contract, p.status, p.result, p.updated_at FROM plan_phases p JOIN plan_milestones m ON m.id = p.milestone_id WHERE p.repo = ?1 AND (?2 IS NULL OR m.plan_id = ?2) ORDER BY p.milestone_id, p.position, p.id")?;
+        let phases = stmt
+            .query_map(rusqlite::params![repo, plan_id], |r| Ok((r.get(0)?, crate::Phase { id: r.get(1)?, position: r.get(2)?, title: r.get(3)?, contract: r.get(4)?, status: crate::PhaseStatus::from_db_str(&r.get::<_, String>(5)?).unwrap_or_default(), result: r.get(6)?, updated_at: r.get(7)? })))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut stmt = self.conn.prepare("SELECT plan_id, node_id, relation FROM plan_links WHERE repo = ?1 AND (?2 IS NULL OR plan_id = ?2) ORDER BY plan_id, rowid")?;
+        let links = stmt.query_map(rusqlite::params![repo, plan_id], |r| Ok((r.get(0)?, crate::PlanLink { node_id: r.get(1)?, relation: r.get(2)? })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(crate::assemble_plans((plans, milestones, phases, links)))
+    }
+
+    fn update_plan(&self, repo: &str, plan_id: i64, title: Option<&str>, goal: Option<&str>, decided: Option<&[String]>) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let decided = decided.map(serde_json::to_string).transpose()?;
+        let changed = tx.execute("UPDATE plans SET title = COALESCE(?3, title), goal = COALESCE(?4, goal), decided = COALESCE(?5, decided), updated_at = ?6 WHERE repo = ?1 AND id = ?2", rusqlite::params![repo, plan_id, title, goal, decided, crate::unix_now()])? == 1;
+        if changed {
+            tx.execute("UPDATE plan_milestones SET rev = rev + 1 WHERE repo = ?1 AND plan_id = ?2", rusqlite::params![repo, plan_id])?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    fn set_milestone(&self, repo: &str, plan_id: i64, milestone_id: Option<i64>, title: &str, goal: &str) -> Result<Option<i64>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let id = match milestone_id {
+            Some(id) => (tx.execute("UPDATE plan_milestones SET title = ?4, goal = ?5, rev = rev + 1 WHERE repo = ?1 AND plan_id = ?2 AND id = ?3", rusqlite::params![repo, plan_id, id, title, goal])? == 1).then_some(id),
+            None => {
+                let exists = tx.query_row("SELECT 1 FROM plans WHERE repo = ?1 AND id = ?2", rusqlite::params![repo, plan_id], |_| Ok(())).optional()?.is_some();
+                if exists {
+                    tx.execute("INSERT INTO plan_milestones (repo, plan_id, position, title, goal) SELECT ?1, ?2, COALESCE(MAX(position), 0) + 1, ?3, ?4 FROM plan_milestones WHERE plan_id = ?2", rusqlite::params![repo, plan_id, title, goal])?;
+                    Some(tx.last_insert_rowid())
+                } else {
+                    None
+                }
+            }
+        };
+        if id.is_some() {
+            tx.execute("UPDATE plans SET updated_at = ?3 WHERE repo = ?1 AND id = ?2", rusqlite::params![repo, plan_id, crate::unix_now()])?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn set_phase(&self, repo: &str, milestone_id: i64, phase_id: Option<i64>, phase: &crate::NewPhase) -> Result<crate::PhaseEdit> {
+        let tx = self.conn.unchecked_transaction()?;
+        let now = crate::unix_now();
+        let edit = match phase_id {
+            Some(id) => match tx.query_row("SELECT status FROM plan_phases WHERE repo = ?1 AND milestone_id = ?2 AND id = ?3", rusqlite::params![repo, milestone_id, id], |r| r.get::<_, String>(0)).optional()? {
+                None => crate::PhaseEdit::Missing,
+                Some(s) => match crate::PhaseStatus::from_db_str(&s).unwrap_or_default() {
+                    locked @ (crate::PhaseStatus::Running | crate::PhaseStatus::InReview) => crate::PhaseEdit::Locked(locked),
+                    _ => {
+                        tx.execute("UPDATE plan_phases SET title = ?2, contract = ?3, updated_at = ?4 WHERE id = ?1", rusqlite::params![id, phase.title, phase.contract, now])?;
+                        crate::PhaseEdit::Written(id)
+                    }
+                },
+            },
+            None => {
+                let exists = tx.query_row("SELECT 1 FROM plan_milestones WHERE repo = ?1 AND id = ?2", rusqlite::params![repo, milestone_id], |_| Ok(())).optional()?.is_some();
+                if exists {
+                    tx.execute("INSERT INTO plan_phases (repo, milestone_id, position, title, contract, updated_at) SELECT ?1, ?2, COALESCE(MAX(position), 0) + 1, ?3, ?4, ?5 FROM plan_phases WHERE milestone_id = ?2", rusqlite::params![repo, milestone_id, phase.title, phase.contract, now])?;
+                    crate::PhaseEdit::Written(tx.last_insert_rowid())
+                } else {
+                    crate::PhaseEdit::Missing
+                }
+            }
+        };
+        if matches!(edit, crate::PhaseEdit::Written(_)) {
+            tx.execute("UPDATE plan_milestones SET rev = rev + 1 WHERE id = ?1", [milestone_id])?;
+        }
+        tx.commit()?;
+        Ok(edit)
+    }
+
+    fn move_phase(&self, repo: &str, phase_id: i64, from: &[crate::PhaseStatus], to: crate::PhaseStatus, needs_approval: bool, result: Option<&str>) -> Result<crate::PhaseMove> {
+        let tx = self.conn.unchecked_transaction()?;
+        let row = tx
+            .query_row("SELECT p.status, p.contract, m.rev, m.approved_rev FROM plan_phases p JOIN plan_milestones m ON m.id = p.milestone_id WHERE p.repo = ?1 AND p.id = ?2", rusqlite::params![repo, phase_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?)))
+            .optional()?;
+        let Some((status, contract, rev, approved_rev)) = row else { return Ok(crate::PhaseMove::Missing) };
+        let status = crate::PhaseStatus::from_db_str(&status).unwrap_or_default();
+        if !from.contains(&status) {
+            return Ok(crate::PhaseMove::From(status));
+        }
+        if needs_approval && approved_rev != Some(rev) {
+            return Ok(crate::PhaseMove::NotApproved);
+        }
+        tx.execute("UPDATE plan_phases SET status = ?2, result = COALESCE(?3, result), updated_at = ?4 WHERE id = ?1", rusqlite::params![phase_id, to.as_db_str(), result, crate::unix_now()])?;
+        tx.commit()?;
+        Ok(crate::PhaseMove::Moved { contract, rev })
+    }
+
+    fn approve_milestones(&self, repo: &str, plan_id: i64, revs: &[(i64, i64)], by: &str, session: Option<&str>) -> Result<Vec<i64>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let now = crate::unix_now();
+        let mut stale = Vec::new();
+        for (milestone_id, rev) in revs {
+            let n = tx.execute(
+                "UPDATE plan_milestones SET approved_rev = rev, approved_at = ?5, approved_by = ?6, approved_session = ?7 WHERE repo = ?1 AND plan_id = ?2 AND id = ?3 AND rev = ?4",
+                rusqlite::params![repo, plan_id, milestone_id, rev, now, by, session],
+            )?;
+            if n == 0 {
+                stale.push(*milestone_id);
+            }
+        }
+        if stale.is_empty() {
+            tx.commit()?;
+        }
+        Ok(stale)
+    }
+
+    fn link_plan(&self, repo: &str, plan_id: i64, node_id: i64, relation: &str) -> Result<()> {
+        self.conn.execute("INSERT OR IGNORE INTO plan_links (repo, plan_id, node_id, relation) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![repo, plan_id, node_id, relation])?;
+        Ok(())
+    }
+
+    fn import_plan(&self, repo: &str, plan: &crate::Plan) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("INSERT INTO plans (repo, title, goal, decided, created_session, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", rusqlite::params![repo, plan.title, plan.goal, serde_json::to_string(&plan.decided)?, plan.created_session, plan.created_at, plan.updated_at])?;
+        let plan_id = tx.last_insert_rowid();
+        for m in &plan.milestones {
+            tx.execute(
+                "INSERT INTO plan_milestones (repo, plan_id, position, title, goal, rev, approved_rev, approved_at, approved_by, approved_session) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                rusqlite::params![repo, plan_id, m.position, m.title, m.goal, m.rev, m.approved_rev, m.approved_at, m.approved_by, m.approved_session],
+            )?;
+            let milestone_id = tx.last_insert_rowid();
+            for p in &m.phases {
+                tx.execute("INSERT INTO plan_phases (repo, milestone_id, position, title, contract, status, result, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", rusqlite::params![repo, milestone_id, p.position, p.title, p.contract, p.status.as_db_str(), p.result, p.updated_at])?;
+            }
+        }
+        for l in &plan.links {
+            tx.execute("INSERT OR IGNORE INTO plan_links (repo, plan_id, node_id, relation) VALUES (?1, ?2, ?3, ?4)", rusqlite::params![repo, plan_id, l.node_id, l.relation])?;
+        }
+        tx.commit()?;
+        Ok(plan_id)
     }
 
     fn repo_lifecycle(&self, repo: &str) -> Result<Option<crate::RepoLifecycleRow>> {
@@ -3002,5 +3211,98 @@ mod tests {
         let links = store.task_links(task_id).unwrap();
         assert_eq!(links.len(), 1, "re-linking the same pair must not duplicate: {links:?}");
         assert_eq!(links[0].node_id, symbol_id);
+    }
+
+    fn two_milestones() -> Vec<crate::NewMilestone> {
+        let phase = |t: &str| crate::NewPhase { title: t.into(), contract: format!(r#"{{"goal":"{t}"}}"#) };
+        vec![crate::NewMilestone { title: "M1".into(), goal: "g1".into(), phases: vec![phase("a"), phase("b")] }, crate::NewMilestone { title: "M2".into(), goal: "g2".into(), phases: vec![phase("c")] }]
+    }
+
+    #[test]
+    fn plans_round_trip_on_sqlite() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let id = store.create_plan("r", "Plan", "goal", &["one".into()], Some("s1"), &two_milestones()).unwrap();
+        store.create_plan("other", "Not mine", "", &[], None, &[]).unwrap();
+        store.link_plan("r", id, 42, "decision").unwrap();
+        store.link_plan("r", id, 42, "decision").unwrap();
+        let plans = store.plans("r", None).unwrap();
+        assert_eq!(plans.len(), 1, "only this repo's plans");
+        let p = &plans[0];
+        assert_eq!((p.id, p.title.as_str(), p.goal.as_str(), p.decided.clone(), p.created_session.as_deref()), (id, "Plan", "goal", vec!["one".to_string()], Some("s1")));
+        assert_eq!(p.links, vec![crate::PlanLink { node_id: 42, relation: "decision".into() }]);
+        let shape: Vec<(String, i64, bool, Vec<(String, String, crate::PhaseStatus)>)> = p.milestones.iter().map(|m| (m.title.clone(), m.rev, m.approved(), m.phases.iter().map(|ph| (ph.title.clone(), ph.contract.clone(), ph.status)).collect())).collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("M1".into(), 1, false, vec![("a".into(), r#"{"goal":"a"}"#.into(), crate::PhaseStatus::Pending), ("b".into(), r#"{"goal":"b"}"#.into(), crate::PhaseStatus::Pending)]),
+                ("M2".into(), 1, false, vec![("c".into(), r#"{"goal":"c"}"#.into(), crate::PhaseStatus::Pending)]),
+            ]
+        );
+        assert_eq!(store.plans("r", Some(id)).unwrap(), plans, "one plan by id reads the same");
+    }
+
+    #[test]
+    fn an_edit_to_an_approved_milestone_raises_rev_and_unapproves_it_on_sqlite() {
+        use crate::{PhaseEdit, PhaseMove, PhaseStatus::*};
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let id = store.create_plan("r", "Plan", "", &[], None, &two_milestones()).unwrap();
+        let read = || store.plans("r", Some(id)).unwrap().remove(0);
+        let (m1, m2) = (read().milestones[0].clone(), read().milestones[1].clone());
+        let a = m1.phases[0].id;
+
+        assert_eq!(store.move_phase("r", a, &[Pending], Running, true, None).unwrap(), PhaseMove::NotApproved, "unapproved: no start");
+        assert_eq!(store.approve_milestones("r", id, &[(m1.id, 1), (m2.id, 9)], "me", Some("s1")).unwrap(), vec![m2.id], "one stale rev");
+        assert!(!read().milestones[0].approved(), "all or none: the fresh one wasn't approved either");
+        assert!(store.approve_milestones("r", id, &[(m1.id, 1)], "me", Some("s1")).unwrap().is_empty());
+        let approved = read().milestones[0].clone();
+        assert_eq!((approved.approved(), approved.approved_by.as_deref(), approved.approved_session.as_deref()), (true, Some("me"), Some("s1")));
+
+        let edit = crate::NewPhase { title: "a2".into(), contract: "{}".into() };
+        assert_eq!(store.set_phase("r", m1.id, Some(a), &edit).unwrap(), PhaseEdit::Written(a));
+        assert_eq!((read().milestones[0].rev, read().milestones[0].approved()), (2, false), "an edited contract unapproves");
+        assert_eq!(store.move_phase("r", a, &[Pending], Running, true, None).unwrap(), PhaseMove::NotApproved);
+        assert!(store.approve_milestones("r", id, &[(m1.id, 2)], "me", None).unwrap().is_empty());
+        assert_eq!(store.move_phase("r", a, &[Pending], Running, true, None).unwrap(), PhaseMove::Moved { contract: "{}".into(), rev: 2 }, "approved at the current rev: it starts");
+        assert_eq!(store.set_phase("r", m1.id, Some(a), &edit).unwrap(), PhaseEdit::Locked(Running), "a running phase's contract can't change");
+        assert_eq!(store.move_phase("r", a, &[Pending], Running, true, None).unwrap(), PhaseMove::From(Running));
+        assert_eq!(store.move_phase("r", a, &[Running], InReview, false, Some("report")).unwrap(), PhaseMove::Moved { contract: "{}".into(), rev: 2 });
+        assert_eq!(read().milestones[0].phases[0].result.as_deref(), Some("report"));
+        assert_eq!(read().milestones[0].rev, 2, "status and result don't change rev");
+
+        assert_eq!(store.set_phase("r", m2.id, None, &edit).unwrap(), PhaseEdit::Written(read().milestones[1].phases[1].id), "a new phase goes last");
+        assert_eq!(read().milestones[1].rev, 2, "adding a phase raises rev");
+        assert_eq!(store.set_milestone("r", id, None, "M3", "g3").unwrap().map(|m| read().milestones.iter().position(|x| x.id == m)), Some(Some(2)));
+        assert!(store.update_plan("r", id, Some("Renamed"), None, None).unwrap());
+        assert_eq!(read().milestones.iter().map(|m| (m.rev, m.approved())).collect::<Vec<_>>(), vec![(3, false), (3, false), (2, false)], "a plan edit raises every rev");
+        assert_eq!(store.set_phase("other", m1.id, Some(a), &edit).unwrap(), PhaseEdit::Missing, "another repo can't edit it");
+        assert_eq!(store.move_phase("other", a, &[InReview], Done, false, None).unwrap(), PhaseMove::Missing);
+        assert!(!store.update_plan("other", id, Some("x"), None, None).unwrap());
+    }
+
+    #[test]
+    fn an_imported_plan_keeps_every_column_under_new_ids() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let id = store.create_plan("r", "Plan", "", &[], None, &two_milestones()).unwrap();
+        let m1 = store.plans("r", Some(id)).unwrap()[0].milestones[0].clone();
+        store.approve_milestones("r", id, &[(m1.id, 1)], "me", Some("s1")).unwrap();
+        store.move_phase("r", m1.phases[0].id, &[crate::PhaseStatus::Pending], crate::PhaseStatus::Running, true, None).unwrap();
+        store.link_plan("r", id, 7, "decision").unwrap();
+        let original = store.plans("r", Some(id)).unwrap().remove(0);
+        let target = SqliteGraphStore::open_in_memory().unwrap();
+        target.create_plan("r", "Already there", "", &[], None, &two_milestones()).unwrap();
+        let copied = target.plans("r", Some(target.import_plan("r", &original).unwrap())).unwrap().remove(0);
+        let strip = |p: &crate::Plan| {
+            let mut p = p.clone();
+            p.id = 0;
+            for m in &mut p.milestones {
+                m.id = 0;
+                for ph in &mut m.phases {
+                    ph.id = 0;
+                }
+            }
+            p
+        };
+        assert_ne!(copied.id, original.id, "new ids");
+        assert_eq!(strip(&copied), strip(&original), "every other column kept, approval and status included");
     }
 }

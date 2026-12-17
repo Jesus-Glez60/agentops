@@ -1384,6 +1384,21 @@ fn migrate_recall_and_consolidation(src: &dyn agentops_graph::GraphStore, dst: &
         }
         copied += 1;
     }
+    // Plans (ADR 0060), whole, under new ids: the Postgres tables are
+    // shared by every repo, so source ids could collide. Approval, status
+    // and results travel; a link whose note didn't map is dropped. A plan
+    // already copied (same title, creation time and session) is skipped,
+    // so a rerun doesn't double it.
+    let existing = dst.plans(repo, None)?;
+    for plan in src.plans(repo, None)? {
+        if existing.iter().any(|d| d.title == plan.title && d.created_at == plan.created_at && d.created_session == plan.created_session) {
+            continue;
+        }
+        let links = plan.links.iter().filter_map(|l| map.get(&l.node_id).map(|&node_id| agentops_graph::PlanLink { node_id, ..l.clone() })).collect::<Vec<_>>();
+        skipped += plan.links.len() - links.len();
+        dst.import_plan(repo, &agentops_graph::Plan { links, ..plan })?;
+        copied += 1;
+    }
     // A repo's lifecycle (H6), as it was: an archived repo stays frozen.
     if let Some(row) = src.repo_lifecycle(repo)? {
         dst.restore_repo_lifecycle(repo, &row)?;
@@ -3753,6 +3768,12 @@ mod tests {
         src.record_handoff(&repo, &agentops_graph::Handoff { from_session: "s3".into(), ..handoff(999_999) }).unwrap();
         let lapsed = src.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.clone(), path: Some("handoff:s4".into()), name: Some("handoff".into()), container: None, start_line: None, end_line: None, content: Some("old guide".into()) }).unwrap();
         src.record_handoff(&repo, &agentops_graph::Handoff { from_session: "s4".into(), created_at: "2020-01-01 00:00:00".into(), ..handoff(lapsed) }).unwrap();
+        let milestone = agentops_graph::NewMilestone { title: "M1".into(), goal: String::new(), phases: vec![agentops_graph::NewPhase { title: "p".into(), contract: "{}".into() }] };
+        let plan_id = src.create_plan(&repo, "Plan", "", &[], Some("s1"), &[milestone]).unwrap();
+        let m1 = src.plans(&repo, Some(plan_id)).unwrap()[0].milestones[0].id;
+        src.approve_milestones(&repo, plan_id, &[(m1, 1)], "me", Some("s1")).unwrap();
+        src.link_plan(&repo, plan_id, a, "decision").unwrap();
+        src.link_plan(&repo, plan_id, 999_999, "decision").unwrap();
         drop(src);
 
         for _ in 0..2 {
@@ -3769,6 +3790,11 @@ mod tests {
             "remapped, still bound, an old one still expired; the unmapped one skipped"
         );
         assert_eq!(handoffs.iter().map(|h| h.trigger).collect::<Vec<_>>(), vec![agentops_graph::HandoffTrigger::Manual, agentops_graph::HandoffTrigger::Quota], "the trigger is copied");
+        let plans = dst.plans(&repo, None).unwrap();
+        assert_eq!(plans.len(), 1, "copied once: {plans:?}");
+        let m = &plans[0].milestones[0];
+        assert_eq!((m.approved(), m.approved_by.as_deref(), m.phases.len()), (true, Some("me"), 1), "the approval and phases travel");
+        assert_eq!(plans[0].links, vec![agentops_graph::PlanLink { node_id: na.id, relation: "decision".into() }], "the link remapped, the unmapped one dropped");
         let lifecycle = dst.repo_lifecycle(&repo).unwrap().unwrap();
         assert_eq!((lifecycle.state, lifecycle.reason.as_deref()), (agentops_graph::RepoLifecycle::Archived, Some("contract ended")), "the lifecycle is copied");
         let created = dst.created_at(&repo, &[na.id, nb.id]).unwrap();

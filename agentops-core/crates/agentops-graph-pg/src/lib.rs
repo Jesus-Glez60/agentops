@@ -159,6 +159,11 @@ impl PostgresGraphStore {
             client.execute("DELETE FROM consolidation_not_worth WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM hook_replies WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM session_handoffs WHERE repo = $1", &[&repo]).await?;
+            // Plan rows, children first.
+            client.execute("DELETE FROM plan_phases WHERE repo = $1", &[&repo]).await?;
+            client.execute("DELETE FROM plan_milestones WHERE repo = $1", &[&repo]).await?;
+            client.execute("DELETE FROM plan_links WHERE repo = $1", &[&repo]).await?;
+            client.execute("DELETE FROM plans WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM repo_lifecycle WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM snippet_use WHERE repo = $1", &[&repo]).await?;
             client.execute("DELETE FROM review_findings WHERE repo = $1", &[&repo]).await?;
@@ -1182,6 +1187,206 @@ impl GraphStore for PostgresGraphStore {
         self.rt.block_on(async {
             let client = self.pool.get().await?;
             Ok(client.execute(&format!("UPDATE session_handoffs SET cancelled_at = now() WHERE repo = $1 AND receipt_id = $2 AND {}", handoff_live()), &[&repo, &receipt_id]).await? == 1)
+        })
+    }
+
+    fn create_plan(&self, repo: &str, title: &str, goal: &str, decided: &[String], session: Option<&str>, milestones: &[agentops_graph::NewMilestone]) -> Result<i64> {
+        let decided = serde_json::to_string(decided)?;
+        self.rt.block_on(async {
+            let mut client = self.pool.get().await?;
+            let txn = client.transaction().await?;
+            let now = agentops_graph::unix_now();
+            let plan_id: i64 = txn.query_one("INSERT INTO plans (repo, title, goal, decided, created_session, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING id", &[&repo, &title, &goal, &decided, &session, &now]).await?.get(0);
+            for (i, m) in milestones.iter().enumerate() {
+                let position = i as i64 + 1;
+                let milestone_id: i64 = txn.query_one("INSERT INTO plan_milestones (repo, plan_id, position, title, goal) VALUES ($1, $2, $3, $4, $5) RETURNING id", &[&repo, &plan_id, &position, &m.title, &m.goal]).await?.get(0);
+                for (j, p) in m.phases.iter().enumerate() {
+                    let position = j as i64 + 1;
+                    txn.execute("INSERT INTO plan_phases (repo, milestone_id, position, title, contract, updated_at) VALUES ($1, $2, $3, $4, $5, $6)", &[&repo, &milestone_id, &position, &p.title, &p.contract, &now]).await?;
+                }
+            }
+            txn.commit().await?;
+            Ok(plan_id)
+        })
+    }
+
+    fn plans(&self, repo: &str, plan_id: Option<i64>) -> Result<Vec<agentops_graph::Plan>> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            let plans = client
+                .query("SELECT id, title, goal, decided, created_session, created_at, updated_at FROM plans WHERE repo = $1 AND ($2::bigint IS NULL OR id = $2) ORDER BY id", &[&repo, &plan_id])
+                .await?
+                .iter()
+                .map(|r| agentops_graph::Plan { id: r.get(0), title: r.get(1), goal: r.get(2), decided: serde_json::from_str(r.get(3)).unwrap_or_default(), created_session: r.get(4), created_at: r.get(5), updated_at: r.get(6), milestones: Vec::new(), links: Vec::new() })
+                .collect();
+            let milestones = client
+                .query("SELECT plan_id, id, position, title, goal, rev, approved_rev, approved_at, approved_by, approved_session FROM plan_milestones WHERE repo = $1 AND ($2::bigint IS NULL OR plan_id = $2) ORDER BY plan_id, position, id", &[&repo, &plan_id])
+                .await?
+                .iter()
+                .map(|r| (r.get(0), agentops_graph::Milestone { id: r.get(1), position: r.get(2), title: r.get(3), goal: r.get(4), rev: r.get(5), approved_rev: r.get(6), approved_at: r.get(7), approved_by: r.get(8), approved_session: r.get(9), phases: Vec::new() }))
+                .collect();
+            let phases = client
+                .query("SELECT p.milestone_id, p.id, p.position, p.title, p.contract, p.status, p.result, p.updated_at FROM plan_phases p JOIN plan_milestones m ON m.id = p.milestone_id WHERE p.repo = $1 AND ($2::bigint IS NULL OR m.plan_id = $2) ORDER BY p.milestone_id, p.position, p.id", &[&repo, &plan_id])
+                .await?
+                .iter()
+                .map(|r| (r.get(0), agentops_graph::Phase { id: r.get(1), position: r.get(2), title: r.get(3), contract: r.get(4), status: agentops_graph::PhaseStatus::from_db_str(r.get(5)).unwrap_or_default(), result: r.get(6), updated_at: r.get(7) }))
+                .collect();
+            let links = client
+                .query("SELECT plan_id, node_id, relation FROM plan_links WHERE repo = $1 AND ($2::bigint IS NULL OR plan_id = $2) ORDER BY plan_id, node_id", &[&repo, &plan_id])
+                .await?
+                .iter()
+                .map(|r| (r.get(0), agentops_graph::PlanLink { node_id: r.get(1), relation: r.get(2) }))
+                .collect();
+            Ok(agentops_graph::assemble_plans((plans, milestones, phases, links)))
+        })
+    }
+
+    fn update_plan(&self, repo: &str, plan_id: i64, title: Option<&str>, goal: Option<&str>, decided: Option<&[String]>) -> Result<bool> {
+        let decided = decided.map(serde_json::to_string).transpose()?;
+        self.rt.block_on(async {
+            let mut client = self.pool.get().await?;
+            let txn = client.transaction().await?;
+            let changed = txn.execute("UPDATE plans SET title = COALESCE($3, title), goal = COALESCE($4, goal), decided = COALESCE($5, decided), updated_at = $6 WHERE repo = $1 AND id = $2", &[&repo, &plan_id, &title, &goal, &decided, &agentops_graph::unix_now()]).await? == 1;
+            if changed {
+                txn.execute("UPDATE plan_milestones SET rev = rev + 1 WHERE repo = $1 AND plan_id = $2", &[&repo, &plan_id]).await?;
+            }
+            txn.commit().await?;
+            Ok(changed)
+        })
+    }
+
+    fn set_milestone(&self, repo: &str, plan_id: i64, milestone_id: Option<i64>, title: &str, goal: &str) -> Result<Option<i64>> {
+        self.rt.block_on(async {
+            let mut client = self.pool.get().await?;
+            let txn = client.transaction().await?;
+            let id = match milestone_id {
+                Some(id) => (txn.execute("UPDATE plan_milestones SET title = $4, goal = $5, rev = rev + 1 WHERE repo = $1 AND plan_id = $2 AND id = $3", &[&repo, &plan_id, &id, &title, &goal]).await? == 1).then_some(id),
+                None => match txn.query_opt("SELECT 1 FROM plans WHERE repo = $1 AND id = $2 FOR UPDATE", &[&repo, &plan_id]).await? {
+                    Some(_) => Some(txn.query_one("INSERT INTO plan_milestones (repo, plan_id, position, title, goal) SELECT $1, $2, COALESCE(MAX(position), 0) + 1, $3, $4 FROM plan_milestones WHERE plan_id = $2 RETURNING id", &[&repo, &plan_id, &title, &goal]).await?.get(0)),
+                    None => None,
+                },
+            };
+            if id.is_some() {
+                txn.execute("UPDATE plans SET updated_at = $3 WHERE repo = $1 AND id = $2", &[&repo, &plan_id, &agentops_graph::unix_now()]).await?;
+            }
+            txn.commit().await?;
+            Ok(id)
+        })
+    }
+
+    fn set_phase(&self, repo: &str, milestone_id: i64, phase_id: Option<i64>, phase: &agentops_graph::NewPhase) -> Result<agentops_graph::PhaseEdit> {
+        use agentops_graph::{PhaseEdit, PhaseStatus};
+        self.rt.block_on(async {
+            let mut client = self.pool.get().await?;
+            let txn = client.transaction().await?;
+            let now = agentops_graph::unix_now();
+            // The milestone row is locked first, so an approval waits for
+            // the edit and then sees its new rev.
+            if txn.query_opt("SELECT 1 FROM plan_milestones WHERE repo = $1 AND id = $2 FOR UPDATE", &[&repo, &milestone_id]).await?.is_none() {
+                return Ok(PhaseEdit::Missing);
+            }
+            let edit = match phase_id {
+                Some(id) => match txn.query_opt("SELECT status FROM plan_phases WHERE repo = $1 AND milestone_id = $2 AND id = $3 FOR UPDATE", &[&repo, &milestone_id, &id]).await? {
+                    None => PhaseEdit::Missing,
+                    Some(r) => match PhaseStatus::from_db_str(r.get(0)).unwrap_or_default() {
+                        locked @ (PhaseStatus::Running | PhaseStatus::InReview) => PhaseEdit::Locked(locked),
+                        _ => {
+                            txn.execute("UPDATE plan_phases SET title = $2, contract = $3, updated_at = $4 WHERE id = $1", &[&id, &phase.title, &phase.contract, &now]).await?;
+                            PhaseEdit::Written(id)
+                        }
+                    },
+                },
+                None => PhaseEdit::Written(txn.query_one("INSERT INTO plan_phases (repo, milestone_id, position, title, contract, updated_at) SELECT $1, $2, COALESCE(MAX(position), 0) + 1, $3, $4, $5 FROM plan_phases WHERE milestone_id = $2 RETURNING id", &[&repo, &milestone_id, &phase.title, &phase.contract, &now]).await?.get(0)),
+            };
+            if matches!(edit, PhaseEdit::Written(_)) {
+                txn.execute("UPDATE plan_milestones SET rev = rev + 1 WHERE id = $1", &[&milestone_id]).await?;
+            }
+            txn.commit().await?;
+            Ok(edit)
+        })
+    }
+
+    fn move_phase(&self, repo: &str, phase_id: i64, from: &[agentops_graph::PhaseStatus], to: agentops_graph::PhaseStatus, needs_approval: bool, result: Option<&str>) -> Result<agentops_graph::PhaseMove> {
+        use agentops_graph::{PhaseMove, PhaseStatus};
+        self.rt.block_on(async {
+            let mut client = self.pool.get().await?;
+            let txn = client.transaction().await?;
+            let Some(row) = txn.query_opt("SELECT p.status, p.contract, m.rev, m.approved_rev FROM plan_phases p JOIN plan_milestones m ON m.id = p.milestone_id WHERE p.repo = $1 AND p.id = $2 FOR UPDATE", &[&repo, &phase_id]).await? else {
+                return Ok(PhaseMove::Missing);
+            };
+            let status = PhaseStatus::from_db_str(row.get(0)).unwrap_or_default();
+            let (contract, rev, approved_rev): (String, i64, Option<i64>) = (row.get(1), row.get(2), row.get(3));
+            if !from.contains(&status) {
+                return Ok(PhaseMove::From(status));
+            }
+            if needs_approval && approved_rev != Some(rev) {
+                return Ok(PhaseMove::NotApproved);
+            }
+            txn.execute("UPDATE plan_phases SET status = $2, result = COALESCE($3, result), updated_at = $4 WHERE id = $1", &[&phase_id, &to.as_db_str(), &result, &agentops_graph::unix_now()]).await?;
+            txn.commit().await?;
+            Ok(PhaseMove::Moved { contract, rev })
+        })
+    }
+
+    fn approve_milestones(&self, repo: &str, plan_id: i64, revs: &[(i64, i64)], by: &str, session: Option<&str>) -> Result<Vec<i64>> {
+        let mut revs = revs.to_vec();
+        // Locked in id order, so two approvals of one plan can't deadlock.
+        revs.sort();
+        self.rt.block_on(async {
+            let mut client = self.pool.get().await?;
+            let txn = client.transaction().await?;
+            let now = agentops_graph::unix_now();
+            let mut stale = Vec::new();
+            for (milestone_id, rev) in &revs {
+                txn.execute("SELECT 1 FROM plan_milestones WHERE repo = $1 AND plan_id = $2 AND id = $3 FOR UPDATE", &[&repo, &plan_id, milestone_id]).await?;
+                let n = txn
+                    .execute("UPDATE plan_milestones SET approved_rev = rev, approved_at = $5, approved_by = $6, approved_session = $7 WHERE repo = $1 AND plan_id = $2 AND id = $3 AND rev = $4", &[&repo, &plan_id, milestone_id, rev, &now, &by, &session])
+                    .await?;
+                if n == 0 {
+                    stale.push(*milestone_id);
+                }
+            }
+            if stale.is_empty() {
+                txn.commit().await?;
+            }
+            Ok(stale)
+        })
+    }
+
+    fn link_plan(&self, repo: &str, plan_id: i64, node_id: i64, relation: &str) -> Result<()> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            client.execute("INSERT INTO plan_links (repo, plan_id, node_id, relation) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", &[&repo, &plan_id, &node_id, &relation]).await?;
+            Ok(())
+        })
+    }
+
+    fn import_plan(&self, repo: &str, plan: &agentops_graph::Plan) -> Result<i64> {
+        let decided = serde_json::to_string(&plan.decided)?;
+        self.rt.block_on(async {
+            let mut client = self.pool.get().await?;
+            let txn = client.transaction().await?;
+            let plan_id: i64 = txn
+                .query_one("INSERT INTO plans (repo, title, goal, decided, created_session, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id", &[&repo, &plan.title, &plan.goal, &decided, &plan.created_session, &plan.created_at, &plan.updated_at])
+                .await?
+                .get(0);
+            for m in &plan.milestones {
+                let milestone_id: i64 = txn
+                    .query_one(
+                        "INSERT INTO plan_milestones (repo, plan_id, position, title, goal, rev, approved_rev, approved_at, approved_by, approved_session) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
+                        &[&repo, &plan_id, &m.position, &m.title, &m.goal, &m.rev, &m.approved_rev, &m.approved_at, &m.approved_by, &m.approved_session],
+                    )
+                    .await?
+                    .get(0);
+                for p in &m.phases {
+                    txn.execute("INSERT INTO plan_phases (repo, milestone_id, position, title, contract, status, result, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", &[&repo, &milestone_id, &p.position, &p.title, &p.contract, &p.status.as_db_str(), &p.result, &p.updated_at]).await?;
+                }
+            }
+            for l in &plan.links {
+                txn.execute("INSERT INTO plan_links (repo, plan_id, node_id, relation) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", &[&repo, &plan_id, &l.node_id, &l.relation]).await?;
+            }
+            txn.commit().await?;
+            Ok(plan_id)
         })
     }
 
@@ -2572,6 +2777,88 @@ mod tests {
         assert_eq!(copied, (true, vec![true]), "a given created_at is kept, so a copied old handoff stays expired");
         assert_eq!(triggers, (agentops_graph::HandoffTrigger::Quota, agentops_graph::HandoffTrigger::Manual), "the trigger round trips, and NULL reads as manual");
         assert_eq!((winners.iter().filter(|&&w| w == 1).count(), rows), (20, 20), "exactly one of two concurrent handoffs wins, every round: {winners:?}");
+    }
+
+    fn two_milestones() -> Vec<agentops_graph::NewMilestone> {
+        let phase = |t: &str| agentops_graph::NewPhase { title: t.into(), contract: format!(r#"{{"goal":"{t}"}}"#) };
+        vec![agentops_graph::NewMilestone { title: "M1".into(), goal: "g1".into(), phases: vec![phase("a"), phase("b")] }, agentops_graph::NewMilestone { title: "M2".into(), goal: "g2".into(), phases: vec![phase("c")] }]
+    }
+
+    #[test]
+    fn plans_round_trip_on_postgres() {
+        use agentops_graph::{PhaseEdit, PhaseMove, PhaseStatus::*};
+        let store = require_store!();
+        let repo = unique_repo("pg-plans");
+        let id = store.create_plan(&repo, "Plan", "goal", &["one".into()], Some("s1"), &two_milestones()).unwrap();
+        store.link_plan(&repo, id, 42, "decision").unwrap();
+        store.link_plan(&repo, id, 42, "decision").unwrap();
+        let read = || store.plans(&repo, Some(id)).unwrap().remove(0);
+        let p = read();
+        let shape: Vec<(String, i64, bool, Vec<(String, String)>)> = p.milestones.iter().map(|m| (m.title.clone(), m.rev, m.approved(), m.phases.iter().map(|ph| (ph.title.clone(), ph.contract.clone())).collect())).collect();
+        let header = (p.title.clone(), p.goal.clone(), p.decided.clone(), p.created_session.clone(), p.links.clone());
+        let (m1, m2) = (p.milestones[0].clone(), p.milestones[1].clone());
+        let a = m1.phases[0].id;
+
+        let before = store.move_phase(&repo, a, &[Pending], Running, true, None).unwrap();
+        let partial = store.approve_milestones(&repo, id, &[(m1.id, 1), (m2.id, 9)], "me", Some("s1")).unwrap();
+        let after_partial = read().milestones[0].approved();
+        let ok = store.approve_milestones(&repo, id, &[(m1.id, 1)], "me", Some("s1")).unwrap();
+        let approved = read().milestones[0].clone();
+        let edit = agentops_graph::NewPhase { title: "a2".into(), contract: "{}".into() };
+        let edited = (store.set_phase(&repo, m1.id, Some(a), &edit).unwrap(), read().milestones[0].rev, read().milestones[0].approved());
+        store.approve_milestones(&repo, id, &[(m1.id, 2)], "me", None).unwrap();
+        let started = store.move_phase(&repo, a, &[Pending], Running, true, None).unwrap();
+        let locked = store.set_phase(&repo, m1.id, Some(a), &edit).unwrap();
+        let in_review = (store.move_phase(&repo, a, &[Running], InReview, false, Some("report")).unwrap(), read().milestones[0].phases[0].result.clone());
+        let renamed = (store.update_plan(&repo, id, Some("Renamed"), None, None).unwrap(), read().milestones.iter().map(|m| m.rev).collect::<Vec<_>>());
+        let imported = store.import_plan(&repo, &read()).unwrap();
+        let copy = store.plans(&repo, Some(imported)).unwrap().remove(0);
+        store.wipe_repo(&repo).unwrap();
+        let wiped = store.plans(&repo, None).unwrap().len();
+
+        assert_eq!(header, ("Plan".into(), "goal".into(), vec!["one".to_string()], Some("s1".into()), vec![agentops_graph::PlanLink { node_id: 42, relation: "decision".into() }]));
+        assert_eq!(shape, vec![("M1".into(), 1, false, vec![("a".into(), r#"{"goal":"a"}"#.into()), ("b".into(), r#"{"goal":"b"}"#.into())]), ("M2".into(), 1, false, vec![("c".into(), r#"{"goal":"c"}"#.into())])]);
+        assert_eq!(before, PhaseMove::NotApproved, "unapproved: no start");
+        assert_eq!((partial, after_partial), (vec![m2.id], false), "all or none");
+        assert!(ok.is_empty() && approved.approved() && approved.approved_by.as_deref() == Some("me"));
+        assert_eq!(edited, (PhaseEdit::Written(a), 2, false), "an edited contract unapproves");
+        assert_eq!(started, PhaseMove::Moved { contract: "{}".into(), rev: 2 });
+        assert_eq!(locked, PhaseEdit::Locked(Running));
+        assert_eq!(in_review, (PhaseMove::Moved { contract: "{}".into(), rev: 2 }, Some("report".into())));
+        assert_eq!(renamed, (true, vec![3, 2]), "a plan edit raises every rev");
+        assert_eq!((copy.milestones[0].rev, copy.milestones[0].approved_rev, copy.milestones[0].phases[0].status, copy.links.len()), (3, Some(2), InReview, 1), "an import keeps every column");
+        assert_eq!(wiped, 0, "wipe_repo removes the plan rows");
+    }
+
+    /// An approval racing an edit of the same milestone: whichever commits
+    /// first, the milestone ends approved only if the approval saw the
+    /// rev that is current, 20 times.
+    #[test]
+    fn an_approval_racing_an_edit_never_approves_a_rev_it_did_not_see_on_postgres() {
+        let (store, other) = (require_store!(), require_store!());
+        let repo = unique_repo("pg-plan-race");
+        let edit = agentops_graph::NewPhase { title: "x".into(), contract: "{}".into() };
+        for _ in 0..20 {
+            let id = store.create_plan(&repo, "Plan", "", &[], None, &two_milestones()).unwrap();
+            let m1 = store.plans(&repo, Some(id)).unwrap()[0].milestones[0].clone();
+            let barrier = std::sync::Barrier::new(2);
+            let stale = std::thread::scope(|scope| {
+                let approve = scope.spawn(|| {
+                    barrier.wait();
+                    store.approve_milestones(&repo, id, &[(m1.id, 1)], "me", None).unwrap()
+                });
+                scope.spawn(|| {
+                    barrier.wait();
+                    other.set_phase(&repo, m1.id, Some(m1.phases[0].id), &edit).unwrap()
+                });
+                approve.join().unwrap()
+            });
+            let after = store.plans(&repo, Some(id)).unwrap()[0].milestones[0].clone();
+            assert_eq!(after.rev, 2, "the edit always lands");
+            assert!(!after.approved(), "rev 1 was approved at most, never the edited rev 2");
+            assert_eq!(after.approved_rev.is_some(), stale.is_empty(), "approved_rev is set exactly when the approval won the race");
+        }
+        store.wipe_repo(&repo).unwrap();
     }
 
     #[test]

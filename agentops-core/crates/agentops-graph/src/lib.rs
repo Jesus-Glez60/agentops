@@ -859,6 +859,163 @@ impl HandoffTrigger {
 /// How long an unbound handoff waits for its incoming session.
 pub const HANDOFF_TTL_HOURS: u32 = 24;
 
+/// A plan stored in AgentOps (Super plan mode, ADR 0060): milestones, each
+/// with phases, each phase with a contract. Rows are soft-keyed like
+/// `session_handoffs`; times are unix seconds on both stores.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    pub id: i64,
+    pub title: String,
+    pub goal: String,
+    /// The plan's decided items, as text.
+    pub decided: Vec<String>,
+    pub created_session: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub milestones: Vec<Milestone>,
+    /// Decision notes linked to the plan, the approval notes included.
+    pub links: Vec<PlanLink>,
+}
+
+/// A plan's milestone. `rev` goes up on every edit to it or its phases'
+/// contracts; it is approved while `approved_rev` equals `rev`, so an
+/// approved contract can't change without falling back to unapproved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Milestone {
+    pub id: i64,
+    pub position: i64,
+    pub title: String,
+    pub goal: String,
+    pub rev: i64,
+    pub approved_rev: Option<i64>,
+    pub approved_at: Option<i64>,
+    pub approved_by: Option<String>,
+    pub approved_session: Option<String>,
+    pub phases: Vec<Phase>,
+}
+
+impl Milestone {
+    pub fn approved(&self) -> bool {
+        self.approved_rev == Some(self.rev)
+    }
+}
+
+/// A milestone's phase. `contract` is JSON text, whose shape
+/// `agentops_mcp::plans` owns; status and result are execution state and
+/// don't change the milestone's `rev`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Phase {
+    pub id: i64,
+    pub position: i64,
+    pub title: String,
+    pub contract: String,
+    pub status: PhaseStatus,
+    pub result: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanLink {
+    pub node_id: i64,
+    pub relation: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseStatus {
+    #[default]
+    Pending,
+    Running,
+    InReview,
+    Done,
+    Failed,
+}
+
+impl PhaseStatus {
+    pub fn as_db_str(&self) -> &'static str {
+        match self {
+            PhaseStatus::Pending => "pending",
+            PhaseStatus::Running => "running",
+            PhaseStatus::InReview => "in_review",
+            PhaseStatus::Done => "done",
+            PhaseStatus::Failed => "failed",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        Some(match s {
+            "pending" => PhaseStatus::Pending,
+            "running" => PhaseStatus::Running,
+            "in_review" => PhaseStatus::InReview,
+            "done" => PhaseStatus::Done,
+            "failed" => PhaseStatus::Failed,
+            _ => return None,
+        })
+    }
+}
+
+/// A milestone for `create_plan`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewMilestone {
+    pub title: String,
+    pub goal: String,
+    pub phases: Vec<NewPhase>,
+}
+
+/// A phase for `create_plan` or `set_phase`; `contract` is validated JSON.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPhase {
+    pub title: String,
+    pub contract: String,
+}
+
+/// What `set_phase` did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PhaseEdit {
+    /// Written (the phase's id); the milestone's `rev` went up.
+    Written(i64),
+    /// A running or in-review phase's contract can't change.
+    Locked(PhaseStatus),
+    /// No such phase or milestone in this repo.
+    Missing,
+}
+
+/// What `move_phase` did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PhaseMove {
+    /// Moved; the contract and `rev` it was approved at, for the executor
+    /// to freeze.
+    Moved { contract: String, rev: i64 },
+    /// Refused: the phase is in this status, not one the move starts from.
+    From(PhaseStatus),
+    /// Refused: the move needs the milestone approved at its current `rev`.
+    NotApproved,
+    Missing,
+}
+
+/// Now, in unix seconds: plan rows' clock on both stores.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or_default()
+}
+
+/// One plan's rows, in the order both stores read them.
+pub type PlanRows = (Vec<Plan>, Vec<(i64, Milestone)>, Vec<(i64, Phase)>, Vec<(i64, PlanLink)>);
+
+/// Puts plans read as flat rows back together: milestones under their
+/// plan, phases under their milestone, links under their plan, each in
+/// the order given.
+pub fn assemble_plans((mut plans, milestones, phases, links): PlanRows) -> Vec<Plan> {
+    let mut by_milestone: HashMap<i64, Vec<Phase>> = HashMap::new();
+    for (milestone_id, phase) in phases {
+        by_milestone.entry(milestone_id).or_default().push(phase);
+    }
+    for plan in &mut plans {
+        plan.milestones = milestones.iter().filter(|(p, _)| *p == plan.id).map(|(_, m)| Milestone { phases: by_milestone.remove(&m.id).unwrap_or_default(), ..m.clone() }).collect();
+        plan.links = links.iter().filter(|(p, _)| *p == plan.id).map(|(_, l)| l.clone()).collect();
+    }
+    plans
+}
+
 /// Session ids `recall-eval` and `work-recall-eval` record under: not real
 /// work, so usage statistics and session search leave them out (gotcha
 /// 112998).
@@ -1409,6 +1566,38 @@ pub trait GraphStore {
     /// Cancels an unbound, unexpired handoff. False when it is bound,
     /// cancelled, expired or unknown.
     fn cancel_handoff(&self, repo: &str, receipt_id: i64) -> Result<bool>;
+    /// Writes a plan with its milestones and phases in one transaction
+    /// (ADR 0060): every milestone at `rev` 1, unapproved, every phase
+    /// pending. The caller validated the contracts.
+    fn create_plan(&self, repo: &str, title: &str, goal: &str, decided: &[String], session: Option<&str>, milestones: &[NewMilestone]) -> Result<i64>;
+    /// `repo`'s plans, oldest first, whole; with `plan_id`, only that one.
+    fn plans(&self, repo: &str, plan_id: Option<i64>) -> Result<Vec<Plan>>;
+    /// Changes the plan's title, goal or decided items (each when `Some`).
+    /// Every milestone's `rev` goes up, since what was approved changed.
+    /// False when there is no such plan.
+    fn update_plan(&self, repo: &str, plan_id: i64, title: Option<&str>, goal: Option<&str>, decided: Option<&[String]>) -> Result<bool>;
+    /// Adds a milestone at the end (`milestone_id` `None`) or edits one,
+    /// which raises its `rev`. `None` when the plan or milestone isn't
+    /// this repo's.
+    fn set_milestone(&self, repo: &str, plan_id: i64, milestone_id: Option<i64>, title: &str, goal: &str) -> Result<Option<i64>>;
+    /// Adds a phase at the end of a milestone (`phase_id` `None`) or edits
+    /// one's title and contract; either raises the milestone's `rev` in
+    /// the same transaction. A running or in-review phase is `Locked`.
+    fn set_phase(&self, repo: &str, milestone_id: i64, phase_id: Option<i64>, phase: &NewPhase) -> Result<PhaseEdit>;
+    /// Moves a phase to `to` when its status is one of `from`, and, with
+    /// `needs_approval`, only while its milestone is approved at the
+    /// current `rev`: check and write in one transaction. `result`, when
+    /// given, replaces the stored one.
+    fn move_phase(&self, repo: &str, phase_id: i64, from: &[PhaseStatus], to: PhaseStatus, needs_approval: bool, result: Option<&str>) -> Result<PhaseMove>;
+    /// Approves each `(milestone_id, rev)` of the plan, all or none: one
+    /// transaction, a conditional write per milestone. Returns the ids that
+    /// weren't at that `rev` (or aren't the plan's); empty means approved.
+    fn approve_milestones(&self, repo: &str, plan_id: i64, revs: &[(i64, i64)], by: &str, session: Option<&str>) -> Result<Vec<i64>>;
+    /// Links a node (a decision note) to the plan; a repeat is a no-op.
+    fn link_plan(&self, repo: &str, plan_id: i64, node_id: i64, relation: &str) -> Result<()>;
+    /// Writes a whole plan as read from another store (migrate-graph):
+    /// new ids, every other column kept. Returns the new plan id.
+    fn import_plan(&self, repo: &str, plan: &Plan) -> Result<i64>;
     /// `repo`'s lifecycle row; `None` when it was never set (active).
     fn repo_lifecycle(&self, repo: &str) -> Result<Option<RepoLifecycleRow>>;
     /// Sets the state and reason, `changed_at` now, keeping `dismissed_at`.
