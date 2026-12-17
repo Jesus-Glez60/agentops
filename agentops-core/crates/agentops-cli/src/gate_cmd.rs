@@ -163,8 +163,9 @@ pub(crate) fn actor() -> String {
 
 /// Writes a never-recalled Decision note tagged `approval-gate`: through the
 /// server's `add_note` for a remote repo (with the session, so
-/// `get_session` shows it), else into the local graph.
-pub(crate) fn record_decision(root: &Path, session: Option<&str>, title: &str, body: &str) -> Result<()> {
+/// `get_session` shows it), else into the local graph. Returns the note's
+/// node id when the reply carries one, so a plan can link it.
+pub(crate) fn record_decision(root: &Path, session: Option<&str>, title: &str, body: &str) -> Result<Option<i64>> {
     if let Some(marker) = read_remote_marker(root) {
         let mut args = json!({ "path": marker.connection_id, "title": title, "body": body, "note_type": "decision", "memory_class": "progress", "tags": ["approval-gate"] });
         if let Some(session) = session {
@@ -172,13 +173,15 @@ pub(crate) fn record_decision(root: &Path, session: Option<&str>, title: &str, b
         }
         let reply = crate::mcp_client::call_tool_within(&marker.server_url, &marker.api_key, "add_note", args, Some(RECORD_TIMEOUT))?;
         anyhow::ensure!(reply.contains("\"written\":true") || reply.contains("\"already_exists\":true"), "the server didn't write it: {}", reply.lines().next().unwrap_or_default());
-        return Ok(());
+        // add_note's last line is `result: {json}` with the node id.
+        let result = reply.lines().rev().find_map(|l| l.strip_prefix("result: ")).and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok());
+        return Ok(result.and_then(|r| r["node_id"].as_i64()));
     }
     let tags = vec!["approval-gate".to_string()];
     let written = agentops_mcp::add_note(root, title, body, Some(agentops_notes::NoteType::Decision), &tags, None, false)?;
     let node_id = written.node_id.context("the note wasn't written")?;
     agentops_mcp::apply_memory_class(root, node_id, title, Some((agentops_graph::MemoryClass::Progress, None)), &[])?;
-    Ok(())
+    Ok(Some(node_id))
 }
 
 /// Whether `root` has never been connected: no remote marker and no

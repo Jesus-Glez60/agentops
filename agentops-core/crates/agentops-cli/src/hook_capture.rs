@@ -463,10 +463,15 @@ fn capture_approval(payload: &Value, agent: &str) -> Option<String> {
     }
     let cwd = payload.get("cwd").and_then(Value::as_str)?;
     let root = hook_repo_root(Path::new(cwd), std::env::var("CLAUDE_PROJECT_DIR").ok().as_deref());
-    if !is_connected(&root) || !gate_cmd::gate_on(&root) {
+    let say = |what: String| Some(format!("AgentOps approval gate: {what}"));
+    if !is_connected(&root) {
         return None;
     }
-    let say = |what: String| Some(format!("AgentOps approval gate: {what}"));
+    if !gate_cmd::gate_on(&root) {
+        // A stored plan is approved only through the gate (ADR 0060).
+        let marker = approved_plan_text(payload).as_deref().and_then(agentops_mcp::plans::parse_marker);
+        return marker.and_then(|(plan_id, _)| say(format!("the gate is off, so plan {plan_id} was not approved; turn it on and present the plan again.")));
+    }
     let session = payload.get("session_id").and_then(Value::as_str).unwrap_or("");
     if !gate_cmd::valid_session(session) {
         return say("the plan was accepted, but the hook carried no valid session id, so edits stay blocked.".into());
@@ -489,10 +494,54 @@ fn capture_approval(payload: &Value, agent: &str) -> Option<String> {
     let first = text.lines().map(|l| l.trim().trim_start_matches('#').trim()).find(|l| !l.is_empty()).unwrap_or("untitled plan");
     let title = format!("Plan approved: {}", first.chars().take(80).collect::<String>());
     let body = format!("Session: {session}\nApproved by: {} in Claude Code (permission mode after approval: {})\n\n{text}", gate_cmd::actor(), mode.as_deref().unwrap_or("unknown"));
-    if let Err(e) = gate_cmd::record_decision(&root, Some(session), &title, &body) {
-        notes.push(format!("the plan is approved, but no audit note was written: {e:#}"));
+    let note = match gate_cmd::record_decision(&root, Some(session), &title, &body) {
+        Ok(id) => id,
+        Err(e) => {
+            notes.push(format!("the plan is approved, but no audit note was written: {e:#}"));
+            None
+        }
+    };
+    if let Some((plan_id, revs)) = agentops_mcp::plans::parse_marker(&text) {
+        let named = revs.iter().map(|(m, rev)| format!("m{m} (rev {rev})")).collect::<Vec<_>>().join(", ");
+        match approve_stored_plan(&root, session, plan_id, &revs, note) {
+            Ok(()) => notes.push(format!("approved milestones {named} of plan {plan_id}")),
+            Err(e) => notes.push(format!("plan {plan_id} was NOT approved ({e:#}); its milestones {named} stay unapproved, so no phase can start. Present `get_plan render` again to retry")),
+        }
     }
     (!notes.is_empty()).then(|| format!("AgentOps approval gate: {}.", notes.join("; ")))
+}
+
+/// Approves a stored plan's milestones at the revs an accepted plan's
+/// marker named (ADR 0060), then links the approval note to the plan: on
+/// the server through `/approve` for a remote repo, else in the local
+/// store. All or none; a refusal says why.
+fn approve_stored_plan(root: &Path, session: &str, plan_id: i64, revs: &[(i64, i64)], note: Option<i64>) -> Result<()> {
+    let Some(marker) = read_remote_marker(root) else {
+        let store = agentops_mcp::open_store(root)?;
+        let repo = agentops_mcp::repo_name(root);
+        agentops_mcp::plans::approve(store.as_ref(), &repo, plan_id, revs, &gate_cmd::actor(), Some(session))?;
+        if let Some(note) = note {
+            store.link_plan(&repo, plan_id, note, "decision")?;
+        }
+        return Ok(());
+    };
+    let base = format!("{}/repos/{}/plans/{plan_id}", marker.server_url.trim_end_matches('/'), marker.connection_id);
+    let send = |method: &str, url: &str, body: Value| {
+        let agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(REMOTE_HOOK_TIMEOUT)).build().new_agent();
+        let request = if method == "PATCH" { agent.patch(url) } else { agent.post(url) };
+        request.header("Authorization", &format!("Bearer {}", marker.api_key)).send_json(&body).with_context(|| format!("calling {method} {url}"))
+    };
+    let milestones: Vec<Value> = revs.iter().map(|(id, rev)| serde_json::json!({ "id": id, "rev": rev })).collect();
+    let mut response = send("POST", &format!("{base}/approve"), serde_json::json!({ "session_id": session, "milestones": milestones }))?;
+    if !response.status().is_success() {
+        let reply: Value = response.body_mut().read_json().unwrap_or_default();
+        anyhow::bail!("{}: {}", response.status(), reply["error"].as_str().unwrap_or("no reason given"));
+    }
+    if let Some(note) = note {
+        // The approval stands even if the link fails; the note names it.
+        let _ = send("PATCH", &base, serde_json::json!({ "link_decisions": [note] }));
+    }
+    Ok(())
 }
 
 /// The accepted plan's text: `tool_response.plan` on Claude Code 2.1.311
@@ -799,6 +848,160 @@ mod tests {
         let unrecorded = message(accept(dir.path(), "## Scope\n- src/a.rs"));
         assert!(unrecorded.contains("no audit note was written"), "{unrecorded}");
         assert_eq!(decision(&pre(dir.path(), false, "Edit", json!({ "file_path": file(dir.path()) }))), "none", "the saved plan is the authority, not the note");
+    }
+
+    fn stored_plan(dir: &Path) -> agentops_graph::Plan {
+        let store = agentops_mcp::open_store(dir).unwrap();
+        let contract = json!({ "done_when": [{ "item": "works", "proof": "test" }], "owned_paths": ["src/a.rs"], "risk": "low" });
+        agentops_mcp::plans::create(store.as_ref(), &agentops_mcp::repo_name(dir), &json!({ "title": "P", "milestones": [{ "title": "M1", "phases": [{ "title": "a", "contract": contract }] }, { "title": "M2" }] })).unwrap()
+    }
+
+    fn reread(dir: &Path, id: i64) -> agentops_graph::Plan {
+        agentops_mcp::plans::get(agentops_mcp::open_store(dir).unwrap().as_ref(), &agentops_mcp::repo_name(dir), id).unwrap()
+    }
+
+    fn presented(plan: &agentops_graph::Plan, milestones: Option<&[i64]>) -> String {
+        format!("{}\n## Research performed\n- x\n## Council verdict\nclear\n## Scope\n", agentops_mcp::plans::render(plan, milestones))
+    }
+
+    fn system_message(out: Option<Value>) -> String {
+        out.and_then(|o| o["systemMessage"].as_str().map(String::from)).unwrap_or_default()
+    }
+
+    /// ADR 0060: accepting the rendered plan approves exactly the
+    /// milestones its marker names, and links the approval note.
+    #[test]
+    fn accepting_a_rendered_plan_approves_its_milestones_and_links_the_note() {
+        let dir = gated_repo(true);
+        let plan = stored_plan(dir.path());
+        let m1 = plan.milestones[0].id;
+        let message = system_message(accept(dir.path(), &presented(&plan, Some(&[m1]))));
+        assert!(message.contains(&format!("approved milestones m{m1} (rev 1) of plan {}", plan.id)), "{message}");
+        let after = reread(dir.path(), plan.id);
+        assert_eq!(after.milestones.iter().map(|m| m.approved()).collect::<Vec<_>>(), vec![true, false], "only the presented milestone");
+        assert_eq!((after.milestones[0].approved_session.as_deref(), after.links.len()), (Some("sess-1"), 1), "the session and the note");
+        assert_eq!(gate_cmd::read_plan(dir.path(), "sess-1").unwrap().map(|p| p.scope.paths.len()), Some(0), "the session plan is saved as before");
+    }
+
+    #[test]
+    fn a_stale_marker_approves_nothing_and_says_so_but_the_session_plan_stands() {
+        let dir = gated_repo(true);
+        let plan = stored_plan(dir.path());
+        let text = presented(&plan, None);
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        store.set_milestone(&agentops_mcp::repo_name(dir.path()), plan.id, Some(plan.milestones[1].id), "M2 edited", "").unwrap();
+        let message = system_message(accept(dir.path(), &text));
+        assert!(message.contains(&format!("plan {} was NOT approved", plan.id)) && message.contains("changed since the plan was presented") && message.contains("get_plan render"), "{message}");
+        assert!(reread(dir.path(), plan.id).milestones.iter().all(|m| !m.approved()), "all or none");
+        assert!(gate_cmd::read_plan(dir.path(), "sess-1").unwrap().is_some(), "the session's gate approval is separate");
+    }
+
+    #[test]
+    fn with_the_gate_off_a_marker_approves_nothing_and_without_a_marker_nothing_changes() {
+        let off = gated_repo(false);
+        let plan = stored_plan(off.path());
+        let message = system_message(accept(off.path(), &presented(&plan, None)));
+        assert!(message.contains(&format!("the gate is off, so plan {} was not approved", plan.id)), "{message}");
+        assert!(reread(off.path(), plan.id).milestones.iter().all(|m| !m.approved()));
+        assert!(accept(off.path(), "# A plan\n## Scope\n- src/a.rs").is_none(), "gate off, no marker: silent, as before");
+
+        let on = gated_repo(true);
+        let plan = stored_plan(on.path());
+        let edited = presented(&plan, None).replace(agentops_mcp::plans::MARKER, "edited away:");
+        assert!(accept(on.path(), &edited).is_none(), "the author's edit dropped the marker: a plain approval");
+        assert!(reread(on.path(), plan.id).milestones.iter().all(|m| !m.approved()));
+    }
+
+    #[test]
+    fn a_failed_audit_note_leaves_the_plan_approval_standing() {
+        let dir = gated_repo(true);
+        let plan = stored_plan(dir.path());
+        std::fs::remove_dir_all(dir.path().join(".agentops")).ok();
+        std::fs::write(dir.path().join(".agentops"), "not a directory").unwrap();
+        let message = system_message(accept(dir.path(), &presented(&plan, None)));
+        assert!(message.contains("no audit note was written") && message.contains("approved milestones"), "{message}");
+        let after = reread(dir.path(), plan.id);
+        assert!(after.milestones.iter().all(|m| m.approved()) && after.links.is_empty());
+    }
+
+    /// Answers each request a hook makes: the approval and link routes as
+    /// `respond` says, `/mcp` as a written note (id 77), anything else
+    /// `{}`. Returns every request line and body, in order.
+    fn scripted_server(respond: fn(&str) -> (u16, Value)) -> (String, std::sync::mpsc::Receiver<(String, String)>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    std::io::BufRead::read_line(&mut reader, &mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; length];
+                std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+                let request = line.trim().to_string();
+                let (status, reply) = if request.contains("/mcp ") {
+                    (200, json!({ "jsonrpc": "2.0", "id": 1, "result": { "content": [{ "type": "text", "text": "Wrote x\nresult: {\"node_id\":77,\"written\":true}" }] } }))
+                } else if request.contains("/plans/") {
+                    respond(&request)
+                } else {
+                    (200, json!({}))
+                };
+                let reply = reply.to_string();
+                write!(stream, "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+                let _ = tx.send((request, String::from_utf8_lossy(&body).into_owned()));
+            }
+        });
+        (url, rx)
+    }
+
+    fn remote_gated_repo(url: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        write_marker(dir.path(), url);
+        gate_cmd::write_gate(dir.path(), &gate_cmd::GateState { enabled: true, reason: "test".into(), actor: "t".into(), set_at: 0 }).unwrap();
+        dir
+    }
+
+    const REMOTE_PLAN: &str = "# P\n## Milestone 1: M1 (m4, rev 2, not approved)\nApproving this plan approves milestones \"M1\" (rev 2) of plan 12.\n\nagentops-plan: 12 approve: m4@2\n## Scope\n";
+
+    #[test]
+    fn a_remote_repo_approves_through_the_route_and_links_the_note() {
+        let (url, requests) = scripted_server(|_| (200, json!({ "plan_id": 12 })));
+        let dir = remote_gated_repo(&url);
+        let message = system_message(accept(dir.path(), REMOTE_PLAN));
+        assert!(message.contains("approved milestones m4 (rev 2) of plan 12"), "{message}");
+        let seen: Vec<(String, String)> = requests.try_iter().collect();
+        let approve = seen.iter().find(|(r, _)| r.starts_with("POST /repos/conn-1/plans/12/approve ")).unwrap_or_else(|| panic!("{seen:?}"));
+        assert_eq!(serde_json::from_str::<Value>(&approve.1).unwrap(), json!({ "session_id": "sess-1", "milestones": [{ "id": 4, "rev": 2 }] }));
+        let link = seen.iter().find(|(r, _)| r.starts_with("PATCH /repos/conn-1/plans/12 ")).unwrap_or_else(|| panic!("{seen:?}"));
+        assert_eq!(serde_json::from_str::<Value>(&link.1).unwrap(), json!({ "link_decisions": [77] }), "the approval note's id");
+    }
+
+    #[test]
+    fn a_remote_refusal_or_an_unreachable_server_approves_nothing_and_says_so_in_time() {
+        let (url, _requests) = scripted_server(|_| (409, json!({ "error": "plan 12: m4 changed since the plan was presented" })));
+        let message = system_message(accept(remote_gated_repo(&url).path(), REMOTE_PLAN));
+        assert!(message.contains("plan 12 was NOT approved") && message.contains("409") && message.contains("m4 changed"), "{message}");
+
+        let refused = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let started = std::time::Instant::now();
+        let message = system_message(accept(remote_gated_repo(&refused).path(), REMOTE_PLAN));
+        assert!(message.contains("plan 12 was NOT approved") && message.contains("calling POST"), "{message}");
+        assert!(started.elapsed() < REMOTE_HOOK_TIMEOUT * 4, "bounded by the hook timeout: {:?}", started.elapsed());
     }
 
     /// Gotcha 811361: with the gate on and a plan that doesn't name it, a
