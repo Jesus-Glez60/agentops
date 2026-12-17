@@ -2410,6 +2410,35 @@ mod tests {
         assert!(second["systemMessage"].as_str().unwrap().contains("library-docs"), "{second}");
     }
 
+    /// An overseer's presentation (ADR 0060, overseer.md step 5): a stored
+    /// plan's render, the three sections and an empty `## Scope`, in a gated
+    /// repo. It passes once the main thread ran recall and the three flow
+    /// skills after `/overseer`, the interview's plan-mode prompts
+    /// continuing the episode; without library-docs it is sent back, naming
+    /// it.
+    #[test]
+    fn an_overseer_shaped_plan_passes_after_recall_and_the_three_flow_skills() {
+        let contract = json!({ "done_when": [{ "item": "works", "proof": "test" }], "owned_paths": ["src/a.rs"], "risk": "low" });
+        for skills in [&["plan", "library-docs", "audit-plan"][..], &["plan", "audit-plan"]] {
+            let (_dir, store, repo) = store();
+            prompt(store.as_ref(), &repo, "/overseer plan Phase 2", "default");
+            prompt(store.as_ref(), &repo, "the outcome is the executor", "plan");
+            let plan = crate::plans::create(store.as_ref(), &repo, &json!({ "title": "Phase 2", "milestones": [{ "title": "M1", "phases": [{ "title": "a", "contract": contract }] }] })).unwrap();
+            tool_call(store.as_ref(), &repo, "mcp__agentops__list_gotchas", json!({ "path": "r" }), None);
+            for skill in skills {
+                tool_call(store.as_ref(), &repo, "Skill", json!({ "skill": skill }), None);
+            }
+            let text = format!("{}\n## Research performed\n- recall\n## Council verdict\nclear\n## Scope\n", crate::plans::render(&plan, None));
+            let out = handle(store.as_ref(), &repo, "pretooluse", &json!({ "session_id": "s", "tool_name": "ExitPlanMode", "tool_input": { "plan": text }, GATE_ENABLED_FIELD: true })).unwrap();
+            if skills.len() == 3 {
+                assert!(out.is_none(), "the overseer's plan passes: {out:?}");
+            } else {
+                let reason = out.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().to_string();
+                assert!(reason.contains("the library-docs skill") && !reason.contains("section"), "{reason}");
+            }
+        }
+    }
+
     #[test]
     fn only_the_main_threads_recall_and_only_recall_tools_count_as_evidence() {
         let (_dir, store, repo) = store();

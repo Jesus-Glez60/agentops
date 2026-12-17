@@ -256,7 +256,13 @@ mod tests {
         // The overseer (ADR 0060) presents the rendered plan unchanged, so
         // the gate can read its marker.
         let overseer = std::fs::read_to_string(dir.path().join(".ruler/skills/overseer/SKILL.md")).unwrap();
-        assert!(!overseer.contains("@include") && overseer.contains("agentops-plan: <id> approve:") && overseer.contains("never write code"), "{overseer:?}");
+        let flat = overseer.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(!overseer.contains("@include") && flat.contains("agentops-plan: <id> approve:") && flat.contains("never write code"), "{overseer:?}");
+        // The plan check counts only Skill-tool invocations (gotcha 903539),
+        // and the gate approves only the current rendering, pasted whole.
+        for phrase in ["EnterPlanMode", "invoke the `plan` and `library-docs` skills with the Skill tool", "`audit-plan` skill with the Skill tool", "`update_plan` and `set_phase` only", "Never call `create_plan` again", "call `get_plan` with `render: true` again", "verbatim as one unbroken block"] {
+            assert!(flat.contains(phrase), "the overseer must say {phrase:?}: {overseer:?}");
+        }
     }
 
     #[test]
