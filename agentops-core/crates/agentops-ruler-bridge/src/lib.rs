@@ -253,6 +253,10 @@ mod tests {
         let plan_skill = std::fs::read_to_string(dir.path().join(".ruler/skills/plan/SKILL.md")).unwrap();
         let flat = plan_skill.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(flat.contains("a \"Trivial change\" section in place of \"Council verdict\""), "{plan_skill:?}");
+        // The overseer (ADR 0060) presents the rendered plan unchanged, so
+        // the gate can read its marker.
+        let overseer = std::fs::read_to_string(dir.path().join(".ruler/skills/overseer/SKILL.md")).unwrap();
+        assert!(!overseer.contains("@include") && overseer.contains("agentops-plan: <id> approve:") && overseer.contains("never write code"), "{overseer:?}");
     }
 
     #[test]

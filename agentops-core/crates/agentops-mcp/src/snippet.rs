@@ -27,8 +27,8 @@ pub const CHECK_SCRIPT: &str = "scripts/check";
 pub const FILE_DIRS: [&str; 4] = ["scripts", "templates", "references", "assets"];
 /// Names a snippet can't take: the skills agentops installs itself, which
 /// share `~/.claude/skills/` and its ownership marker (gotcha 53973).
-pub const RESERVED_NAMES: [&str; 16] = [
-    "audit-plan", "constraint-driven-development", "context-engineering", "find-skills", "idea-refine", "interview-me", "library-docs", "plan",
+pub const RESERVED_NAMES: [&str; 17] = [
+    "audit-plan", "constraint-driven-development", "context-engineering", "find-skills", "idea-refine", "interview-me", "library-docs", "overseer", "plan",
     "planning-and-task-breakdown", "ponytail-audit", "project-blueprint", "reverse-engineer", "save-note", "session", "spec-driven-development", "wrap",
 ];
 /// The most text a snippet's files may hold in all.
