@@ -65,6 +65,7 @@ Decisions with a recorded reason, one file each. A record exists only when its "
 | [0057](0057-pins-every-prompt.md) | Pins are sent on every prompt | H8 |
 | [0058](0058-stop-may-turn-back-once.md) | The Stop hook may turn a stop back once (verify gate) | H8 |
 | [0059](0059-approval-gate.md) | The human approval gate: plan first, then only the approval tier asks | Approval gate v1 |
+| [0060](0060-plans-in-the-store.md) | Plans live in the store, and only an accepted plan approves them | Super plan mode, Phase 1 |
 
 ## Pending: rationale not recorded
 

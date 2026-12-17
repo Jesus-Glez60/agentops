@@ -159,7 +159,7 @@ No server call is involved, so a server outage neither blocks nor unblocks a ses
 ## Alternatives considered
 
 - **A server-side `gate.check` on every tool call, failing closed when the server is unreachable**, as the requirement doc describes. Not chosen. It would add a round trip to every tool call, which is the reason ordinary edits never reach the server (gotcha 518878). It would also have blocked every write during the 10-hour Postgres outage and the deSEC DNS outage.
-- **A TUI review pane and REST approvals (phone approval)**. Deferred. Claude Code's own plan dialog and `ask` prompt already put a human in the loop.
+- **A TUI review pane and REST approvals (phone approval)**. Deferred. Claude Code's own plan dialog and `ask` prompt already put a human in the loop. ([ADR 0060](0060-plans-in-the-store.md) adds one REST route, `/plans/{id}/approve`, only as the hook's way to report an accepted plan to the server; phone approval stays deferred.)
 - **Native `permissions.ask` rules for tier 3**. Not tested in the spike. They can't express "no plan, so deny", and they live in `.claude/`, which an agent can write.
 
 ## Consequences and known gaps
