@@ -210,6 +210,8 @@ pub const CAP_TEAM_MANAGE_MEMBERS: &str = "team.manage_members";
 pub const CAP_TEAM_MANAGE_ROLES: &str = "team.manage_roles";
 pub const CAP_INTEGRATIONS_MANAGE: &str = "integrations.manage";
 pub const CAP_MCP_MANAGE_ACCESS_MODE: &str = "mcp.manage_access_mode";
+pub const CAP_PLANS_EDIT: &str = "plans.edit";
+pub const CAP_PLANS_APPROVE: &str = "plans.approve";
 
 /// The permissions matrix -- **the single source of truth** for what each
 /// role can do, for both the displayed Roles & Permissions matrix and
@@ -231,6 +233,8 @@ pub const PERMISSIONS_MATRIX: &[Capability] = &[
     Capability { key: CAP_TEAM_MANAGE_ROLES, feature_area: "Team", label: "Assign & change member roles", allowed_roles: &["admin"] },
     Capability { key: CAP_INTEGRATIONS_MANAGE, feature_area: "Integrations", label: "Connect, view & remove org-wide integration credentials", allowed_roles: &["admin"] },
     Capability { key: CAP_MCP_MANAGE_ACCESS_MODE, feature_area: "MCP", label: "Change MCP access mode (Advisor/Full)", allowed_roles: &["admin"] },
+    Capability { key: CAP_PLANS_EDIT, feature_area: "Plans", label: "Create and edit plans, phases and contracts", allowed_roles: &["admin", "member"] },
+    Capability { key: CAP_PLANS_APPROVE, feature_area: "Plans", label: "Approve plan milestones (sent by the approval gate hook)", allowed_roles: &["admin", "member"] },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

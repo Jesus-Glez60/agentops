@@ -1302,6 +1302,162 @@ pub(crate) async fn open_handoff_json(State(state): State<AppState>, user: Optio
     reply(result)
 }
 
+/// Tenant plus one capability: `tenant_and_capability` with a stronger
+/// capability than viewing, for the plan write and approve routes.
+async fn tenant_with(state: &AppState, user: &Option<axum::Extension<User>>, provided_tenant: Option<&str>, capability: &str) -> Result<String, (StatusCode, Json<Value>)> {
+    let tenant = resolve_tenant(user, provided_tenant)?;
+    require_session_capability(state, user, &tenant, capability)?;
+    Ok(tenant)
+}
+
+/// A plan route's reply: a `plans::Refused` keeps its status (400, 404,
+/// 409), anything else is a 500, and no repo connection is a 404.
+fn plan_reply(result: Result<anyhow::Result<Option<Value>>, tokio::task::JoinError>) -> (StatusCode, Json<Value>) {
+    if let Ok(Err(e)) = &result {
+        if let Some(refused) = e.downcast_ref::<agentops_mcp::plans::Refused>() {
+            return (StatusCode::from_u16(refused.status).unwrap_or(StatusCode::BAD_REQUEST), Json(json!({ "error": refused.message })));
+        }
+    }
+    reply(result)
+}
+
+/// Runs `f` on the repo's store off the async runtime, as a plan route.
+async fn with_plans(state: AppState, tenant: String, id: String, f: impl FnOnce(&dyn agentops_graph::GraphStore, &str) -> anyhow::Result<Value> + Send + 'static) -> (StatusCode, Json<Value>) {
+    plan_reply(tokio::task::spawn_blocking(move || with_connection(&state, &tenant, &id, |_, _, store, repo| f(store, repo))).await)
+}
+
+/// `GET /repos/{id}/plans` -- the repo's stored plans (ADR 0060), whole.
+pub(crate) async fn plans_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath(id): AxumPath<String>, Query(q): Query<TenantQuery>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_and_capability(&state, &user, q.tenant.as_deref()).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    with_plans(state, tenant, id, |store, repo| Ok(json!({ "plans": store.plans(repo, None)?.iter().map(agentops_mcp::plans::to_json).collect::<Vec<_>>() }))).await
+}
+
+/// `GET /repos/{id}/plans/{plan_id}` -- one plan, whole; 404 when it isn't
+/// this repo's.
+pub(crate) async fn plan_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id)): AxumPath<(String, i64)>, Query(q): Query<TenantQuery>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_and_capability(&state, &user, q.tenant.as_deref()).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    with_plans(state, tenant, id, move |store, repo| Ok(agentops_mcp::plans::to_json(&agentops_mcp::plans::get(store, repo, plan_id)?))).await
+}
+
+/// `POST /repos/{id}/plans` -- creates a plan, as the `create_plan` tool
+/// (`plans.edit`); one invalid contract writes nothing (400).
+pub(crate) async fn create_plan_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath(id): AxumPath<String>, Query(q): Query<TenantQuery>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_with(&state, &user, q.tenant.as_deref(), agentops_teams::CAP_PLANS_EDIT).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    with_plans(state, tenant, id, move |store, repo| Ok(agentops_mcp::plans::to_json(&agentops_mcp::plans::create(store, repo, &body)?))).await
+}
+
+/// `PATCH /repos/{id}/plans/{plan_id}` -- edits a plan, as the
+/// `update_plan` tool (`plans.edit`).
+pub(crate) async fn update_plan_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id)): AxumPath<(String, i64)>, Query(q): Query<TenantQuery>, Json(mut body): Json<Value>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_with(&state, &user, q.tenant.as_deref(), agentops_teams::CAP_PLANS_EDIT).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    body["plan_id"] = json!(plan_id);
+    with_plans(state, tenant, id, move |store, repo| Ok(agentops_mcp::plans::to_json(&agentops_mcp::plans::update(store, repo, &body)?))).await
+}
+
+/// The phase routes take a milestone of `plan_id` only.
+fn milestone_of(store: &dyn agentops_graph::GraphStore, repo: &str, plan_id: i64, body: &Value) -> anyhow::Result<()> {
+    let plan = agentops_mcp::plans::get(store, repo, plan_id)?;
+    let milestone = body.get("milestone_id").and_then(Value::as_i64);
+    if !plan.milestones.iter().any(|m| Some(m.id) == milestone) {
+        return Err(agentops_mcp::plans::Refused { status: 404, message: format!("no milestone {} in plan {plan_id}", milestone.unwrap_or_default()) }.into());
+    }
+    Ok(())
+}
+
+/// `PUT /repos/{id}/plans/{plan_id}/phases` -- adds a phase to one of the
+/// plan's milestones, as the `set_phase` tool (`plans.edit`).
+pub(crate) async fn add_phase_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id)): AxumPath<(String, i64)>, Query(q): Query<TenantQuery>, Json(mut body): Json<Value>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_with(&state, &user, q.tenant.as_deref(), agentops_teams::CAP_PLANS_EDIT).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("phase_id");
+    }
+    with_plans(state, tenant, id, move |store, repo| {
+        milestone_of(store, repo, plan_id, &body)?;
+        Ok(json!({ "phase_id": agentops_mcp::plans::set_phase(store, repo, &body)? }))
+    })
+    .await
+}
+
+/// `PUT /repos/{id}/plans/{plan_id}/phases/{phase_id}` -- edits a phase's
+/// title and contract (`plans.edit`); 409 while it runs or is in review.
+pub(crate) async fn put_phase_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id, phase_id)): AxumPath<(String, i64, i64)>, Query(q): Query<TenantQuery>, Json(mut body): Json<Value>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_with(&state, &user, q.tenant.as_deref(), agentops_teams::CAP_PLANS_EDIT).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    body["phase_id"] = json!(phase_id);
+    with_plans(state, tenant, id, move |store, repo| {
+        milestone_of(store, repo, plan_id, &body)?;
+        Ok(json!({ "phase_id": agentops_mcp::plans::set_phase(store, repo, &body)? }))
+    })
+    .await
+}
+
+/// `POST /repos/{id}/plans/{plan_id}/phases/{phase_id}/status` -- moves a
+/// phase under the transition table, as the `set_phase_status` tool
+/// (`plans.edit`); 409 for a move not in the table or an unapproved start.
+pub(crate) async fn phase_status_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id, phase_id)): AxumPath<(String, i64, i64)>, Query(q): Query<TenantQuery>, Json(mut body): Json<Value>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_with(&state, &user, q.tenant.as_deref(), agentops_teams::CAP_PLANS_EDIT).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    body["phase_id"] = json!(phase_id);
+    with_plans(state, tenant, id, move |store, repo| {
+        if !agentops_mcp::plans::get(store, repo, plan_id)?.milestones.iter().any(|m| m.phases.iter().any(|p| p.id == phase_id)) {
+            return Err(agentops_mcp::plans::Refused { status: 404, message: format!("no phase {phase_id} in plan {plan_id}") }.into());
+        }
+        let (_, rev) = agentops_mcp::plans::set_status(store, repo, &body)?;
+        Ok(json!({ "phase_id": phase_id, "status": body["status"], "rev": rev }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ApproveBody {
+    session_id: Option<String>,
+    milestones: Vec<ApproveMilestone>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ApproveMilestone {
+    id: i64,
+    rev: i64,
+}
+
+/// `POST /repos/{id}/plans/{plan_id}/approve` -- approves milestones at the
+/// revs the accepted plan named, all or none (`plans.approve`; ADR 0060).
+/// The approval gate's hook calls it after an accepted `ExitPlanMode`; no
+/// UI does. `approved_by` is the caller's account, never the body; the
+/// instance-wide key has none. 409 names milestones not at that rev.
+pub(crate) async fn approve_plan_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id)): AxumPath<(String, i64)>, Query(q): Query<TenantQuery>, Json(body): Json<ApproveBody>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_with(&state, &user, q.tenant.as_deref(), agentops_teams::CAP_PLANS_APPROVE).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let by = user.as_ref().map(|axum::Extension(u)| u.email.clone()).unwrap_or_else(|| "instance API key".into());
+    let revs: Vec<(i64, i64)> = body.milestones.iter().map(|m| (m.id, m.rev)).collect();
+    with_plans(state, tenant, id, move |store, repo| {
+        agentops_mcp::plans::approve(store, repo, plan_id, &revs, &by, body.session_id.as_deref())?;
+        Ok(json!({ "plan_id": plan_id, "approved": revs.iter().map(|(m, rev)| json!({ "id": m, "rev": rev })).collect::<Vec<_>>(), "approved_by": by }))
+    })
+    .await
+}
+
 /// `POST /repos/{id}/memories/consolidate/candidates` -- the batch dry
 /// run: every near-duplicate pair in the repo not already proposed or
 /// rejected unchanged, with titles. Writes nothing; needs no key.
@@ -1963,6 +2119,82 @@ mod tests {
         assert_eq!((status, &body["ran"], &body["rejected"]), (axum::http::StatusCode::OK, &json!(false), &json!(["m1-2"])), "not this session's candidate: {body:?}");
         let (status, _) = post("memories/consolidate/verdicts", &other_token, verdict).await;
         assert!(status.is_client_error(), "another tenant never reaches the owner's store: {status}");
+    }
+
+    /// Every plan route once, the approval's stale, partial and success
+    /// cases, and a viewer refused every write.
+    #[tokio::test]
+    async fn plan_routes_create_read_edit_and_approve_and_a_viewer_can_only_read() {
+        use axum::http::StatusCode as S;
+        let (store, secrets) = test_state();
+        let checkouts_dir = tempfile::tempdir().unwrap();
+        let accounts = agentops_accounts::AccountStore::open_in_memory().unwrap();
+        let (owner, token) = signup(&accounts, "owner@example.com");
+        let (viewer, viewer_token) = signup(&accounts, "viewer@example.com");
+        let teams = agentops_teams::TeamStore::open_in_memory().unwrap();
+        teams.add_member(&owner.tenant, owner.id, "admin").unwrap();
+        teams.add_member(&owner.tenant, viewer.id, "viewer").unwrap();
+        accounts.switch_tenant(viewer.id, &owner.tenant).unwrap();
+        let connection_id = seed_active_indexed_connection(checkouts_dir.path(), &store, secrets.as_ref(), &owner.tenant, "widgets");
+        let app = crate::build_router(store, secrets, None, None, None, std::path::PathBuf::from("unused-docbrain-dir"), Some(accounts), Some(teams), agentops_repo_access::indexing_store::IndexingStore::open_in_memory().unwrap(), checkouts_dir.path().to_path_buf(), None);
+        let call = |method: &str, rest: &str, token: &str, payload: Option<Value>| {
+            let builder = Request::builder().method(method).uri(format!("/repos/{connection_id}/{rest}")).header("authorization", format!("Bearer {token}")).header("content-type", "application/json");
+            let req = builder.body(payload.map(|p| Body::from(p.to_string())).unwrap_or_else(Body::empty)).unwrap();
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                (resp.status(), body_json(resp).await)
+            }
+        };
+        let contract = json!({ "goal": "g", "done_when": [{ "item": "works", "proof": "test" }], "owned_paths": ["src/a.rs"], "risk": "low" });
+        let plan = json!({ "title": "P", "milestones": [{ "title": "M1", "phases": [{ "title": "a", "contract": contract }] }, { "title": "M2" }] });
+
+        let (status, body) = call("POST", "plans", &token, Some(json!({ "title": "Bad", "milestones": [{ "title": "M", "phases": [{ "title": "x", "contract": { "risk": "low" } }] }] }))).await;
+        assert_eq!(status, S::BAD_REQUEST, "an invalid contract: {body:?}");
+        let (status, created) = call("POST", "plans", &token, Some(plan.clone())).await;
+        assert_eq!(status, S::OK, "{created:?}");
+        let plan_id = created["id"].as_i64().unwrap();
+        let (m1, m2) = (created["milestones"][0]["id"].as_i64().unwrap(), created["milestones"][1]["id"].as_i64().unwrap());
+        let a = created["milestones"][0]["phases"][0]["id"].as_i64().unwrap();
+        let (status, list) = call("GET", "plans", &token, None).await;
+        assert_eq!((status, list["plans"].as_array().map(Vec::len)), (S::OK, Some(1)));
+        let (status, one) = call("GET", &format!("plans/{plan_id}"), &token, None).await;
+        assert_eq!((status, one["milestones"][0]["approved"].clone()), (S::OK, json!(false)));
+        assert_eq!(call("GET", "plans/999999", &token, None).await.0, S::NOT_FOUND);
+
+        let (status, body) = call("PATCH", &format!("plans/{plan_id}"), &token, Some(json!({ "goal": "new" }))).await;
+        assert_eq!((status, body["milestones"][0]["rev"].clone()), (S::OK, json!(2)), "a header edit raises rev");
+        let (status, body) = call("PUT", &format!("plans/{plan_id}/phases"), &token, Some(json!({ "milestone_id": m2, "title": "b", "contract": contract }))).await;
+        assert_eq!(status, S::OK, "{body:?}");
+        let (status, _) = call("PUT", &format!("plans/{plan_id}/phases/{a}"), &token, Some(json!({ "milestone_id": m1, "title": "a2", "contract": contract }))).await;
+        assert_eq!(status, S::OK);
+        assert_eq!(call("PUT", &format!("plans/{plan_id}/phases"), &token, Some(json!({ "milestone_id": 999999, "title": "b", "contract": contract }))).await.0, S::NOT_FOUND, "a milestone of another plan");
+
+        let start = || call("POST", &format!("plans/{plan_id}/phases/{a}/status"), &token, Some(json!({ "status": "running" })));
+        assert_eq!(start().await.0, S::CONFLICT, "unapproved: no start");
+        let current = call("GET", &format!("plans/{plan_id}"), &token, None).await.1;
+        let rev = |i: usize| current["milestones"][i]["rev"].as_i64().unwrap();
+        let (status, body) = call("POST", &format!("plans/{plan_id}/approve"), &token, Some(json!({ "session_id": "s1", "milestones": [{ "id": m1, "rev": rev(0) }, { "id": m2, "rev": 1 }] }))).await;
+        assert_eq!(status, S::CONFLICT, "m2's rev moved on, so neither is approved: {body:?}");
+        assert_eq!(call("GET", &format!("plans/{plan_id}"), &token, None).await.1["milestones"][0]["approved"], json!(false));
+        let (status, body) = call("POST", &format!("plans/{plan_id}/approve"), &token, Some(json!({ "session_id": "s1", "milestones": [{ "id": m1, "rev": rev(0) }, { "id": m2, "rev": rev(1) }], "approved_by": "spoofed" }))).await;
+        assert_eq!((status, body["approved_by"].clone()), (S::OK, json!("owner@example.com")), "approved_by is the caller, not the body: {body:?}");
+        let (status, body) = start().await;
+        assert_eq!((status, body["status"].clone()), (S::OK, json!("running")), "{body:?}");
+        assert_eq!(call("PUT", &format!("plans/{plan_id}/phases/{a}"), &token, Some(json!({ "milestone_id": m1, "title": "a3", "contract": contract }))).await.0, S::CONFLICT, "a running phase is locked");
+
+        // A viewer reads, and is refused every write and the approval.
+        assert_eq!(call("GET", &format!("plans/{plan_id}"), &viewer_token, None).await.0, S::OK);
+        for (method, rest, payload) in [
+            ("POST", "plans".to_string(), plan.clone()),
+            ("PATCH", format!("plans/{plan_id}"), json!({ "goal": "x" })),
+            ("PUT", format!("plans/{plan_id}/phases"), json!({ "milestone_id": m2, "title": "c", "contract": contract })),
+            ("PUT", format!("plans/{plan_id}/phases/{a}"), json!({ "milestone_id": m1, "title": "c", "contract": contract })),
+            ("POST", format!("plans/{plan_id}/phases/{a}/status"), json!({ "status": "in_review" })),
+            ("POST", format!("plans/{plan_id}/approve"), json!({ "milestones": [{ "id": m1, "rev": 1 }] })),
+        ] {
+            assert_eq!(call(method, &rest, &viewer_token, Some(payload)).await.0, S::FORBIDDEN, "{method} {rest}");
+        }
     }
 
     #[tokio::test]

@@ -1744,6 +1744,186 @@ paths:
             application/json:
               schema: { type: object }
 
+  /repos/{id}/plans:
+    get:
+      tags: [Repositories]
+      summary: The repo's stored plans, whole
+      description: "Super plan mode (ADR 0060). Each plan with its milestones, phases, contracts, status, results, approval and linked decision notes. A milestone is approved while `approved_rev` equals `rev`."
+      security: [{ sessionOrApiKey: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
+        - { name: tenant, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: The plans, oldest first
+          content:
+            application/json:
+              schema: { type: object, properties: { plans: { type: array, items: { $ref: "#/components/schemas/Plan" } } } }
+    post:
+      tags: [Repositories]
+      summary: Create a plan with its milestones and phases
+      description: "Needs `plans.edit` (admin, member). Every contract is validated first; a contract with no owned_paths, no done_when, no risk, a path that is absolute, outside the repo or in .context/ or .claude/, a path both owned and forbidden, or a memory id not in this repo is refused (400), and nothing is written. Every milestone starts unapproved."
+      security: [{ sessionOrApiKey: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
+        - { name: tenant, in: query, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: { type: string }
+                goal: { type: string }
+                decided: { type: array, items: { type: string } }
+                session_id: { type: string }
+                milestones:
+                  type: array
+                  items:
+                    type: object
+                    required: [title]
+                    properties:
+                      title: { type: string }
+                      goal: { type: string }
+                      phases: { type: array, items: { type: object, required: [title, contract], properties: { title: { type: string }, contract: { $ref: "#/components/schemas/PhaseContract" } } } }
+      responses:
+        "200": { description: The created plan, content: { application/json: { schema: { $ref: "#/components/schemas/Plan" } } } }
+        "400": { description: "An invalid contract or field; nothing written" }
+        "403": { description: "The caller lacks plans.edit" }
+
+  /repos/{id}/plans/{plan_id}:
+    get:
+      tags: [Repositories]
+      summary: One plan, whole
+      security: [{ sessionOrApiKey: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
+        - { name: plan_id, in: path, required: true, schema: { type: integer } }
+        - { name: tenant, in: query, schema: { type: string } }
+      responses:
+        "200": { description: The plan, content: { application/json: { schema: { $ref: "#/components/schemas/Plan" } } } }
+        "404": { description: "No such plan in this repo" }
+    patch:
+      tags: [Repositories]
+      summary: Edit a plan's header or one milestone, or link decision notes
+      description: "Needs `plans.edit`. A change to title, goal or decided raises every milestone's rev (unapproving it); a milestone edit raises its own; `milestone` without an id adds one at the end."
+      security: [{ sessionOrApiKey: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
+        - { name: plan_id, in: path, required: true, schema: { type: integer } }
+        - { name: tenant, in: query, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+                goal: { type: string }
+                decided: { type: array, items: { type: string } }
+                milestone: { type: object, required: [title], properties: { id: { type: integer }, title: { type: string }, goal: { type: string } } }
+                link_decisions: { type: array, items: { type: integer }, description: Node ids of decision notes in this repo }
+      responses:
+        "200": { description: The plan after the edit, content: { application/json: { schema: { $ref: "#/components/schemas/Plan" } } } }
+        "400": { description: "A bad field, or a note not in this repo" }
+        "403": { description: "The caller lacks plans.edit" }
+        "404": { description: "No such plan or milestone" }
+
+  /repos/{id}/plans/{plan_id}/phases:
+    put:
+      tags: [Repositories]
+      summary: Add a phase at the end of one of the plan's milestones
+      description: "Needs `plans.edit`. The contract is validated as on create; the milestone's rev goes up."
+      security: [{ sessionOrApiKey: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
+        - { name: plan_id, in: path, required: true, schema: { type: integer } }
+        - { name: tenant, in: query, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [milestone_id, title, contract], properties: { milestone_id: { type: integer }, title: { type: string }, contract: { $ref: "#/components/schemas/PhaseContract" } } }
+      responses:
+        "200": { description: "The new phase's id", content: { application/json: { schema: { type: object, properties: { phase_id: { type: integer } } } } } }
+        "400": { description: "An invalid contract" }
+        "403": { description: "The caller lacks plans.edit" }
+        "404": { description: "The milestone isn't this plan's" }
+
+  /repos/{id}/plans/{plan_id}/phases/{phase_id}:
+    put:
+      tags: [Repositories]
+      summary: Edit a phase's title and contract
+      description: "Needs `plans.edit`. The milestone's rev goes up, unapproving it. Refused (409) while the phase is running or in review."
+      security: [{ sessionOrApiKey: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
+        - { name: plan_id, in: path, required: true, schema: { type: integer } }
+        - { name: phase_id, in: path, required: true, schema: { type: integer } }
+        - { name: tenant, in: query, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [milestone_id, title, contract], properties: { milestone_id: { type: integer }, title: { type: string }, contract: { $ref: "#/components/schemas/PhaseContract" } } }
+      responses:
+        "200": { description: "The phase's id", content: { application/json: { schema: { type: object, properties: { phase_id: { type: integer } } } } } }
+        "400": { description: "An invalid contract" }
+        "403": { description: "The caller lacks plans.edit" }
+        "404": { description: "No such phase in that milestone" }
+        "409": { description: "The phase is running or in review" }
+
+  /repos/{id}/plans/{plan_id}/phases/{phase_id}/status:
+    post:
+      tags: [Repositories]
+      summary: Move a phase under the transition table
+      description: "Needs `plans.edit`. Allowed: pending → running, running → in_review or failed, in_review → done, failed or running (sent back), failed → running. A move to running needs the milestone approved at its current rev; check and move are one transaction. Anything else is 409."
+      security: [{ sessionOrApiKey: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
+        - { name: plan_id, in: path, required: true, schema: { type: integer } }
+        - { name: phase_id, in: path, required: true, schema: { type: integer } }
+        - { name: tenant, in: query, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [status], properties: { status: { type: string, enum: [running, in_review, done, failed] }, result: { type: string, description: "The phase's report (Markdown); replaces the stored one" } } }
+      responses:
+        "200": { description: Moved, content: { application/json: { schema: { type: object, properties: { phase_id: { type: integer }, status: { type: string }, rev: { type: integer } } } } } }
+        "403": { description: "The caller lacks plans.edit" }
+        "404": { description: "No such phase in this plan" }
+        "409": { description: "A move not in the table, or a start on an unapproved milestone" }
+
+  /repos/{id}/plans/{plan_id}/approve:
+    post:
+      tags: [Repositories]
+      summary: Approve milestones at the revs an accepted plan named
+      description: "Needs `plans.approve` (admin, member). The approval gate's hook calls it after the author accepts the rendered plan through ExitPlanMode (ADR 0060); no UI does. All or none: one transaction, a conditional write per milestone; any milestone not at its given rev makes it 409 and nothing is approved. `approved_by` is the caller's account (or `instance API key`), never taken from the body."
+      security: [{ sessionOrApiKey: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
+        - { name: plan_id, in: path, required: true, schema: { type: integer } }
+        - { name: tenant, in: query, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [milestones]
+              properties:
+                session_id: { type: string, description: The Claude Code session that accepted the plan }
+                milestones: { type: array, items: { type: object, required: [id, rev], properties: { id: { type: integer }, rev: { type: integer } } } }
+      responses:
+        "200": { description: Approved, content: { application/json: { schema: { type: object, properties: { plan_id: { type: integer }, approved: { type: array, items: { type: object, properties: { id: { type: integer }, rev: { type: integer } } } }, approved_by: { type: string } } } } } }
+        "403": { description: "The caller lacks plans.approve" }
+        "404": { description: "No such plan" }
+        "409": { description: "A milestone changed since the plan was presented; nothing approved" }
+
   /activity:
     get:
       tags: [Search & Graph]
@@ -1976,6 +2156,59 @@ components:
       description: A session token or a personal API key (POST /auth/api-keys, the ones `agentops connect --remote` uses) — tenant always resolves from the credential itself. Deliberately does *not* accept the instance-wide key from AGENTOPS_API_KEY_HASH, which carries no tenant.
 
   schemas:
+    PhaseContract:
+      type: object
+      required: [risk]
+      description: "A phase contract in the shape of a milestone spec (ADR 0060). owned_paths and done_when must be non-empty."
+      properties:
+        goal: { type: string }
+        decided: { type: array, items: { type: string } }
+        items: { type: array, items: { type: string } }
+        done_when: { type: array, items: { type: object, required: [item, proof], properties: { item: { type: string }, proof: { type: string } } } }
+        owned_paths: { type: array, items: { type: string }, description: "Relative to the repo; never absolute, outside it, or in .context/ or .claude/" }
+        forbidden_paths: { type: array, items: { type: string } }
+        depends_on: { type: array, items: { type: string } }
+        exposes: { type: array, items: { type: string } }
+        memory_ids: { type: array, items: { type: integer } }
+        risk: { type: string, enum: [low, medium, high] }
+    Plan:
+      type: object
+      properties:
+        id: { type: integer }
+        title: { type: string }
+        goal: { type: string }
+        decided: { type: array, items: { type: string } }
+        created_session: { type: string, nullable: true }
+        created_at: { type: integer, description: Unix seconds }
+        updated_at: { type: integer }
+        links: { type: array, items: { type: object, properties: { node_id: { type: integer }, relation: { type: string } } } }
+        milestones:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: integer }
+              position: { type: integer }
+              title: { type: string }
+              goal: { type: string }
+              rev: { type: integer }
+              approved: { type: boolean, description: "approved_rev equals rev" }
+              approved_rev: { type: integer, nullable: true }
+              approved_at: { type: integer, nullable: true }
+              approved_by: { type: string, nullable: true }
+              approved_session: { type: string, nullable: true }
+              phases:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: { type: integer }
+                    position: { type: integer }
+                    title: { type: string }
+                    status: { type: string, enum: [pending, running, in_review, done, failed] }
+                    result: { type: string, nullable: true }
+                    updated_at: { type: integer }
+                    contract: { $ref: "#/components/schemas/PhaseContract" }
     ErrorResponse:
       type: object
       properties:

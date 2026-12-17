@@ -30,7 +30,7 @@ use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -311,6 +311,12 @@ fn build_router_with_tools_flag(
         .route("/repos/{id}/sessions/handoff/{receipt_id}/cancel", post(dashboard::cancel_handoff_json))
         .route("/repos/{id}/sessions/handoff/{receipt_id}/receive", post(dashboard::receive_handoff_json))
         .route("/repos/{id}/sessions/{session}/handoff", get(dashboard::open_handoff_json))
+        .route("/repos/{id}/plans", get(dashboard::plans_json).post(dashboard::create_plan_json))
+        .route("/repos/{id}/plans/{plan_id}", get(dashboard::plan_json).patch(dashboard::update_plan_json))
+        .route("/repos/{id}/plans/{plan_id}/phases", put(dashboard::add_phase_json))
+        .route("/repos/{id}/plans/{plan_id}/phases/{phase_id}", put(dashboard::put_phase_json))
+        .route("/repos/{id}/plans/{plan_id}/phases/{phase_id}/status", post(dashboard::phase_status_json))
+        .route("/repos/{id}/plans/{plan_id}/approve", post(dashboard::approve_plan_json))
         .route("/libraries", get(libraries_http::list_libraries_json))
         .route("/libraries/tools/{name}", post(libraries_http::call_library_tool_json))
         .route("/libraries/{slug}", get(libraries_http::get_library_json));
