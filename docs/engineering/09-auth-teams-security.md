@@ -160,6 +160,8 @@ An organization is a tenant. The `tenant` string on a user is the organization i
 | `api_keys.personal` | ✓ | ✓ | |
 | `api_keys.org`, `team.manage_members`, `team.manage_roles` | ✓ | | |
 | `integrations.manage`, `mcp.manage_access_mode` | ✓ | | |
+| `plans.edit` (create and edit plans, phases and contracts; ADR 0060) | ✓ | ✓ | |
+| `plans.approve` (approve plan milestones, sent by the approval gate hook; ADR 0060) | ✓ | ✓ | |
 
 `gotchas.resolve` and `team.billing` were removed (ADR 0043; `findings.md` F12, F13).
 

@@ -1376,8 +1376,22 @@ pub(crate) async fn update_plan_json(State(state): State<AppState>, user: Option
         Ok(t) => t,
         Err(e) => return e,
     };
+    if let Err(e) = object_body(&body) {
+        return e;
+    }
     body["plan_id"] = json!(plan_id);
     with_plans(state, tenant, id, move |store, repo| Ok(agentops_mcp::plans::to_json(&agentops_mcp::plans::update(store, repo, &body)?))).await
+}
+
+/// The plan routes that write into their body refuse one that isn't a JSON
+/// object: indexing writes would panic on an array or string, and turn
+/// `null` into an object silently.
+fn object_body(body: &Value) -> Result<(), (StatusCode, Json<Value>)> {
+    if body.is_object() {
+        Ok(())
+    } else {
+        Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "the body must be a JSON object" }))))
+    }
 }
 
 /// The phase routes take a milestone of `plan_id` only.
@@ -1414,6 +1428,9 @@ pub(crate) async fn put_phase_json(State(state): State<AppState>, user: Option<a
         Ok(t) => t,
         Err(e) => return e,
     };
+    if let Err(e) = object_body(&body) {
+        return e;
+    }
     body["phase_id"] = json!(phase_id);
     with_plans(state, tenant, id, move |store, repo| {
         milestone_of(store, repo, plan_id, &body)?;
@@ -1430,6 +1447,9 @@ pub(crate) async fn phase_status_json(State(state): State<AppState>, user: Optio
         Ok(t) => t,
         Err(e) => return e,
     };
+    if let Err(e) = object_body(&body) {
+        return e;
+    }
     body["phase_id"] = json!(phase_id);
     with_plans(state, tenant, id, move |store, repo| {
         if !agentops_mcp::plans::get(store, repo, plan_id)?.milestones.iter().any(|m| m.phases.iter().any(|p| p.id == phase_id)) {
@@ -2210,6 +2230,13 @@ mod tests {
         let (status, body) = start().await;
         assert_eq!((status, body["status"].clone()), (S::OK, json!("running")), "{body:?}");
         assert_eq!(call("PUT", &format!("plans/{plan_id}/phases/{a}"), &token, Some(json!({ "milestone_id": m1, "title": "a3", "contract": contract }))).await.0, S::CONFLICT, "a running phase is locked");
+
+        // A body that isn't a JSON object is a 400, never a panic.
+        for bad in [json!(null), json!([]), json!("s"), json!(1)] {
+            for (method, rest) in [("PATCH", format!("plans/{plan_id}")), ("PUT", format!("plans/{plan_id}/phases/{a}")), ("POST", format!("plans/{plan_id}/phases/{a}/status"))] {
+                assert_eq!(call(method, &rest, &token, Some(bad.clone())).await.0, S::BAD_REQUEST, "{method} {rest} with {bad}");
+            }
+        }
 
         // A viewer reads, and is refused every write and the approval.
         assert_eq!(call("GET", &format!("plans/{plan_id}"), &viewer_token, None).await.0, S::OK);

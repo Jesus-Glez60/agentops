@@ -497,6 +497,10 @@ ALTER TABLE nodes ALTER COLUMN created_at SET DEFAULT now();
 -- Plans (Super plan mode, ADR 0060): soft-keyed like session_handoffs,
 -- times in unix seconds (no ::text casts). A milestone is approved while
 -- approved_rev equals rev. Cleared by wipe_repo, copied by migrate-graph.
+-- The indexes are created in DO blocks, not CREATE INDEX IF NOT EXISTS:
+-- that takes a ShareLock on the table before checking, held to the end of
+-- connect's one-transaction schema batch, and deadlocked against tests
+-- writing plan rows (CI 2026-12-17; gotcha 382829's class).
 CREATE TABLE IF NOT EXISTS plans (
     id BIGSERIAL PRIMARY KEY,
     repo TEXT NOT NULL,
@@ -507,7 +511,7 @@ CREATE TABLE IF NOT EXISTS plans (
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_plans_repo ON plans(repo);
+DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_plans_repo') THEN CREATE INDEX idx_plans_repo ON plans(repo); END IF; END $$;
 CREATE TABLE IF NOT EXISTS plan_milestones (
     id BIGSERIAL PRIMARY KEY,
     repo TEXT NOT NULL,
@@ -521,7 +525,7 @@ CREATE TABLE IF NOT EXISTS plan_milestones (
     approved_by TEXT,
     approved_session TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_plan_milestones_plan ON plan_milestones(plan_id);
+DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_plan_milestones_plan') THEN CREATE INDEX idx_plan_milestones_plan ON plan_milestones(plan_id); END IF; END $$;
 CREATE TABLE IF NOT EXISTS plan_phases (
     id BIGSERIAL PRIMARY KEY,
     repo TEXT NOT NULL,
@@ -533,7 +537,7 @@ CREATE TABLE IF NOT EXISTS plan_phases (
     result TEXT,
     updated_at BIGINT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_plan_phases_milestone ON plan_phases(milestone_id);
+DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_plan_phases_milestone') THEN CREATE INDEX idx_plan_phases_milestone ON plan_phases(milestone_id); END IF; END $$;
 CREATE TABLE IF NOT EXISTS plan_links (
     repo TEXT NOT NULL,
     plan_id BIGINT NOT NULL,
