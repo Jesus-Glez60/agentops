@@ -233,7 +233,7 @@ pub fn normalize(path: &str) -> Option<String> {
     Some(if absolute { format!("/{joined}") } else { joined })
 }
 
-fn in_gate_dir(rel: &str) -> bool {
+pub(crate) fn in_gate_dir(rel: &str) -> bool {
     GATE_DIRS.iter().any(|d| rel == *d || rel.starts_with(&format!("{d}/")))
 }
 

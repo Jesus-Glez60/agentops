@@ -427,6 +427,81 @@ fn tool_specs() -> Vec<ToolSpec> {
             handler: tool_get_task_activity,
         },
         ToolSpec {
+            name: "list_plans",
+            description: "Lists the plans stored for a repo (Super plan mode, ADR 0060): each plan's id and title, and each milestone's rev and whether it is approved.",
+            access: AccessMode::Advisor,
+            annotations: READ_ONLY,
+            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }),
+            handler: tool_list_plans,
+        },
+        ToolSpec {
+            name: "get_plan",
+            description: "One stored plan, whole: milestones, phases, contracts, status, results and approval (a milestone is approved while approved_rev equals rev). With render: true, returns the Markdown an overseer presents through ExitPlanMode instead; its last line is the marker the approval gate reads, naming exactly the milestones and revs that accepting the plan approves. `milestones` limits the rendered text to those milestone ids.",
+            access: AccessMode::Advisor,
+            annotations: READ_ONLY,
+            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "plan_id": { "type": "integer" }, "render": { "type": "boolean" }, "milestones": { "type": "array", "items": { "type": "integer" } } }, "required": ["path", "plan_id"] }),
+            handler: tool_get_plan,
+        },
+        ToolSpec {
+            name: "create_plan",
+            description: "Stores a new plan with its milestones and phases in one step (ADR 0060). Each phase has a contract: goal, decided, items, done_when [{item, proof}], owned_paths, forbidden_paths, depends_on, exposes, memory_ids, and risk (low, medium or high). A contract with no owned_paths, no done_when, no risk, a path that is absolute, outside the repo or in .context/ or .claude/, a path both owned and forbidden, or a memory id not in this repo is refused, and then nothing is written. Every milestone starts unapproved: only accepting the rendered plan through ExitPlanMode in a gated repo approves it.",
+            access: AccessMode::Full,
+            annotations: ToolAnnotations { read_only_hint: false, destructive_hint: false, idempotent_hint: false, open_world_hint: false },
+            input_schema: || {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "title": { "type": "string" },
+                        "goal": { "type": "string" },
+                        "decided": { "type": "array", "items": { "type": "string" } },
+                        "session_id": { "type": "string" },
+                        "milestones": { "type": "array", "items": { "type": "object", "properties": { "title": { "type": "string" }, "goal": { "type": "string" }, "phases": { "type": "array", "items": { "type": "object", "properties": { "title": { "type": "string" }, "contract": { "type": "object" } }, "required": ["title", "contract"] } } }, "required": ["title"] } },
+                    },
+                    "required": ["path", "title"],
+                })
+            },
+            handler: tool_create_plan,
+        },
+        ToolSpec {
+            name: "update_plan",
+            description: "Edits a stored plan: its title, goal or decided items (which unapproves every milestone), one milestone (`milestone`: {id, title, goal}; no id adds one at the end; an edit unapproves that milestone), and links decision notes (`link_decisions`: node ids).",
+            access: AccessMode::Full,
+            annotations: WRITE_IDEMPOTENT,
+            input_schema: || {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "plan_id": { "type": "integer" },
+                        "title": { "type": "string" },
+                        "goal": { "type": "string" },
+                        "decided": { "type": "array", "items": { "type": "string" } },
+                        "milestone": { "type": "object", "properties": { "id": { "type": "integer" }, "title": { "type": "string" }, "goal": { "type": "string" } }, "required": ["title"] },
+                        "link_decisions": { "type": "array", "items": { "type": "integer" } },
+                    },
+                    "required": ["path", "plan_id"],
+                })
+            },
+            handler: tool_update_plan,
+        },
+        ToolSpec {
+            name: "set_phase",
+            description: "Adds a phase at the end of a milestone, or edits a phase's title and contract (with phase_id). Either unapproves the milestone. The contract is validated as in create_plan. Refused while the phase is running or in review.",
+            access: AccessMode::Full,
+            annotations: WRITE_IDEMPOTENT,
+            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "milestone_id": { "type": "integer" }, "phase_id": { "type": "integer" }, "title": { "type": "string" }, "contract": { "type": "object" } }, "required": ["path", "milestone_id", "title", "contract"] }),
+            handler: tool_set_phase,
+        },
+        ToolSpec {
+            name: "set_phase_status",
+            description: "Moves a phase: pending → running, running → in_review or failed, in_review → done, failed or running (sent back), failed → running. Every other move is refused. A move to running needs the milestone approved at its current rev. `result` stores the phase's report (Markdown).",
+            access: AccessMode::Full,
+            annotations: WRITE_IDEMPOTENT,
+            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "phase_id": { "type": "integer" }, "status": { "type": "string", "enum": ["running", "in_review", "done", "failed"] }, "result": { "type": "string" } }, "required": ["path", "phase_id", "status"] }),
+            handler: tool_set_phase_status,
+        },
+        ToolSpec {
             name: "init_agents_md",
             description: "Writes (or refreshes) AGENTS.md for this repo with a resolved NOTES_PATH, and ensures .gitignore excludes generated scan output. Lets an agent bootstrap the write-back protocol for itself over MCP, without needing shell access to the CLI's `install` command.",
             access: AccessMode::Full,
@@ -1576,6 +1651,57 @@ fn tool_update_task_status(args: &Value) -> anyhow::Result<String> {
     Ok(format!("Task {task_id} moved to {status_str}"))
 }
 
+fn tool_list_plans(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = repo_context(args)?;
+    let plans = store.plans(&repo, None)?;
+    if plans.is_empty() {
+        return Ok("No plans stored.".to_string());
+    }
+    Ok(plans
+        .iter()
+        .map(|p| {
+            let milestones = p.milestones.iter().map(|m| format!("m{} rev {} {}", m.id, m.rev, if m.approved() { "approved" } else { "not approved" })).collect::<Vec<_>>().join(", ");
+            format!("- plan {}: {} ({milestones})", p.id, p.title)
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+fn tool_get_plan(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = repo_context(args)?;
+    let plan_id = args.get("plan_id").and_then(Value::as_i64).ok_or_else(|| anyhow::anyhow!("missing required 'plan_id'"))?;
+    let plan = crate::plans::get(store.as_ref(), &repo, plan_id)?;
+    if args.get("render").and_then(Value::as_bool).unwrap_or(false) {
+        let ids: Option<Vec<i64>> = args.get("milestones").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_i64).collect());
+        return Ok(crate::plans::render(&plan, ids.as_deref()));
+    }
+    Ok(serde_json::to_string_pretty(&crate::plans::to_json(&plan))?)
+}
+
+fn tool_create_plan(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = repo_context(args)?;
+    let plan = crate::plans::create(store.as_ref(), &repo, args)?;
+    Ok(format!("Created plan {} ({} milestones, all unapproved).\n{}", plan.id, plan.milestones.len(), serde_json::to_string_pretty(&crate::plans::to_json(&plan))?))
+}
+
+fn tool_update_plan(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = repo_context(args)?;
+    let plan = crate::plans::update(store.as_ref(), &repo, args)?;
+    Ok(serde_json::to_string_pretty(&crate::plans::to_json(&plan))?)
+}
+
+fn tool_set_phase(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = repo_context(args)?;
+    let phase_id = crate::plans::set_phase(store.as_ref(), &repo, args)?;
+    Ok(format!("Phase {phase_id} written; its milestone is unapproved until the plan is approved again."))
+}
+
+fn tool_set_phase_status(args: &Value) -> anyhow::Result<String> {
+    let (store, repo) = repo_context(args)?;
+    let (_, rev) = crate::plans::set_status(store.as_ref(), &repo, args)?;
+    Ok(format!("Phase {} is now {} (milestone rev {rev}).", args.get("phase_id").and_then(Value::as_i64).unwrap_or_default(), get_str(args, "status").unwrap_or_default()))
+}
+
 fn tool_get_task_activity(args: &Value) -> anyhow::Result<String> {
     let (store, repo) = repo_context(args)?;
     let task_id = args.get("task_id").and_then(|v| v.as_i64()).ok_or_else(|| anyhow::anyhow!("missing required 'task_id'"))?;
@@ -2209,8 +2335,8 @@ mod tests {
         }
         absent.sort_unstable();
         optional.sort_unstable();
-        assert_eq!(absent, ["generate_docs", "init_agents_md", "record_snippet_check", "record_snippet_install", "relink_apply", "set_memory_class", "set_memory_scope", "set_repo_lifecycle", "update_task_status"]);
-        assert_eq!(optional, ["add_note", "create_task", "explain_symbol", "ingest_notes", "persist_blueprint_doc", "review_feedback", "save_snippet", "scan_repo"]);
+        assert_eq!(absent, ["generate_docs", "init_agents_md", "record_snippet_check", "record_snippet_install", "relink_apply", "set_memory_class", "set_memory_scope", "set_phase", "set_phase_status", "set_repo_lifecycle", "update_plan", "update_task_status"]);
+        assert_eq!(optional, ["add_note", "create_plan", "create_task", "explain_symbol", "ingest_notes", "persist_blueprint_doc", "review_feedback", "save_snippet", "scan_repo"]);
     }
 
     /// Module 6's actual payoff: two separate MCP calls (simulating two
