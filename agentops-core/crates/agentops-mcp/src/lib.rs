@@ -16,7 +16,7 @@ pub mod lifecycle;
 /// remote hook; at session start the server warns a CLI that is behind
 /// (`hooks::with_protocol_warning`), since a stale CLI otherwise filters
 /// new cues out before the server sees them (gotchas 235644, 331536).
-pub const CLI_PROTOCOL: u32 = 8; // 2: Bash PreToolUse forwards command cues; 3: the `agent` field (H3); 4: session start presents a handoff receipt (H4); 5: an MCP self-handoff leaves its receipt, and cancel reads the state reply (H4 round 2); 6: `snippet install` records the install (H8e); 7: Bash checks pass the hook filter, and a stop carries the repo root for the verify gate (H8c); 8: the approval gate enforces in hook-capture, and ExitPlanMode carries gate_enabled (ADR 0059)
+pub const CLI_PROTOCOL: u32 = 9; // 2: Bash PreToolUse forwards command cues; 3: the `agent` field (H3); 4: session start presents a handoff receipt (H4); 5: an MCP self-handoff leaves its receipt, and cancel reads the state reply (H4 round 2); 6: `snippet install` records the install (H8e); 7: Bash checks pass the hook filter, and a stop carries the repo root for the verify gate (H8c); 8: the approval gate enforces in hook-capture, and ExitPlanMode carries gate_enabled (ADR 0059); 9: accepting a rendered plan sends its text to /plans/{id}/approve, which requires it (ADR 0060)
 pub mod plans;
 pub mod proposals;
 pub mod provenance;

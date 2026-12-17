@@ -1796,12 +1796,14 @@ paths:
   /repos/{id}/plans/{plan_id}:
     get:
       tags: [Repositories]
-      summary: One plan, whole
+      summary: One plan, whole, or its rendering
+      description: "With `render=true`, returns `{text}`: the Markdown an overseer presents through ExitPlanMode, as `get_plan render`."
       security: [{ sessionOrApiKey: [] }]
       parameters:
         - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
         - { name: plan_id, in: path, required: true, schema: { type: integer } }
         - { name: tenant, in: query, schema: { type: string } }
+        - { name: render, in: query, schema: { type: boolean } }
       responses:
         "200": { description: The plan, content: { application/json: { schema: { $ref: "#/components/schemas/Plan" } } } }
         "404": { description: "No such plan in this repo" }
@@ -1914,15 +1916,17 @@ paths:
           application/json:
             schema:
               type: object
-              required: [milestones]
+              required: [milestones, presented]
               properties:
                 session_id: { type: string, description: The Claude Code session that accepted the plan }
                 milestones: { type: array, items: { type: object, required: [id, rev], properties: { id: { type: integer }, rev: { type: integer } } } }
+                presented: { type: string, description: "The accepted plan text. It must contain the plan's current rendering of these milestones (whitespace aside)." }
       responses:
         "200": { description: Approved, content: { application/json: { schema: { type: object, properties: { plan_id: { type: integer }, approved: { type: array, items: { type: object, properties: { id: { type: integer }, rev: { type: integer } } } }, approved_by: { type: string } } } } } }
         "403": { description: "The caller lacks plans.approve" }
         "404": { description: "No such plan" }
-        "409": { description: "A milestone changed since the plan was presented; nothing approved" }
+        "409": { description: "The text doesn't contain the current rendering, or a milestone changed since; nothing approved" }
+        "422": { description: "presented missing or the body malformed" }
 
   /activity:
     get:

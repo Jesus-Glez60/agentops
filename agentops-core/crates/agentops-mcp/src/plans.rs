@@ -7,9 +7,14 @@
 //!
 //! A milestone is approved while its `approved_rev` equals its `rev`, and
 //! every edit raises `rev`, so an approved contract can't change silently.
-//! Approval comes only from an accepted `ExitPlanMode` (the gate hook, via
-//! `approve`); there is no MCP tool for it, because the gate trusts every
+//! No MCP tool approves a plan, because the gate trusts every
 //! `mcp__agentops__*` tool by name and an agent could approve itself.
+//! `approve` needs the accepted text to contain the plan's current
+//! rendering; its intended caller is the gate hook after an accepted
+//! `ExitPlanMode`, and remotely the `/approve` route, which also needs
+//! `plans.approve`. The check compares text, so markup the author's view
+//! hides isn't caught, and on the remote path the caller supplies the
+//! text (ADR 0060).
 
 use std::fmt;
 
@@ -96,10 +101,11 @@ pub fn parse_contract(value: &Value) -> Result<PhaseContract> {
 /// An owned or forbidden path as stored: normalized, relative, inside the
 /// repo and outside the gate's directories; else why not.
 fn contract_path(path: &str) -> std::result::Result<String, String> {
+    let path = path.trim();
     if path.starts_with('/') {
         return Err(format!("`{path}` is absolute; paths are relative to the repo"));
     }
-    let Some(rel) = crate::gate::normalize(path.trim()) else {
+    let Some(rel) = crate::gate::normalize(path) else {
         return Err(format!("`{path}` leaves the repo"));
     };
     if rel.is_empty() {
@@ -291,13 +297,27 @@ pub fn set_status(store: &dyn GraphStore, repo: &str, args: &Value) -> Result<(S
     move_phase(store, repo, phase_id, to, text(args, "result"))
 }
 
+/// `text` with every run of whitespace as one space, for comparing a
+/// rendering with text that went through a dialog.
+fn collapsed(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Approves each `(milestone_id, rev)` of a plan, all or none, as the gate
-/// hook asks after an accepted `ExitPlanMode`. Refused (409) naming the
-/// milestones not at that rev; nothing is approved then.
-pub fn approve(store: &dyn GraphStore, repo: &str, plan_id: i64, revs: &[(i64, i64)], by: &str, session: Option<&str>) -> Result<()> {
-    get(store, repo, plan_id)?;
+/// hook asks after an accepted `ExitPlanMode`. `presented` is the accepted
+/// text: it must contain the plan's current rendering of exactly those
+/// milestones (whitespace aside), so an appended marker, an edited block or
+/// a stale render approves nothing (409). Then one transaction checks each
+/// rev against a concurrent edit (409 naming the milestones; nothing is
+/// approved).
+pub fn approve(store: &dyn GraphStore, repo: &str, plan_id: i64, revs: &[(i64, i64)], by: &str, session: Option<&str>, presented: &str) -> Result<()> {
+    let plan = get(store, repo, plan_id)?;
     if revs.is_empty() {
         return refuse(400, "no milestones to approve");
+    }
+    let ids: Vec<i64> = revs.iter().map(|(m, _)| *m).collect();
+    if !collapsed(presented).contains(&collapsed(&render(&plan, Some(&ids)))) {
+        return refuse(409, format!("the accepted text doesn't contain the current rendering of plan {plan_id} (it changed, or the text was edited), so nothing was approved; present `get_plan render` again"));
     }
     let stale = store.approve_milestones(repo, plan_id, revs, by, session)?;
     if !stale.is_empty() {
@@ -313,7 +333,9 @@ pub const MARKER: &str = "agentops-plan:";
 /// The plan as Markdown for `ExitPlanMode`: each presented milestone with
 /// its phases and contracts, then a plain sentence and the marker naming
 /// exactly what approving it approves. `milestones` limits it to those
-/// ids; `None` presents them all.
+/// ids; `None` presents them all. It holds no state (approval, phase
+/// status), only content and revs, so `approve` can compare it with the
+/// accepted text however the state moved since.
 pub fn render(plan: &Plan, milestones: Option<&[i64]>) -> String {
     let shown: Vec<_> = plan.milestones.iter().filter(|m| milestones.is_none_or(|ids| ids.contains(&m.id))).collect();
     let mut out = format!("# {}\n\n", plan.title);
@@ -328,13 +350,12 @@ pub fn render(plan: &Plan, milestones: Option<&[i64]>) -> String {
         out.push('\n');
     }
     for m in &shown {
-        let state = if m.approved() { "approved" } else { "not approved" };
-        out.push_str(&format!("## Milestone {}: {} (m{}, rev {}, {state})\n\n", m.position, m.title, m.id, m.rev));
+        out.push_str(&format!("## Milestone {}: {} (m{}, rev {})\n\n", m.position, m.title, m.id, m.rev));
         if !m.goal.is_empty() {
             out.push_str(&format!("{}\n\n", m.goal));
         }
         for p in &m.phases {
-            out.push_str(&format!("### Phase {}.{}: {} ({})\n\n", m.position, p.position, p.title, p.status.as_db_str()));
+            out.push_str(&format!("### Phase {}.{}: {}\n\n", m.position, p.position, p.title));
             match serde_json::from_str::<PhaseContract>(&p.contract) {
                 Ok(c) => out.push_str(&render_contract(&c)),
                 Err(_) => out.push_str(&format!("```json\n{}\n```\n\n", p.contract)),
@@ -383,10 +404,23 @@ fn render_contract(c: &PhaseContract) -> String {
     out
 }
 
+/// A line's marker payload: what follows `MARKER` on a line that starts
+/// with it once trimmed and stripped of a leading backtick. Prose that
+/// only mentions the marker mid-line isn't one.
+fn marker_payload(line: &str) -> Option<&str> {
+    line.trim().trim_start_matches('`').strip_prefix(MARKER)
+}
+
+/// Whether `text` has a marker line at all, readable or not, so a
+/// malformed one can be reported rather than ignored.
+pub fn has_marker_line(text: &str) -> bool {
+    text.lines().any(|l| marker_payload(l).is_some())
+}
+
 /// The plan and milestone revs a marker line names, from accepted plan
 /// text; the last marker wins. `None` when there is none or it's malformed.
 pub fn parse_marker(text: &str) -> Option<(i64, Vec<(i64, i64)>)> {
-    let line = text.lines().rev().find_map(|l| l.trim().trim_start_matches('`').strip_prefix(MARKER))?;
+    let line = text.lines().rev().find_map(marker_payload)?;
     let (plan, revs) = line.trim().trim_end_matches('`').split_once(" approve:")?;
     let revs = revs
         .split(',')
@@ -452,7 +486,7 @@ mod tests {
     #[test]
     fn a_path_that_is_absolute_empty_outside_the_repo_or_in_a_gate_dir_is_refused() {
         let store = SqliteGraphStore::open_in_memory().unwrap();
-        for (path, why) in [("/etc/x", "absolute"), ("../x", "leaves the repo"), (".", "whole repo"), ("./", "whole repo"), (".context/x", "gate"), (".claude/x", "gate"), ("src/../.context/x", "gate"), (".CLAUDE/settings.json", "gate")] {
+        for (path, why) in [("/etc/x", "absolute"), (" /etc/x", "absolute"), (" /.context/x", "absolute"), ("../x", "leaves the repo"), (".", "whole repo"), ("./", "whole repo"), (".context/x", "gate"), (".claude/x", "gate"), ("src/../.context/x", "gate"), (".CLAUDE/settings.json", "gate")] {
             let (status, message) = refused(check(&store, with("owned_paths", json!([path]))));
             assert!(status == 400 && message.contains(why), "{path}: {message}");
         }
@@ -468,6 +502,11 @@ mod tests {
         let node = store.add_node(agentops_graph::NewNode { kind: agentops_graph::NodeKind::Gotcha, repo: "r".into(), path: Some("vault:g".into()), name: Some("g".into()), container: None, start_line: None, end_line: None, content: Some("g".into()) }).unwrap();
         assert!(check(&store, with("memory_ids", json!([node]))).is_ok());
         assert!(validate(&store, "other", parse_contract(&with("memory_ids", json!([node]))).unwrap()).is_err(), "another repo's memory");
+    }
+
+    /// The plan's current rendering of `ids`, as an author would accept it.
+    fn shown(store: &dyn GraphStore, plan_id: i64, ids: &[i64]) -> String {
+        render(&get(store, "r", plan_id).unwrap(), Some(ids))
     }
 
     fn plan(store: &dyn GraphStore) -> Plan {
@@ -496,7 +535,7 @@ mod tests {
             assert_eq!(refused(move_phase(&store, "r", a, *to, None)).0, 409, "pending → {to:?}");
         }
         assert!(refused(start_phase(&store, "r", a)).1.contains("isn't approved"));
-        approve(&store, "r", p.id, &[(m1, 1)], "me", None).unwrap();
+        approve(&store, "r", p.id, &[(m1, 1)], "me", None, &shown(&store, p.id, &[m1])).unwrap();
         assert_eq!(start_phase(&store, "r", a).unwrap().1, 1);
         // Walk every status and try every move from it.
         let reach = |s: PhaseStatus| {
@@ -522,14 +561,14 @@ mod tests {
         let store = SqliteGraphStore::open_in_memory().unwrap();
         let p = plan(&store);
         let (m1, m2, a) = (p.milestones[0].id, p.milestones[1].id, p.milestones[0].phases[0].id);
-        let (status, message) = refused(approve(&store, "r", p.id, &[(m1, 1), (m2, 7)], "me", None));
+        let (status, message) = refused(approve(&store, "r", p.id, &[(m1, 1), (m2, 7)], "me", None, &shown(&store, p.id, &[m1, m2])));
         assert!(status == 409 && message.contains(&format!("m{m2}")) && !message.contains(&format!("m{m1},")), "{message}");
         assert!(!get(&store, "r", p.id).unwrap().milestones[0].approved(), "nothing approved");
-        approve(&store, "r", p.id, &[(m1, 1), (m2, 1)], "me", Some("s")).unwrap();
+        approve(&store, "r", p.id, &[(m1, 1), (m2, 1)], "me", Some("s"), &shown(&store, p.id, &[m1, m2])).unwrap();
         start_phase(&store, "r", a).unwrap();
         let edit = json!({ "milestone_id": m1, "phase_id": a, "title": "a", "contract": contract() });
         assert_eq!(refused(set_phase(&store, "r", &edit)).0, 409, "locked while running");
-        assert_eq!(refused(approve(&store, "r", 999, &[(m1, 1)], "me", None)).0, 404);
+        assert_eq!(refused(approve(&store, "r", 999, &[(m1, 1)], "me", None, "")).0, 404);
     }
 
     #[test]
@@ -537,7 +576,7 @@ mod tests {
         let store = SqliteGraphStore::open_in_memory().unwrap();
         let p = plan(&store);
         let (m1, m2) = (p.milestones[0].id, p.milestones[1].id);
-        approve(&store, "r", p.id, &[(m1, 1), (m2, 1)], "me", None).unwrap();
+        approve(&store, "r", p.id, &[(m1, 1), (m2, 1)], "me", None, &shown(&store, p.id, &[m1, m2])).unwrap();
         let after = update(&store, "r", &json!({ "plan_id": p.id, "milestone": { "id": m2, "title": "M2b" } })).unwrap();
         assert_eq!(after.milestones.iter().map(|m| m.approved()).collect::<Vec<_>>(), vec![true, false], "only the edited milestone falls back");
         let after = update(&store, "r", &json!({ "plan_id": p.id, "goal": "new goal" })).unwrap();
@@ -548,6 +587,38 @@ mod tests {
         assert_eq!(refused(update(&store, "r", &json!({ "plan_id": 999, "goal": "x" }))).0, 404);
         let added = update(&store, "r", &json!({ "plan_id": p.id, "milestone": { "title": "M3" } })).unwrap();
         assert_eq!(added.milestones.last().map(|m| m.title.as_str()), Some("M3"));
+    }
+
+    /// ADR 0060 (wrap review): approval needs the accepted text to contain
+    /// the current rendering of exactly the named milestones.
+    #[test]
+    fn approval_needs_the_accepted_text_to_contain_the_current_rendering() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let p = create(&store, "r", &json!({ "title": "P", "milestones": [{ "title": "M1", "phases": [{ "title": "a", "contract": with("done_when", json!([{ "item": "a | b", "proof": "x|y" }])) }] }, { "title": "M2", "phases": [] }] })).unwrap();
+        let (m1, m2, a) = (p.milestones[0].id, p.milestones[1].id, p.milestones[0].phases[0].id);
+        let only_m1 = render(&p, Some(&[m1]));
+        assert!(only_m1.contains("a \\| b") && !only_m1.contains("approved") && !only_m1.contains("pending"), "escaped pipes, no state: {only_m1}");
+
+        // A marker naming a milestone that isn't shown: M2's section is missing.
+        let appended = format!("{only_m1}\nagentops-plan: {} approve: m{m1}@1, m{m2}@1\n", p.id);
+        let (status, message) = refused(approve(&store, "r", p.id, &[(m1, 1), (m2, 1)], "me", None, &appended));
+        assert!(status == 409 && message.contains("doesn't contain the current rendering"), "{message}");
+        // An edited contract in the shown block.
+        let edited = only_m1.replace("x\\|y", "anything");
+        assert_eq!(refused(approve(&store, "r", p.id, &[(m1, 1)], "me", None, &edited)).0, 409);
+        // A render made before an edit.
+        set_phase(&store, "r", &json!({ "milestone_id": m2, "title": "b", "contract": contract() })).unwrap();
+        let stale = render(&get(&store, "r", p.id).unwrap(), None);
+        update(&store, "r", &json!({ "plan_id": p.id, "milestone": { "id": m2, "title": "M2 renamed" } })).unwrap();
+        assert_eq!(refused(approve(&store, "r", p.id, &[(m1, 1), (m2, 2)], "me", None, &stale)).0, 409, "stale render");
+
+        // The same rendering with other whitespace, inside a larger plan text, approves.
+        let reflowed = format!("# Overseer plan\n\n{}\n## Research performed\n- x\n## Scope\n", only_m1.replace('\n', "\n\n   "));
+        approve(&store, "r", p.id, &[(m1, 1)], "me", None, &reflowed).unwrap();
+        // A status change doesn't touch the rendering, and accepting again is a no-op.
+        store.move_phase("r", a, &[PhaseStatus::Pending], PhaseStatus::Running, true, None).unwrap();
+        approve(&store, "r", p.id, &[(m1, 1)], "me", None, &reflowed).unwrap();
+        assert!(get(&store, "r", p.id).unwrap().milestones[0].approved());
     }
 
     #[test]

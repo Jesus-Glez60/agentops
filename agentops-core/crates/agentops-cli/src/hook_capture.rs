@@ -472,9 +472,11 @@ fn capture_approval(payload: &Value, agent: &str) -> Option<String> {
         let marker = approved_plan_text(payload).as_deref().and_then(agentops_mcp::plans::parse_marker);
         return marker.and_then(|(plan_id, _)| say(format!("the gate is off, so plan {plan_id} was not approved; turn it on and present the plan again.")));
     }
+    // A stored plan this acceptance names, for the early returns' message.
+    let not_approved = approved_plan_text(payload).as_deref().and_then(agentops_mcp::plans::parse_marker).map(|(plan_id, _)| format!("; plan {plan_id} was not approved")).unwrap_or_default();
     let session = payload.get("session_id").and_then(Value::as_str).unwrap_or("");
     if !gate_cmd::valid_session(session) {
-        return say("the plan was accepted, but the hook carried no valid session id, so edits stay blocked.".into());
+        return say(format!("the plan was accepted, but the hook carried no valid session id, so edits stay blocked{not_approved}."));
     }
     let Some(text) = approved_plan_text(payload) else {
         return say("the approval was seen, but it carried no plan text, so edits stay blocked.".into());
@@ -483,7 +485,7 @@ fn capture_approval(payload: &Value, agent: &str) -> Option<String> {
     let mode = payload.get("permission_mode").and_then(Value::as_str).map(String::from);
     let approved = gate_cmd::ApprovedPlan { plan: text.clone(), scope: scope.clone().unwrap_or_default(), approved_at: crate::recall_eval::unix_secs(), permission_mode: mode.clone() };
     if let Err(e) = gate_cmd::write_plan(&root, session, &approved) {
-        return say(format!("the plan was accepted but couldn't be saved ({e:#}), so edits stay blocked."));
+        return say(format!("the plan was accepted but couldn't be saved ({e:#}), so edits stay blocked{not_approved}."));
     }
     let mut notes = Vec::new();
     match &scope {
@@ -501,47 +503,62 @@ fn capture_approval(payload: &Value, agent: &str) -> Option<String> {
             None
         }
     };
-    if let Some((plan_id, revs)) = agentops_mcp::plans::parse_marker(&text) {
-        let named = revs.iter().map(|(m, rev)| format!("m{m} (rev {rev})")).collect::<Vec<_>>().join(", ");
-        match approve_stored_plan(&root, session, plan_id, &revs, note) {
-            Ok(()) => notes.push(format!("approved milestones {named} of plan {plan_id}")),
-            Err(e) => notes.push(format!("plan {plan_id} was NOT approved ({e:#}); its milestones {named} stay unapproved, so no phase can start. Present `get_plan render` again to retry")),
+    match agentops_mcp::plans::parse_marker(&text) {
+        Some((plan_id, revs)) => {
+            let named = revs.iter().map(|(m, rev)| format!("m{m} (rev {rev})")).collect::<Vec<_>>().join(", ");
+            match approve_stored_plan(&root, session, plan_id, &revs, note, &text) {
+                StoredApproval::Approved { unlinked: None } => notes.push(format!("approved milestones {named} of plan {plan_id}")),
+                StoredApproval::Approved { unlinked: Some(e) } => notes.push(format!("approved milestones {named} of plan {plan_id}; but the approval note wasn't linked ({e})")),
+                StoredApproval::Refused(e) => notes.push(format!("plan {plan_id} was NOT approved: {e}; its milestones {named} stay unapproved, so no phase can start. Present `get_plan render` again to retry")),
+                StoredApproval::Unknown(e) => notes.push(format!("approval of plan {plan_id} is unknown ({e}); check `get_plan` before presenting it again")),
+            }
         }
+        None if agentops_mcp::plans::has_marker_line(&text) => notes.push("a plan marker was found but couldn't be read, so nothing was approved".to_string()),
+        None => {}
     }
     (!notes.is_empty()).then(|| format!("AgentOps approval gate: {}.", notes.join("; ")))
 }
 
+/// What became of a stored plan's approval: approved (with a note-link
+/// failure, if any), refused for a reason the server or store gave, or
+/// unknown because the request failed in a way that may have committed.
+#[derive(Debug)]
+enum StoredApproval {
+    Approved { unlinked: Option<String> },
+    Refused(String),
+    Unknown(String),
+}
+
 /// Approves a stored plan's milestones at the revs an accepted plan's
-/// marker named (ADR 0060), then links the approval note to the plan: on
-/// the server through `/approve` for a remote repo, else in the local
-/// store. All or none; a refusal says why.
-fn approve_stored_plan(root: &Path, session: &str, plan_id: i64, revs: &[(i64, i64)], note: Option<i64>) -> Result<()> {
+/// marker named, with the accepted text (ADR 0060), then links the
+/// approval note to the plan: on the server through `/approve` and the
+/// plan's PATCH for a remote repo, else in the local store. All or none.
+/// Only a refusal the store or server gave is "refused": a 5xx, a timeout
+/// or an unreadable reply may have committed, so it is "unknown".
+fn approve_stored_plan(root: &Path, session: &str, plan_id: i64, revs: &[(i64, i64)], note: Option<i64>, presented: &str) -> StoredApproval {
     let Some(marker) = read_remote_marker(root) else {
-        let store = agentops_mcp::open_store(root)?;
+        let store = match agentops_mcp::open_store(root) {
+            Ok(store) => store,
+            Err(e) => return StoredApproval::Refused(format!("{e:#}")),
+        };
         let repo = agentops_mcp::repo_name(root);
-        agentops_mcp::plans::approve(store.as_ref(), &repo, plan_id, revs, &gate_cmd::actor(), Some(session))?;
-        if let Some(note) = note {
-            store.link_plan(&repo, plan_id, note, "decision")?;
+        if let Err(e) = agentops_mcp::plans::approve(store.as_ref(), &repo, plan_id, revs, &gate_cmd::actor(), Some(session), presented) {
+            return if e.downcast_ref::<agentops_mcp::plans::Refused>().is_some() { StoredApproval::Refused(format!("{e:#}")) } else { StoredApproval::Unknown(format!("{e:#}")) };
         }
-        return Ok(());
-    };
-    let base = format!("{}/repos/{}/plans/{plan_id}", marker.server_url.trim_end_matches('/'), marker.connection_id);
-    let send = |method: &str, url: &str, body: Value| {
-        let agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(REMOTE_HOOK_TIMEOUT)).build().new_agent();
-        let request = if method == "PATCH" { agent.patch(url) } else { agent.post(url) };
-        request.header("Authorization", &format!("Bearer {}", marker.api_key)).send_json(&body).with_context(|| format!("calling {method} {url}"))
+        // The approval committed; a failed link is its own note.
+        let unlinked = note.and_then(|note| store.link_plan(&repo, plan_id, note, "decision").err()).map(|e| format!("{e:#}"));
+        return StoredApproval::Approved { unlinked };
     };
     let milestones: Vec<Value> = revs.iter().map(|(id, rev)| serde_json::json!({ "id": id, "rev": rev })).collect();
-    let mut response = send("POST", &format!("{base}/approve"), serde_json::json!({ "session_id": session, "milestones": milestones }))?;
-    if !response.status().is_success() {
-        let reply: Value = response.body_mut().read_json().unwrap_or_default();
-        anyhow::bail!("{}: {}", response.status(), reply["error"].as_str().unwrap_or("no reason given"));
+    let body = serde_json::json!({ "session_id": session, "milestones": milestones, "presented": presented });
+    if let Err(e) = crate::recall_eval::remote_request(&marker, "POST", &format!("plans/{plan_id}/approve"), Some(&body), REMOTE_HOOK_TIMEOUT) {
+        return match e.downcast_ref::<crate::recall_eval::RemoteStatus>() {
+            Some(rs) if (400..500).contains(&rs.status) && rs.error.is_some() => StoredApproval::Refused(rs.error.clone().unwrap_or_default()),
+            _ => StoredApproval::Unknown(format!("{e:#}")),
+        };
     }
-    if let Some(note) = note {
-        // The approval stands even if the link fails; the note names it.
-        let _ = send("PATCH", &base, serde_json::json!({ "link_decisions": [note] }));
-    }
-    Ok(())
+    let unlinked = note.and_then(|note| crate::recall_eval::remote_request(&marker, "PATCH", &format!("plans/{plan_id}"), Some(&serde_json::json!({ "link_decisions": [note] })), REMOTE_HOOK_TIMEOUT).err()).map(|e| format!("{e:#}"));
+    StoredApproval::Approved { unlinked }
 }
 
 /// The accepted plan's text: `tool_response.plan` on Claude Code 2.1.311
@@ -891,9 +908,22 @@ mod tests {
         let store = agentops_mcp::open_store(dir.path()).unwrap();
         store.set_milestone(&agentops_mcp::repo_name(dir.path()), plan.id, Some(plan.milestones[1].id), "M2 edited", "").unwrap();
         let message = system_message(accept(dir.path(), &text));
-        assert!(message.contains(&format!("plan {} was NOT approved", plan.id)) && message.contains("changed since the plan was presented") && message.contains("get_plan render"), "{message}");
+        assert!(message.contains(&format!("plan {} was NOT approved", plan.id)) && message.contains("doesn't contain the current rendering") && message.contains("get_plan render"), "{message}");
         assert!(reread(dir.path(), plan.id).milestones.iter().all(|m| !m.approved()), "all or none");
         assert!(gate_cmd::read_plan(dir.path(), "sess-1").unwrap().is_some(), "the session's gate approval is separate");
+    }
+
+    /// The wrap review's case: the accepted text shows M1, and a marker
+    /// appended after it also names M2, which the author never saw.
+    #[test]
+    fn a_marker_naming_a_milestone_the_text_doesnt_show_approves_nothing() {
+        let dir = gated_repo(true);
+        let plan = stored_plan(dir.path());
+        let (m1, m2) = (plan.milestones[0].id, plan.milestones[1].id);
+        let text = format!("{}agentops-plan: {} approve: m{m1}@1, m{m2}@1\n", presented(&plan, Some(&[m1])), plan.id);
+        let message = system_message(accept(dir.path(), &text));
+        assert!(message.contains(&format!("plan {} was NOT approved", plan.id)) && message.contains("doesn't contain the current rendering"), "{message}");
+        assert!(reread(dir.path(), plan.id).milestones.iter().all(|m| !m.approved()));
     }
 
     #[test]
@@ -983,25 +1013,59 @@ mod tests {
         assert!(message.contains("approved milestones m4 (rev 2) of plan 12"), "{message}");
         let seen: Vec<(String, String)> = requests.try_iter().collect();
         let approve = seen.iter().find(|(r, _)| r.starts_with("POST /repos/conn-1/plans/12/approve ")).unwrap_or_else(|| panic!("{seen:?}"));
-        assert_eq!(serde_json::from_str::<Value>(&approve.1).unwrap(), json!({ "session_id": "sess-1", "milestones": [{ "id": 4, "rev": 2 }] }));
+        assert_eq!(serde_json::from_str::<Value>(&approve.1).unwrap(), json!({ "session_id": "sess-1", "milestones": [{ "id": 4, "rev": 2 }], "presented": REMOTE_PLAN }));
         let link = seen.iter().find(|(r, _)| r.starts_with("PATCH /repos/conn-1/plans/12 ")).unwrap_or_else(|| panic!("{seen:?}"));
         assert_eq!(serde_json::from_str::<Value>(&link.1).unwrap(), json!({ "link_decisions": [77] }), "the approval note's id");
     }
 
     #[test]
     fn a_remote_refusal_or_an_unreachable_server_approves_nothing_and_says_so_in_time() {
+        // A 4xx with the server's reason is a refusal.
         let (url, _requests) = scripted_server(|_| (409, json!({ "error": "plan 12: m4 changed since the plan was presented" })));
         let message = system_message(accept(remote_gated_repo(&url).path(), REMOTE_PLAN));
-        assert!(message.contains("plan 12 was NOT approved") && message.contains("409") && message.contains("m4 changed"), "{message}");
+        assert!(message.contains("plan 12 was NOT approved: plan 12: m4 changed"), "{message}");
 
+        // A closed port, a 5xx and a server that never answers may or may
+        // not have committed: unknown, within the hook timeouts.
         let refused = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             format!("http://{}", l.local_addr().unwrap())
         };
-        let started = std::time::Instant::now();
-        let message = system_message(accept(remote_gated_repo(&refused).path(), REMOTE_PLAN));
-        assert!(message.contains("plan 12 was NOT approved") && message.contains("calling POST"), "{message}");
-        assert!(started.elapsed() < REMOTE_HOOK_TIMEOUT * 4, "bounded by the hook timeout: {:?}", started.elapsed());
+        let (failing, _requests) = scripted_server(|_| (500, json!({ "error": "database is down" })));
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_url = format!("http://{}", silent.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let held: Vec<_> = silent.incoming().take(4).collect();
+            std::thread::sleep(Duration::from_secs(30));
+            drop(held);
+        });
+        for url in [refused, failing, silent_url] {
+            let started = std::time::Instant::now();
+            let message = system_message(accept(remote_gated_repo(&url).path(), REMOTE_PLAN));
+            assert!(message.contains("approval of plan 12 is unknown") && message.contains("check `get_plan`") && !message.contains("NOT approved"), "{url}: {message}");
+            assert!(started.elapsed() < REMOTE_HOOK_TIMEOUT * 2 + Duration::from_secs(6), "{url}: bounded by the hook timeouts: {:?}", started.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_failed_remote_link_is_reported_while_the_approval_stands() {
+        let (url, requests) = scripted_server(|request| if request.starts_with("PATCH") { (500, json!({ "error": "link failed" })) } else { (200, json!({ "plan_id": 12 })) });
+        let message = system_message(accept(remote_gated_repo(&url).path(), REMOTE_PLAN));
+        assert!(message.contains("approved milestones m4 (rev 2) of plan 12; but the approval note wasn't linked") && message.contains("link failed"), "{message}");
+        assert!(requests.try_iter().any(|(r, _)| r.starts_with("PATCH /repos/conn-1/plans/12 ")));
+    }
+
+    #[test]
+    fn a_malformed_marker_and_an_early_return_say_the_plan_was_not_approved() {
+        let dir = gated_repo(true);
+        let message = system_message(accept(dir.path(), "# P\n## Scope\n\nagentops-plan: 12 approve: m4\n"));
+        assert!(message.contains("a plan marker was found but couldn't be read, so nothing was approved"), "{message}");
+        let mentioned = system_message(accept(dir.path(), "# P\nThe marker looks like `agentops-plan: 12 approve: m4@2` in prose.\n## Scope\n"));
+        assert!(!mentioned.contains("marker"), "a mention mid-line isn't a marker line: {mentioned}");
+
+        let out = process("posttooluse", false, &json!({ "session_id": "a/b", "cwd": dir.path().to_string_lossy(), "tool_name": "ExitPlanMode", "tool_input": {}, "tool_response": { "plan": REMOTE_PLAN } }).to_string()).unwrap();
+        let message = system_message(out);
+        assert!(message.contains("no valid session id") && message.contains("plan 12 was not approved"), "{message}");
     }
 
     /// Gotcha 811361: with the gate on and a plan that doesn't name it, a

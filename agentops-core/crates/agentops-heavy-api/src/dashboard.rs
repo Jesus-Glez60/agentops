@@ -1335,14 +1335,28 @@ pub(crate) async fn plans_json(State(state): State<AppState>, user: Option<axum:
     with_plans(state, tenant, id, |store, repo| Ok(json!({ "plans": store.plans(repo, None)?.iter().map(agentops_mcp::plans::to_json).collect::<Vec<_>>() }))).await
 }
 
+#[derive(Deserialize)]
+pub(crate) struct PlanQuery {
+    tenant: Option<String>,
+    /// `true`: the rendering an overseer presents, as `get_plan render`.
+    #[serde(default)]
+    render: bool,
+}
+
 /// `GET /repos/{id}/plans/{plan_id}` -- one plan, whole; 404 when it isn't
-/// this repo's.
-pub(crate) async fn plan_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id)): AxumPath<(String, i64)>, Query(q): Query<TenantQuery>) -> (StatusCode, Json<Value>) {
+/// this repo's. `?render=true` gives `{text}`, the Markdown an overseer
+/// presents through `ExitPlanMode`.
+pub(crate) async fn plan_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id)): AxumPath<(String, i64)>, Query(q): Query<PlanQuery>) -> (StatusCode, Json<Value>) {
     let tenant = match tenant_and_capability(&state, &user, q.tenant.as_deref()).await {
         Ok(t) => t,
         Err(e) => return e,
     };
-    with_plans(state, tenant, id, move |store, repo| Ok(agentops_mcp::plans::to_json(&agentops_mcp::plans::get(store, repo, plan_id)?))).await
+    let render = q.render;
+    with_plans(state, tenant, id, move |store, repo| {
+        let plan = agentops_mcp::plans::get(store, repo, plan_id)?;
+        Ok(if render { json!({ "text": agentops_mcp::plans::render(&plan, None) }) } else { agentops_mcp::plans::to_json(&plan) })
+    })
+    .await
 }
 
 /// `POST /repos/{id}/plans` -- creates a plan, as the `create_plan` tool
@@ -1431,6 +1445,8 @@ pub(crate) async fn phase_status_json(State(state): State<AppState>, user: Optio
 pub(crate) struct ApproveBody {
     session_id: Option<String>,
     milestones: Vec<ApproveMilestone>,
+    /// The accepted plan text, which must contain the current rendering.
+    presented: String,
 }
 
 #[derive(Deserialize)]
@@ -1441,9 +1457,12 @@ pub(crate) struct ApproveMilestone {
 
 /// `POST /repos/{id}/plans/{plan_id}/approve` -- approves milestones at the
 /// revs the accepted plan named, all or none (`plans.approve`; ADR 0060).
-/// The approval gate's hook calls it after an accepted `ExitPlanMode`; no
-/// UI does. `approved_by` is the caller's account, never the body; the
-/// instance-wide key has none. 409 names milestones not at that rev.
+/// `presented`, the accepted text, must contain the plan's current
+/// rendering of those milestones (409 otherwise; a missing field is axum's
+/// 422). The approval gate's hook calls it after an accepted
+/// `ExitPlanMode`; no UI does. `approved_by` is the caller's account,
+/// never the body; the instance-wide key has none. 409 also names
+/// milestones not at that rev.
 pub(crate) async fn approve_plan_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id)): AxumPath<(String, i64)>, Query(q): Query<TenantQuery>, Json(body): Json<ApproveBody>) -> (StatusCode, Json<Value>) {
     let tenant = match tenant_with(&state, &user, q.tenant.as_deref(), agentops_teams::CAP_PLANS_APPROVE).await {
         Ok(t) => t,
@@ -1452,7 +1471,7 @@ pub(crate) async fn approve_plan_json(State(state): State<AppState>, user: Optio
     let by = user.as_ref().map(|axum::Extension(u)| u.email.clone()).unwrap_or_else(|| "instance API key".into());
     let revs: Vec<(i64, i64)> = body.milestones.iter().map(|m| (m.id, m.rev)).collect();
     with_plans(state, tenant, id, move |store, repo| {
-        agentops_mcp::plans::approve(store, repo, plan_id, &revs, &by, body.session_id.as_deref())?;
+        agentops_mcp::plans::approve(store, repo, plan_id, &revs, &by, body.session_id.as_deref(), &body.presented)?;
         Ok(json!({ "plan_id": plan_id, "approved": revs.iter().map(|(m, rev)| json!({ "id": m, "rev": rev })).collect::<Vec<_>>(), "approved_by": by }))
     })
     .await
@@ -2143,7 +2162,10 @@ mod tests {
             let app = app.clone();
             async move {
                 let resp = app.oneshot(req).await.unwrap();
-                (resp.status(), body_json(resp).await)
+                let status = resp.status();
+                // axum's own rejections (422) have a plain-text body.
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
             }
         };
         let contract = json!({ "goal": "g", "done_when": [{ "item": "works", "proof": "test" }], "owned_paths": ["src/a.rs"], "risk": "low" });
@@ -2174,10 +2196,16 @@ mod tests {
         assert_eq!(start().await.0, S::CONFLICT, "unapproved: no start");
         let current = call("GET", &format!("plans/{plan_id}"), &token, None).await.1;
         let rev = |i: usize| current["milestones"][i]["rev"].as_i64().unwrap();
-        let (status, body) = call("POST", &format!("plans/{plan_id}/approve"), &token, Some(json!({ "session_id": "s1", "milestones": [{ "id": m1, "rev": rev(0) }, { "id": m2, "rev": 1 }] }))).await;
+        let shown = call("GET", &format!("plans/{plan_id}?render=true"), &token, None).await.1["text"].as_str().unwrap().to_string();
+        assert!(shown.contains(&format!("agentops-plan: {plan_id} approve: m{m1}@{}", rev(0))), "{shown}");
+        let (status, body) = call("POST", &format!("plans/{plan_id}/approve"), &token, Some(json!({ "session_id": "s1", "milestones": [{ "id": m1, "rev": rev(0) }, { "id": m2, "rev": 1 }], "presented": shown }))).await;
         assert_eq!(status, S::CONFLICT, "m2's rev moved on, so neither is approved: {body:?}");
         assert_eq!(call("GET", &format!("plans/{plan_id}"), &token, None).await.1["milestones"][0]["approved"], json!(false));
-        let (status, body) = call("POST", &format!("plans/{plan_id}/approve"), &token, Some(json!({ "session_id": "s1", "milestones": [{ "id": m1, "rev": rev(0) }, { "id": m2, "rev": rev(1) }], "approved_by": "spoofed" }))).await;
+        let (status, body) = call("POST", &format!("plans/{plan_id}/approve"), &token, Some(json!({ "milestones": [{ "id": m1, "rev": rev(0) }], "presented": "not the rendering" }))).await;
+        assert!(status == S::CONFLICT && body["error"].as_str().unwrap().contains("current rendering"), "accepted text that isn't the rendering: {body:?}");
+        let (status, _) = call("POST", &format!("plans/{plan_id}/approve"), &token, Some(json!({ "milestones": [{ "id": m1, "rev": rev(0) }] }))).await;
+        assert_eq!(status, S::UNPROCESSABLE_ENTITY, "presented is required");
+        let (status, body) = call("POST", &format!("plans/{plan_id}/approve"), &token, Some(json!({ "session_id": "s1", "milestones": [{ "id": m1, "rev": rev(0) }, { "id": m2, "rev": rev(1) }], "presented": shown, "approved_by": "spoofed" }))).await;
         assert_eq!((status, body["approved_by"].clone()), (S::OK, json!("owner@example.com")), "approved_by is the caller, not the body: {body:?}");
         let (status, body) = start().await;
         assert_eq!((status, body["status"].clone()), (S::OK, json!("running")), "{body:?}");
@@ -2191,7 +2219,7 @@ mod tests {
             ("PUT", format!("plans/{plan_id}/phases"), json!({ "milestone_id": m2, "title": "c", "contract": contract })),
             ("PUT", format!("plans/{plan_id}/phases/{a}"), json!({ "milestone_id": m1, "title": "c", "contract": contract })),
             ("POST", format!("plans/{plan_id}/phases/{a}/status"), json!({ "status": "in_review" })),
-            ("POST", format!("plans/{plan_id}/approve"), json!({ "milestones": [{ "id": m1, "rev": 1 }] })),
+            ("POST", format!("plans/{plan_id}/approve"), json!({ "milestones": [{ "id": m1, "rev": 1 }], "presented": "x" })),
         ] {
             assert_eq!(call(method, &rest, &viewer_token, Some(payload)).await.0, S::FORBIDDEN, "{method} {rest}");
         }

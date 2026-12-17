@@ -234,18 +234,45 @@ pub(crate) fn remote_send(marker: &RemoteMcpMarker, rest: &str, body: Option<&Va
 /// `remote_send` with its own timeout, for calls slower than a hook (a
 /// replay chunk).
 pub(crate) fn remote_send_within(marker: &RemoteMcpMarker, rest: &str, body: Option<&Value>, timeout: std::time::Duration) -> Result<Value> {
+    remote_request(marker, if body.is_some() { "POST" } else { "GET" }, rest, body, timeout)
+}
+
+/// A non-2xx reply from a remote route, so a caller can tell a refusal (a
+/// 4xx with the server's `error`) from a failure whose outcome is unknown.
+/// Its text is "<method> <url> returned <status>[: <error>]", which callers
+/// match on (`handoff_cmd`).
+#[derive(Debug)]
+pub(crate) struct RemoteStatus {
+    pub(crate) method: String,
+    pub(crate) url: String,
+    pub(crate) status: u16,
+    pub(crate) error: Option<String>,
+}
+
+impl std::fmt::Display for RemoteStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {} returned {}{}", self.method, self.url, self.status, self.error.as_deref().map(|e| format!(": {e}")).unwrap_or_default())
+    }
+}
+
+impl std::error::Error for RemoteStatus {}
+
+/// `method` (`GET`, `POST` or `PATCH`) to `{server}/repos/{connection}/{rest}`.
+/// A non-2xx is a `RemoteStatus`; a transport or parse failure keeps its
+/// own error.
+pub(crate) fn remote_request(marker: &RemoteMcpMarker, method: &str, rest: &str, body: Option<&Value>, timeout: std::time::Duration) -> Result<Value> {
     let url = format!("{}/repos/{}/{rest}", marker.server_url.trim_end_matches('/'), marker.connection_id);
     let auth = format!("Bearer {}", marker.api_key);
-    let method = if body.is_some() { "POST" } else { "GET" };
-    let response = match body {
-        Some(body) => ureq::post(&url).header("Authorization", &auth).config().http_status_as_error(false).timeout_global(Some(timeout)).build().send_json(body),
-        None => ureq::get(&url).header("Authorization", &auth).config().http_status_as_error(false).timeout_global(Some(timeout)).build().call(),
+    let response = match (method, body) {
+        ("GET", _) => ureq::get(&url).header("Authorization", &auth).config().http_status_as_error(false).timeout_global(Some(timeout)).build().call(),
+        ("PATCH", body) => ureq::patch(&url).header("Authorization", &auth).config().http_status_as_error(false).timeout_global(Some(timeout)).build().send_json(body.unwrap_or(&Value::Null)),
+        (_, body) => ureq::post(&url).header("Authorization", &auth).config().http_status_as_error(false).timeout_global(Some(timeout)).build().send_json(body.unwrap_or(&Value::Null)),
     };
     let mut response = response.with_context(|| format!("calling {method} {url}"))?;
     if !response.status().is_success() {
         let status = response.status().as_u16();
         let error = response.body_mut().read_json::<Value>().ok().and_then(|v| v.get("error").and_then(Value::as_str).map(String::from));
-        bail!("{method} {url} returned {status}{}", error.map(|e| format!(": {e}")).unwrap_or_default());
+        return Err(RemoteStatus { method: method.to_string(), url, status, error }.into());
     }
     response.body_mut().read_json().with_context(|| format!("parsing {method} {url} response"))
 }
