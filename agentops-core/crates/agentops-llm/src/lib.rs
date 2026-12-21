@@ -301,7 +301,9 @@ type SendOutcome = std::result::Result<(String, u64, u64), (LlmErrorKind, anyhow
 /// providers so 401/429 read the same regardless of which one failed.
 fn http_failure(provider: &str, key_hint: &str, status: u16, body: String) -> (LlmErrorKind, anyhow::Error) {
     match status {
-        401 => (LlmErrorKind::Auth, anyhow::anyhow!("{provider} API rejected the key (401) — check {key_hint}")),
+        // On the server the key is the tenant's stored credential, not an
+        // environment variable, so name both (SPM2 1.1, gotcha 921795).
+        401 => (LlmErrorKind::Auth, anyhow::anyhow!("{provider} API rejected the key (401) — check the stored {provider} credential (the server's integrations settings) or, locally, {key_hint}")),
         429 => (LlmErrorKind::RateLimited, anyhow::anyhow!("{provider} API rate limit hit (429) — retry later")),
         _ => (LlmErrorKind::Other, anyhow::anyhow!("{provider} API returned {status}: {body}")),
     }
@@ -1585,7 +1587,7 @@ mod tests {
 
         let err = call_anthropic(&mock_config(&server.uri()), "test", "x").unwrap_err();
         assert!(err.to_string().contains("401"));
-        assert!(err.to_string().contains("AGENTOPS_ANTHROPIC_API_KEY"));
+        assert!(err.to_string().contains("check the stored Anthropic credential (the server's integrations settings) or, locally, AGENTOPS_ANTHROPIC_API_KEY"), "{err}");
     }
 
     #[tokio::test]
@@ -1746,6 +1748,7 @@ mod tests {
         let config = openai_config(&server.uri(), JsonMode::JsonObject).with_usage_sink(recorder.clone());
         let err = call_anthropic(&config, "librarian_classify", "x").unwrap_err();
         assert!(err.to_string().contains("groq") && err.to_string().contains("401"), "{err}");
+        assert!(err.to_string().contains("check the stored groq credential (the server's integrations settings) or, locally, this model's api_key_env"), "names both places a key comes from: {err}");
         assert_eq!(recorder.records()[0].error_kind, Some(LlmErrorKind::Auth));
     }
 
