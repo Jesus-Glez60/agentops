@@ -1223,10 +1223,21 @@ pub(crate) async fn handoff_json(State(state): State<AppState>, user: Option<axu
         let credentials = state.credentials.lock().unwrap();
         crate::resolve_judge_config(&credentials, state.secrets.as_ref(), &tenant)
     };
+    // The summary call is logged in llm_usage (provider, model, tokens,
+    // error kind), and a failure's reason goes to the server log, since the
+    // only other trace is the frozen guide (SPM2 1.1).
+    let recorder = agentops_llm::UsageRecorder::default();
+    let config = config.map(|c| c.with_usage_sink(recorder.clone()));
     let result = tokio::task::spawn_blocking(move || {
         with_connection(&state, &tenant, &id, |_, _, store, repo| {
             let from = body.from_agent.as_deref().unwrap_or(agentops_mcp::hooks::CLAUDE_CODE_AGENT);
-            Ok(serde_json::to_value(agentops_mcp::handoff::hand_off_as(store, repo, &body.session_id, from, &body.to_agent, body.reason.as_deref(), config.as_ref(), body.trigger)?)?)
+            let handed = agentops_mcp::handoff::hand_off_reporting(store, repo, &body.session_id, from, &body.to_agent, body.reason.as_deref(), config.as_ref(), body.trigger);
+            recorder.persist(store, repo);
+            let (done, summary_error) = handed?;
+            if let Some(error) = summary_error {
+                eprintln!("agentops-heavy-api: handoff summary failed for {repo} (receipt {}): {}", done.receipt.receipt_id, agentops_security::redact(&error).text);
+            }
+            Ok(serde_json::to_value(done)?)
         })
     })
     .await;

@@ -50,6 +50,37 @@ pub fn hand_off(store: &dyn GraphStore, repo: &str, from_session: &str, from_age
 /// billing limit.
 #[allow(clippy::too_many_arguments)]
 pub fn hand_off_as(store: &dyn GraphStore, repo: &str, from_session: &str, from_agent: &str, to_agent: &str, reason: Option<&str>, llm: Option<&LlmConfig>, trigger: agentops_graph::HandoffTrigger) -> Result<HandedOff> {
+    hand_off_reporting(store, repo, from_session, from_agent, to_agent, reason, llm, trigger).map(|(done, _)| done)
+}
+
+/// The longest summary error the guide and the server log carry: a
+/// provider's error can embed its whole reply or response body.
+pub const SUMMARY_ERROR_MAX: usize = 300;
+
+/// What the LLM summary gave: the three lists, or why it didn't.
+enum Summary {
+    Filled(HandoffFields),
+    /// The call failed (an HTTP or transport error, or text that isn't JSON).
+    Failed(String),
+    /// The reply was JSON but not the three lists.
+    Unreadable(String),
+}
+
+/// One summary call, keeping the reason when it fails, prefixed with the
+/// provider and model and cut to `SUMMARY_ERROR_MAX`.
+fn summarize(config: &LlmConfig, guide: &str, intents: &[String]) -> Summary {
+    let reason = |e: String| format!("{}/{}: {e}", config.provider.name(), config.model).chars().take(SUMMARY_ERROR_MAX).collect::<String>();
+    match agentops_llm::summarize_handoff(config, guide, intents) {
+        Ok((Some(fields), _)) => Summary::Filled(fields),
+        Ok((None, result)) => Summary::Unreadable(reason(serde_json::from_str::<HandoffFields>(&result.text).err().map(|e| e.to_string()).unwrap_or_default())),
+        Err(e) => Summary::Failed(reason(format!("{e:#}"))),
+    }
+}
+
+/// `hand_off_as`, also returning why the LLM summary failed, if it did, so
+/// the server can log it (SPM2 1.1). The guide carries the same reason.
+#[allow(clippy::too_many_arguments)]
+pub fn hand_off_reporting(store: &dyn GraphStore, repo: &str, from_session: &str, from_agent: &str, to_agent: &str, reason: Option<&str>, llm: Option<&LlmConfig>, trigger: agentops_graph::HandoffTrigger) -> Result<(HandedOff, Option<String>)> {
     let unknown = |a: &str| anyhow!("unknown agent {a:?}: expected {CLAUDE_CODE_AGENT} or {CODEX_AGENT}");
     let (from, to) = (known_agent(from_agent).ok_or_else(|| unknown(from_agent))?, known_agent(to_agent).ok_or_else(|| unknown(to_agent))?);
     if let Some(open) = store.open_handoff_from(repo, from_session)? {
@@ -66,16 +97,13 @@ pub fn hand_off_as(store: &dyn GraphStore, repo: &str, from_session: &str, from_
     }
     anyhow::ensure!(!guide.is_empty(), "session {from_session} has no recorded activity to hand off");
     let intents: Vec<String> = store.session_events(repo, from_session)?.into_iter().filter(|e| e.event_kind == "user_intent").map(|e| e.description).collect();
-    let fields = match llm {
-        Some(config) => Some(agentops_llm::summarize_handoff(config, &guide, &intents).ok().and_then(|(fields, _)| fields)),
-        None => None,
-    };
+    let fields = llm.map(|config| summarize(config, &guide, &intents));
     let text = agentops_security::redact(&render(from, from_session, reason, &guide, fields.as_ref())).text;
     // Unique per handoff, like captured tool output: Postgres enforces the
     // nodes' natural key, so a re-handoff after a cancel needs a new path.
     let nanos = crate::hooks::now_nanos();
     let receipt_id = store.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.to_string(), path: Some(format!("handoff:{from_session}:{nanos}")), name: Some(format!("handoff to {to}")), container: None, start_line: None, end_line: None, content: Some(text.clone()) })?;
-    let receipt = Receipt { receipt_id, content_hash: agentops_security::api_key::sha256_hex(text.as_bytes()), from_session: from_session.to_string(), to_agent: to.to_string(), llm_fields: matches!(fields, Some(Some(_))) };
+    let receipt = Receipt { receipt_id, content_hash: agentops_security::api_key::sha256_hex(text.as_bytes()), from_session: from_session.to_string(), to_agent: to.to_string(), llm_fields: matches!(fields, Some(Summary::Filled(_))) };
     // The store's guard is the real check: a concurrent handoff of this
     // session may have won since the one above. A loser drops its guide.
     let recorded = store.record_handoff(repo, &Handoff { receipt_id, from_session: from_session.to_string(), from_agent: from.to_string(), to_agent: to.to_string(), to_session: None, content_hash: receipt.content_hash.clone(), reason: reason.map(String::from), llm_fields: receipt.llm_fields, created_at: String::new(), cancelled: false, expired: false, trigger });
@@ -88,7 +116,11 @@ pub fn hand_off_as(store: &dyn GraphStore, repo: &str, from_session: &str, from_
         }
     }
     store.record_session_event(repo, from_session, "handoff", &format!("handed off to {to} (receipt {receipt_id})"), Some(receipt_id), "handoff")?;
-    Ok(HandedOff { receipt, guide: text })
+    let summary_error = match fields {
+        Some(Summary::Failed(e) | Summary::Unreadable(e)) => Some(e),
+        _ => None,
+    };
+    Ok((HandedOff { receipt, guide: text }, summary_error))
 }
 
 /// The session-start payload field carrying a receipt the incoming
@@ -248,9 +280,9 @@ impl CancelReply {
 }
 
 /// The frozen text: who handed off and why, the guide, then the LLM's
-/// three lists, or a line saying why they are missing. `fields` is `None`
-/// with no key, `Some(None)` when the call failed or couldn't be read.
-fn render(from: &str, from_session: &str, reason: Option<&str>, guide: &str, fields: Option<&Option<HandoffFields>>) -> String {
+/// three lists, or a line saying why they are missing (no key, or the
+/// call's error). The caller redacts the whole text.
+fn render(from: &str, from_session: &str, reason: Option<&str>, guide: &str, fields: Option<&Summary>) -> String {
     let mut out = format!("# Handoff from {from}, session {from_session}\n\n");
     if let Some(reason) = reason {
         out += &format!("Reason: {reason}\n\n");
@@ -258,13 +290,14 @@ fn render(from: &str, from_session: &str, reason: Option<&str>, guide: &str, fie
     out += guide.trim_end();
     out += "\n\n";
     match fields {
-        Some(Some(f)) => {
+        Some(Summary::Filled(f)) => {
             for (heading, items) in [("Rejected approaches", &f.rejected_approaches), ("Constraints", &f.constraints), ("Blockers", &f.blockers)] {
                 let list = if items.is_empty() { "- none recorded".to_string() } else { items.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n") };
                 out += &format!("## {heading}\n{list}\n\n");
             }
         }
-        Some(None) => out += "Rejected approaches, constraints and blockers: not recorded (the LLM call failed).\n",
+        Some(Summary::Failed(e)) => out += &format!("Rejected approaches, constraints and blockers: not recorded (the LLM call failed: {e}).\n"),
+        Some(Summary::Unreadable(e)) => out += &format!("Rejected approaches, constraints and blockers: not recorded (the reply didn't match the schema: {e}).\n"),
         None => out += "Rejected approaches, constraints and blockers: not recorded (no LLM key).\n",
     }
     out
@@ -473,5 +506,59 @@ mod tests {
         assert!(done.guide.contains("## Rejected approaches\n- sqlx: no runtime here") && done.guide.contains("## Blockers\n- none recorded"), "{}", done.guide);
         let failed = hand_off(&store, "r", "s2", "claude-code", "codex", None, Some(&config)).unwrap();
         assert!(!failed.receipt.llm_fields && failed.guide.contains("the LLM call failed"));
+    }
+
+    /// SPM2 1.1: a failed summary keeps its reason in the frozen guide,
+    /// prefixed with the provider and model, and the handoff still goes
+    /// through. Only `hand_off` is used, so the test builds on the old code
+    /// too and fails there on wording: it read "not recorded (the LLM call
+    /// failed)." with no reason.
+    #[test]
+    fn a_failed_summary_records_why_in_the_guide_and_the_handoff_still_goes_through() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        for s in ["s1", "s2", "s3"] {
+            session(&store, s);
+        }
+        let url = crate::proposals::tests::mock_llm(vec![("not json", 900, 5), (r#"{"rejected_approaches": []}"#, 900, 5)]);
+        let config = crate::proposals::tests::config(&url);
+        let line = |guide: &str| guide.lines().find(|l| l.starts_with("Rejected approaches, constraints and blockers")).unwrap_or_default().to_string();
+
+        // Text that isn't JSON: the call fails with the provider's error.
+        let done = hand_off(&store, "r", "s1", "claude-code", "codex", None, Some(&config)).unwrap();
+        assert!(!done.receipt.llm_fields && store.handoffs("r", Some("s1")).unwrap().len() == 1, "the handoff is written");
+        assert!(line(&done.guide).starts_with("Rejected approaches, constraints and blockers: not recorded (the LLM call failed: anthropic/claude-sonnet-5: ") && done.guide.contains("non-JSON"), "{}", done.guide);
+
+        // JSON of the wrong shape: its own wording, with serde's reason.
+        let done = hand_off(&store, "r", "s2", "claude-code", "codex", None, Some(&config)).unwrap();
+        assert!(line(&done.guide).contains("not recorded (the reply didn't match the schema: anthropic/claude-sonnet-5: missing field"), "{}", done.guide);
+
+        // Nothing listening: a transport error.
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", listener.local_addr().unwrap())
+        };
+        let done = hand_off(&store, "r", "s3", "claude-code", "codex", None, Some(&crate::proposals::tests::config(&closed))).unwrap();
+        assert!(!done.receipt.llm_fields && line(&done.guide).contains("the LLM call failed: anthropic/claude-sonnet-5: calling the Anthropic Messages API"), "{}", done.guide);
+    }
+
+    /// `hand_off_reporting` returns the same reason for the server log, cut
+    /// to `SUMMARY_ERROR_MAX` (a provider error can embed its whole reply),
+    /// and nothing when the summary worked or no key is set.
+    #[test]
+    fn the_summary_error_is_returned_for_the_log_and_capped() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        for s in ["s1", "s2", "s3"] {
+            session(&store, s);
+        }
+        let long = Box::leak(format!("not json {}", "x".repeat(2_000)).into_boxed_str());
+        let url = crate::proposals::tests::mock_llm(vec![(long, 900, 5), (r#"{"rejected_approaches": [], "constraints": [], "blockers": []}"#, 900, 5)]);
+        let config = crate::proposals::tests::config(&url);
+        let (done, error) = hand_off_reporting(&store, "r", "s1", "claude-code", "codex", None, Some(&config), Default::default()).unwrap();
+        let error = error.expect("the reason is returned");
+        assert!(error.starts_with("anthropic/claude-sonnet-5: ") && error.chars().count() == SUMMARY_ERROR_MAX, "{error}");
+        assert!(done.guide.contains(&error), "the guide carries the same capped text");
+        let (done, error) = hand_off_reporting(&store, "r", "s2", "claude-code", "codex", None, Some(&config), Default::default()).unwrap();
+        assert!(done.receipt.llm_fields && error.is_none());
+        assert!(hand_off_reporting(&store, "r", "s3", "claude-code", "codex", None, None, Default::default()).unwrap().1.is_none(), "no key: nothing to log");
     }
 }
