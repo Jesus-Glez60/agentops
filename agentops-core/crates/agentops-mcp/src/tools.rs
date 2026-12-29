@@ -436,10 +436,24 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "get_plan",
-            description: "One stored plan, whole: milestones, phases, contracts, status, results and approval (a milestone is approved while approved_rev equals rev). With render: true, returns the Markdown an overseer presents through ExitPlanMode instead; its last line is the marker the approval gate reads, naming exactly the milestones and revs that accepting the plan approves. `milestones` limits the rendered text to those milestone ids.",
+            description: "One stored plan, whole: milestones, phases, contracts, status, results, approval (a milestone is approved while approved_rev equals rev) and each phase's git refs (base_sha, merge_approved_sha, merge_approved_by, merged_sha). With render: true, returns the Markdown an overseer presents through ExitPlanMode instead; its last line is the marker the approval gate reads, naming exactly the milestones and revs that accepting the plan approves. `milestones` limits the rendered text to those milestone ids. With merge_phase, head_sha and base_branch, returns the merge rendering of that in-review phase instead (ADR 0061): its base branch, base sha, the head sha to merge and its stored report verbatim, ending with the merge marker; accepting it through ExitPlanMode is the only way to approve the merge.",
             access: AccessMode::Advisor,
             annotations: READ_ONLY,
-            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "plan_id": { "type": "integer" }, "render": { "type": "boolean" }, "milestones": { "type": "array", "items": { "type": "integer" } } }, "required": ["path", "plan_id"] }),
+            input_schema: || {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "plan_id": { "type": "integer" },
+                        "render": { "type": "boolean" },
+                        "milestones": { "type": "array", "items": { "type": "integer" } },
+                        "merge_phase": { "type": "integer", "description": "An in-review phase to render for merging." },
+                        "head_sha": { "type": "string", "description": "With merge_phase: the phase branch's head, the full sha." },
+                        "base_branch": { "type": "string", "description": "With merge_phase: the branch it merges into." },
+                    },
+                    "required": ["path", "plan_id"],
+                })
+            },
             handler: tool_get_plan,
         },
         ToolSpec {
@@ -495,10 +509,23 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "set_phase_status",
-            description: "Moves a phase: pending → running, running → in_review or failed, in_review → done, failed or running (sent back), failed → running. Every other move is refused. A move to running needs the milestone approved at its current rev. `result` stores the phase's report (Markdown).",
+            description: "Moves a phase: pending → running, running → in_review or failed, in_review → done, failed or running (sent back), failed → running. Every other move is refused. A move to running needs the milestone approved at its current rev, and clears any merge approval. in_review → done needs head_sha equal to the phase's stored merge approval (recorded only when the author accepts its merge rendering through ExitPlanMode) and merged_sha, the merge commit, which is recorded; send no `result` with it, since writing one clears the approval. `result` stores the phase's report (Markdown).",
             access: AccessMode::Full,
             annotations: WRITE_IDEMPOTENT,
-            input_schema: || json!({ "type": "object", "properties": { "path": { "type": "string" }, "phase_id": { "type": "integer" }, "status": { "type": "string", "enum": ["running", "in_review", "done", "failed"] }, "result": { "type": "string" } }, "required": ["path", "phase_id", "status"] }),
+            input_schema: || {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "phase_id": { "type": "integer" },
+                        "status": { "type": "string", "enum": ["running", "in_review", "done", "failed"] },
+                        "result": { "type": "string" },
+                        "head_sha": { "type": "string", "description": "in_review → done: the merged branch head, which must equal the stored merge approval." },
+                        "merged_sha": { "type": "string", "description": "in_review → done: the merge commit's sha." },
+                    },
+                    "required": ["path", "phase_id", "status"],
+                })
+            },
             handler: tool_set_phase_status,
         },
         ToolSpec {
@@ -1671,6 +1698,10 @@ fn tool_get_plan(args: &Value) -> anyhow::Result<String> {
     let (store, repo) = repo_context(args)?;
     let plan_id = args.get("plan_id").and_then(Value::as_i64).ok_or_else(|| anyhow::anyhow!("missing required 'plan_id'"))?;
     let plan = crate::plans::get(store.as_ref(), &repo, plan_id)?;
+    if let Some(phase_id) = args.get("merge_phase").and_then(Value::as_i64) {
+        let (head, base) = (get_str(args, "head_sha").unwrap_or_default(), get_str(args, "base_branch").unwrap_or_default());
+        return crate::plans::render_merge(&plan, phase_id, head, base);
+    }
     if args.get("render").and_then(Value::as_bool).unwrap_or(false) {
         let ids: Option<Vec<i64>> = args.get("milestones").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_i64).collect());
         return Ok(crate::plans::render(&plan, ids.as_deref()));

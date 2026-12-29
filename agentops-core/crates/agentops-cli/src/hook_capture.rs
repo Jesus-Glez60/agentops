@@ -469,11 +469,15 @@ fn capture_approval(payload: &Value, agent: &str) -> Option<String> {
     }
     if !gate_cmd::gate_on(&root) {
         // A stored plan is approved only through the gate (ADR 0060).
-        let marker = approved_plan_text(payload).as_deref().and_then(agentops_mcp::plans::parse_marker);
+        let text = approved_plan_text(payload);
+        if let Some(merge) = text.as_deref().and_then(agentops_mcp::plans::parse_merge_marker) {
+            return say(format!("the gate is off, so the merge of phase p{} of plan {} was not approved; turn it on and present it again.", merge.phase_id, merge.plan_id));
+        }
+        let marker = text.as_deref().and_then(agentops_mcp::plans::parse_marker);
         return marker.and_then(|(plan_id, _)| say(format!("the gate is off, so plan {plan_id} was not approved; turn it on and present the plan again.")));
     }
     // A stored plan this acceptance names, for the early returns' message.
-    let not_approved = approved_plan_text(payload).as_deref().and_then(agentops_mcp::plans::parse_marker).map(|(plan_id, _)| format!("; plan {plan_id} was not approved")).unwrap_or_default();
+    let not_approved = approved_plan_text(payload).as_deref().and_then(|t| agentops_mcp::plans::parse_marker(t).map(|(plan_id, _)| plan_id).or_else(|| agentops_mcp::plans::parse_merge_marker(t).map(|m| m.plan_id))).map(|plan_id| format!("; plan {plan_id} was not approved")).unwrap_or_default();
     let session = payload.get("session_id").and_then(Value::as_str).unwrap_or("");
     if !gate_cmd::valid_session(session) {
         return say(format!("the plan was accepted, but the hook carried no valid session id, so edits stay blocked{not_approved}."));
@@ -481,6 +485,11 @@ fn capture_approval(payload: &Value, agent: &str) -> Option<String> {
     let Some(text) = approved_plan_text(payload) else {
         return say("the approval was seen, but it carried no plan text, so edits stay blocked.".into());
     };
+    // A merge acceptance (ADR 0061) approves one phase's merge and nothing
+    // else: the session's approved plan and scope are left as they were.
+    if let Some(merge) = agentops_mcp::plans::parse_merge_marker(&text) {
+        return say(capture_merge_approval(&root, session, &merge, &text));
+    }
     let scope = gate::Scope::parse(&text);
     let mode = payload.get("permission_mode").and_then(Value::as_str).map(String::from);
     let approved = gate_cmd::ApprovedPlan { plan: text.clone(), scope: scope.clone().unwrap_or_default(), approved_at: crate::recall_eval::unix_secs(), permission_mode: mode.clone() };
@@ -517,6 +526,49 @@ fn capture_approval(payload: &Value, agent: &str) -> Option<String> {
         None => {}
     }
     (!notes.is_empty()).then(|| format!("AgentOps approval gate: {}.", notes.join("; ")))
+}
+
+/// Records an accepted merge rendering's approval (ADR 0061): locally
+/// through `plans::approve_merge`, or remotely through `/approve` with
+/// `kind: "merge"`. It never writes the session's plan file, so the
+/// session's gate scope is unchanged. An audit note is written as for a
+/// plan approval. Returns the user-facing message.
+fn capture_merge_approval(root: &Path, session: &str, merge: &agentops_mcp::plans::MergeMarker, text: &str) -> String {
+    let (plan_id, phase_id, head) = (merge.plan_id, merge.phase_id, &merge.head_sha);
+    let outcome = match read_remote_marker(root) {
+        None => match agentops_mcp::open_store(root) {
+            Err(e) => StoredApproval::Refused(format!("{e:#}")),
+            Ok(store) => match agentops_mcp::plans::approve_merge(store.as_ref(), &agentops_mcp::repo_name(root), merge, &gate_cmd::actor(), text) {
+                Ok(()) => StoredApproval::Approved { unlinked: None },
+                Err(e) if e.downcast_ref::<agentops_mcp::plans::Refused>().is_some() => StoredApproval::Refused(format!("{e:#}")),
+                Err(e) => StoredApproval::Unknown(format!("{e:#}")),
+            },
+        },
+        Some(marker) => {
+            let body = serde_json::json!({ "kind": "merge", "session_id": session, "phase_id": phase_id, "head_sha": head, "base_branch": merge.base_branch, "presented": text });
+            match crate::recall_eval::remote_request(&marker, "POST", &format!("plans/{plan_id}/approve"), Some(&body), REMOTE_HOOK_TIMEOUT) {
+                Ok(_) => StoredApproval::Approved { unlinked: None },
+                Err(e) => match e.downcast_ref::<crate::recall_eval::RemoteStatus>() {
+                    Some(rs) if (400..500).contains(&rs.status) && rs.error.is_some() => StoredApproval::Refused(rs.error.clone().unwrap_or_default()),
+                    _ => StoredApproval::Unknown(format!("{e:#}")),
+                },
+            }
+        }
+    };
+    let approved = matches!(outcome, StoredApproval::Approved { .. });
+    let mut message = match outcome {
+        StoredApproval::Approved { .. } => format!("approved merging phase p{phase_id} of plan {plan_id} at head {head} into {}", merge.base_branch),
+        StoredApproval::Refused(e) => format!("the merge of phase p{phase_id} of plan {plan_id} was NOT approved: {e}; present its merge rendering again to retry"),
+        StoredApproval::Unknown(e) => format!("approval of the merge of phase p{phase_id} of plan {plan_id} is unknown ({e}); check `get_plan` before presenting it again"),
+    };
+    if approved {
+        let title = format!("Merge approved: plan {plan_id} phase p{phase_id} at {}", &head[..12.min(head.len())]);
+        let body = format!("Session: {session}\nApproved by: {} in Claude Code\nPhase p{phase_id} of plan {plan_id}, head {head}, into {}\n\n{text}", gate_cmd::actor(), merge.base_branch);
+        if let Err(e) = gate_cmd::record_decision(root, Some(session), &title, &body) {
+            message.push_str(&format!("; the merge is approved, but no audit note was written: {e:#}"));
+        }
+    }
+    format!("{message}.")
 }
 
 /// What became of a stored plan's approval: approved (with a note-link
@@ -952,6 +1004,130 @@ mod tests {
         assert!(message.contains("no audit note was written") && message.contains("approved milestones"), "{message}");
         let after = reread(dir.path(), plan.id);
         assert!(after.milestones.iter().all(|m| m.approved()) && after.links.is_empty());
+    }
+
+    const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+    /// A stored plan whose first phase is in review with `report`, its
+    /// milestone approved in the store (no session plan written), started
+    /// at `BASE`.
+    fn in_review(dir: &Path, report: &str) -> (agentops_graph::Plan, i64) {
+        let plan = stored_plan(dir);
+        let (m1, a) = (plan.milestones[0].id, plan.milestones[0].phases[0].id);
+        let store = agentops_mcp::open_store(dir).unwrap();
+        let repo = agentops_mcp::repo_name(dir);
+        agentops_mcp::plans::approve(store.as_ref(), &repo, plan.id, &[(m1, 1)], "me", None, &presented(&plan, Some(&[m1]))).unwrap();
+        agentops_mcp::plans::start_phase(store.as_ref(), &repo, a, BASE).unwrap();
+        agentops_mcp::plans::move_phase(store.as_ref(), &repo, a, agentops_graph::PhaseStatus::InReview, Some(report), &Default::default()).unwrap();
+        (reread(dir, plan.id), a)
+    }
+
+    fn phase_of(dir: &Path, plan_id: i64, phase_id: i64) -> agentops_graph::Phase {
+        reread(dir, plan_id).milestones.into_iter().flat_map(|m| m.phases).find(|p| p.id == phase_id).unwrap()
+    }
+
+    /// As an overseer presents it: the merge rendering inside its own text.
+    fn merge_text(plan: &agentops_graph::Plan, phase_id: i64) -> String {
+        format!("# Merge p{phase_id}\n\nReview: approved.\n\n{}", agentops_mcp::plans::render_merge(plan, phase_id, HEAD, "main").unwrap())
+    }
+
+    /// SPM2 2.2 (ADR 0061), modelled on
+    /// `accepting_a_rendered_plan_approves_its_milestones_and_links_the_note`:
+    /// accepting a phase's merge rendering (read from tool_response.plan)
+    /// approves its merge at the marker's head; an edited or stale
+    /// rendering approves nothing and says so.
+    #[test]
+    fn accepting_a_rendered_merge_approves_it_and_an_edited_or_stale_one_approves_nothing() {
+        let dir = gated_repo(true);
+        let (plan, a) = in_review(dir.path(), "# Report\n| it works | a test passed |\n");
+        let text = merge_text(&plan, a);
+
+        let edited = system_message(accept(dir.path(), &text.replace("a test passed", "a test failed")));
+        assert!(edited.contains(&format!("the merge of phase p{a} of plan {} was NOT approved", plan.id)) && edited.contains("current merge rendering"), "{edited}");
+        assert_eq!(phase_of(dir.path(), plan.id, a).merge_approved_sha, None, "an edited rendering approves nothing");
+
+        let message = system_message(accept(dir.path(), &text));
+        assert!(message.contains(&format!("approved merging phase p{a} of plan {} at head {HEAD} into main", plan.id)), "{message}");
+        let approved = phase_of(dir.path(), plan.id, a);
+        assert_eq!((approved.merge_approved_sha.as_deref(), approved.merge_approved_by), (Some(HEAD), Some(gate_cmd::actor())));
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        let decisions = store.nodes_by_kind(&agentops_mcp::repo_name(dir.path()), agentops_graph::NodeKind::Decision).unwrap();
+        assert!(decisions.iter().any(|n| n.name.as_deref().is_some_and(|t| t.starts_with(&format!("Merge approved: plan {} phase p{a}", plan.id)))), "the audit note");
+
+        // A send-back and a new report: the old rendering is stale.
+        let repo = agentops_mcp::repo_name(dir.path());
+        agentops_mcp::plans::start_phase(store.as_ref(), &repo, a, BASE).unwrap();
+        agentops_mcp::plans::move_phase(store.as_ref(), &repo, a, agentops_graph::PhaseStatus::InReview, Some("a second report"), &Default::default()).unwrap();
+        let stale = system_message(accept(dir.path(), &text));
+        assert!(stale.contains("was NOT approved"), "{stale}");
+        assert_eq!(phase_of(dir.path(), plan.id, a).merge_approved_sha, None, "a stale rendering approves nothing");
+
+        // With the gate off, nothing is approved, and it says so.
+        let off = gated_repo(false);
+        let (plan, a) = in_review(off.path(), "report");
+        let message = system_message(accept(off.path(), &merge_text(&plan, a)));
+        assert!(message.contains(&format!("the gate is off, so the merge of phase p{a}")), "{message}");
+        assert_eq!(phase_of(off.path(), plan.id, a).merge_approved_sha, None);
+    }
+
+    /// SPM2 2.2: an accepted merge rendering, approved or refused, leaves
+    /// the session's approved plan file byte-identical, so its gate scope
+    /// is what the session's own plan made it.
+    #[test]
+    fn a_merge_approval_leaves_the_session_scope_byte_identical() {
+        let dir = gated_repo(true);
+        let (plan, a) = in_review(dir.path(), "report");
+        accept(dir.path(), "# Overseer session\n## Scope\n- docs/engineering/adr\n");
+        let file = dir.path().join(".context").join("agentops-plans").join("sess-1.json");
+        let before = std::fs::read(&file).unwrap();
+        let message = system_message(accept(dir.path(), &merge_text(&plan, a)));
+        assert!(message.contains("approved merging"), "{message}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "an accepted merge leaves the session plan alone");
+        let refused = system_message(accept(dir.path(), &merge_text(&plan, a).replace("report", "edited")));
+        assert!(refused.contains("NOT approved"), "{refused}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "and so does a refused one");
+
+        // A session with no plan yet gets none from a merge acceptance.
+        let fresh = gated_repo(true);
+        let (plan, a) = in_review(fresh.path(), "report");
+        accept(fresh.path(), &merge_text(&plan, a));
+        assert_eq!(gate_cmd::read_plan(fresh.path(), "sess-1").unwrap(), None);
+        assert_eq!(phase_of(fresh.path(), plan.id, a).merge_approved_sha.as_deref(), Some(HEAD));
+    }
+
+    /// SPM2 2.2: a granted worker scope holds through the hook itself
+    /// (`process`, gotcha 518878): an edit under an owned path passes, one
+    /// outside it is denied.
+    #[test]
+    fn a_granted_worker_scope_is_enforced_by_the_hook() {
+        let dir = gated_repo(true);
+        gate_cmd::grant_worker_scope(dir.path(), "sess-1", &["src/a.rs".into()]).unwrap();
+        let file = |rel: &str| dir.path().join(rel).to_string_lossy().into_owned();
+        assert_eq!(decision(&pre(dir.path(), false, "Edit", json!({ "file_path": file("src/a.rs") }))), "none");
+        let outside = pre(dir.path(), false, "Edit", json!({ "file_path": file("src/b.rs") }));
+        assert_eq!(decision(&outside), "deny");
+        assert!(outside.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("outside this phase's owned paths"));
+    }
+
+    /// SPM2 2.2: a remote repo approves a merge through the existing
+    /// `/approve` route with `kind: "merge"`, and writes no session plan.
+    #[test]
+    fn a_remote_repo_approves_a_merge_through_the_approve_route_with_kind_merge() {
+        let (url, requests) = scripted_server(|_| (200, json!({ "plan_id": 12, "kind": "merge" })));
+        let dir = remote_gated_repo(&url);
+        let text = format!("# Merge\n\nagentops-plan: 12 merge: p3 head {HEAD} onto main\n");
+        let message = system_message(accept(dir.path(), &text));
+        assert!(message.contains(&format!("approved merging phase p3 of plan 12 at head {HEAD} into main")), "{message}");
+        let seen: Vec<(String, String)> = requests.try_iter().collect();
+        let approve = seen.iter().find(|(r, _)| r.starts_with("POST /repos/conn-1/plans/12/approve ")).unwrap_or_else(|| panic!("{seen:?}"));
+        assert_eq!(serde_json::from_str::<Value>(&approve.1).unwrap(), json!({ "kind": "merge", "session_id": "sess-1", "phase_id": 3, "head_sha": HEAD, "base_branch": "main", "presented": text }));
+        assert!(!seen.iter().any(|(r, _)| r.starts_with("PATCH")), "nothing is linked");
+        assert_eq!(gate_cmd::read_plan(dir.path(), "sess-1").unwrap(), None, "no session plan written");
+
+        let (url, _requests) = scripted_server(|_| (409, json!({ "error": "the accepted text doesn't contain the current merge rendering of phase 3" })));
+        let message = system_message(accept(remote_gated_repo(&url).path(), &text));
+        assert!(message.contains("the merge of phase p3 of plan 12 was NOT approved: the accepted text"), "{message}");
     }
 
     /// Answers each request a hook makes: the approval and link routes as
