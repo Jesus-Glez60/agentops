@@ -99,14 +99,26 @@ pub fn hand_off_reporting(store: &dyn GraphStore, repo: &str, from_session: &str
     let intents: Vec<String> = store.session_events(repo, from_session)?.into_iter().filter(|e| e.event_kind == "user_intent").map(|e| e.description).collect();
     let fields = llm.map(|config| summarize(config, &guide, &intents));
     let text = agentops_security::redact(&render(from, from_session, reason, &guide, fields.as_ref())).text;
+    let receipt = freeze(store, repo, from_session, from, to, reason, &text, matches!(fields, Some(Summary::Filled(_))), trigger)?;
+    let summary_error = match fields {
+        Some(Summary::Failed(e) | Summary::Unreadable(e)) => Some(e),
+        _ => None,
+    };
+    Ok((HandedOff { receipt, guide: text }, summary_error))
+}
+
+/// Stores redacted `text` as the frozen guide and records the handoff
+/// under its hash: the part a session handoff and a plan handoff share.
+#[allow(clippy::too_many_arguments)]
+fn freeze(store: &dyn GraphStore, repo: &str, from_session: &str, from: &str, to: &str, reason: Option<&str>, text: &str, llm_fields: bool, trigger: agentops_graph::HandoffTrigger) -> Result<Receipt> {
     // Unique per handoff, like captured tool output: Postgres enforces the
     // nodes' natural key, so a re-handoff after a cancel needs a new path.
     let nanos = crate::hooks::now_nanos();
-    let receipt_id = store.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.to_string(), path: Some(format!("handoff:{from_session}:{nanos}")), name: Some(format!("handoff to {to}")), container: None, start_line: None, end_line: None, content: Some(text.clone()) })?;
-    let receipt = Receipt { receipt_id, content_hash: agentops_security::api_key::sha256_hex(text.as_bytes()), from_session: from_session.to_string(), to_agent: to.to_string(), llm_fields: matches!(fields, Some(Summary::Filled(_))) };
+    let receipt_id = store.add_node(NewNode { kind: NodeKind::ToolOutput, repo: repo.to_string(), path: Some(format!("handoff:{from_session}:{nanos}")), name: Some(format!("handoff to {to}")), container: None, start_line: None, end_line: None, content: Some(text.to_string()) })?;
+    let receipt = Receipt { receipt_id, content_hash: agentops_security::api_key::sha256_hex(text.as_bytes()), from_session: from_session.to_string(), to_agent: to.to_string(), llm_fields };
     // The store's guard is the real check: a concurrent handoff of this
     // session may have won since the one above. A loser drops its guide.
-    let recorded = store.record_handoff(repo, &Handoff { receipt_id, from_session: from_session.to_string(), from_agent: from.to_string(), to_agent: to.to_string(), to_session: None, content_hash: receipt.content_hash.clone(), reason: reason.map(String::from), llm_fields: receipt.llm_fields, created_at: String::new(), cancelled: false, expired: false, trigger });
+    let recorded = store.record_handoff(repo, &Handoff { receipt_id, from_session: from_session.to_string(), from_agent: from.to_string(), to_agent: to.to_string(), to_session: None, content_hash: receipt.content_hash.clone(), reason: reason.map(String::from), llm_fields, created_at: String::new(), cancelled: false, expired: false, trigger });
     // An error leaves the guide: the row may have been committed anyway.
     if !recorded? {
         let _ = store.delete_nodes(repo, &[receipt_id]);
@@ -116,11 +128,96 @@ pub fn hand_off_reporting(store: &dyn GraphStore, repo: &str, from_session: &str
         }
     }
     store.record_session_event(repo, from_session, "handoff", &format!("handed off to {to} (receipt {receipt_id})"), Some(receipt_id), "handoff")?;
-    let summary_error = match fields {
-        Some(Summary::Failed(e) | Summary::Unreadable(e)) => Some(e),
-        _ => None,
-    };
-    Ok((HandedOff { receipt, guide: text }, summary_error))
+    Ok(receipt)
+}
+
+/// The `from_agent` a plan handoff records: no agent session hands it off.
+pub const PLAN_AGENT: &str = "agentops-plan";
+
+/// The longest plan handoff guide, before its closing instruction. It
+/// isn't `GUIDE_CHAR_BUDGET`: a contract alone can pass 2000 characters.
+pub const PHASE_GUIDE_CHAR_BUDGET: usize = 40_000;
+
+/// The longest memory body a plan handoff carries.
+pub const PHASE_MEMORY_CHAR_BUDGET: usize = 2_500;
+
+/// The longest earlier phase report a plan handoff carries. A report opens
+/// with its summary paragraph, so the head of it is the summary.
+pub const PHASE_REPORT_CHAR_BUDGET: usize = 3_000;
+
+/// How a cut is shown in a plan handoff guide.
+pub const TRUNCATED: &str = "[truncated:";
+
+/// `text`, cut to `max` characters with a visible mark saying so.
+fn cut(text: &str, max: usize) -> String {
+    let total = text.chars().count();
+    if total <= max {
+        return text.trim_end().to_string();
+    }
+    format!("{}\n{TRUNCATED} {max} of {total} characters shown]", text.chars().take(max).collect::<String>().trim_end())
+}
+
+/// How a plan handoff guide ends, whatever was cut before it.
+pub const PHASE_REPORT_INSTRUCTION: &str = "## When you finish\nEnd with your phase report as your final message, in handoff-report shape (docs/engineering/handoffs/h5b2-report.md): a one-paragraph summary; the commits (sha and what each did); a done-when → proof table whose rows start with each done-when item's text exactly as written above, then the test names and the result; the exposed signatures you shipped; deviations and waivers; what you didn't check; and the changed files, each in the owned paths.";
+
+/// Hands a running phase to `to_agent` (SPM2 2.1): its guide is built from
+/// the phase contract, not from session events. Sections, in order: goal,
+/// decided, items, the done-when table, owned and forbidden paths,
+/// depends_on and exposes, the memory_ids' bodies (each cut to
+/// `PHASE_MEMORY_CHAR_BUDGET`), and the reports of earlier done phases
+/// (each cut to `PHASE_REPORT_CHAR_BUDGET`); the whole cut to
+/// `PHASE_GUIDE_CHAR_BUDGET`, then `PHASE_REPORT_INSTRUCTION`. Frozen and
+/// recorded like a session handoff, so `receive` binds it. No LLM call:
+/// the contract is the summary, and `llm_fields` is false. Refused (a
+/// `plans::Refused`) for an unknown agent (400), a phase that isn't in
+/// the plan (404) or one that isn't running (409).
+pub fn hand_off_phase(store: &dyn GraphStore, repo: &str, plan_id: i64, phase_id: i64, to_agent: &str) -> Result<HandedOff> {
+    use crate::plans::{PhaseContract, Refused};
+    let refused = |status: u16, message: String| -> anyhow::Error { Refused { status, message }.into() };
+    let to = known_agent(to_agent).ok_or_else(|| refused(400, format!("unknown agent {to_agent:?}: expected {CLAUDE_CODE_AGENT} or {CODEX_AGENT}")))?;
+    let plan = crate::plans::get(store, repo, plan_id)?;
+    let (m, p) = plan.milestones.iter().find_map(|m| m.phases.iter().find(|p| p.id == phase_id).map(|p| (m, p))).ok_or_else(|| refused(404, format!("no phase {phase_id} in plan {plan_id}")))?;
+    if p.status != agentops_graph::PhaseStatus::Running {
+        return Err(refused(409, format!("phase {phase_id} is {}; a plan handoff is offered only for a running phase", p.status.as_db_str())));
+    }
+    let c: PhaseContract = serde_json::from_str(&p.contract)?;
+    let bullets = |items: &[String], code: bool| items.iter().map(|i| if code { format!("- `{i}`\n") } else { format!("- {i}\n") }).collect::<String>();
+    let none = |items: &[String], code: bool| if items.is_empty() { "- none\n".to_string() } else { bullets(items, code) };
+    let mut out = format!("# Plan handoff: {}, phase {}.{} {}\n\nPlan {plan_id}, phase id {phase_id}, milestone \"{}\" at rev {}. Risk: {}.\n\n", plan.title, m.position, p.position, p.title, m.title, m.rev, serde_json::to_value(c.risk)?.as_str().unwrap_or_default());
+    out += &format!("## Goal\n{}\n\n", c.goal.trim());
+    out += &format!("## Decided\n{}\n", none(&c.decided, false));
+    out += &format!("## Items\n{}\n", none(&c.items, false));
+    out += "## Done when\n| Done when | Proof |\n| --- | --- |\n";
+    for d in &c.done_when {
+        out += &format!("| {} | {} |\n", d.item.replace('|', "\\|"), d.proof.replace('|', "\\|"));
+    }
+    out += &format!("\n## Owned and forbidden paths\nOwned (change nothing else):\n{}Forbidden:\n{}\n", none(&c.owned_paths, true), none(&c.forbidden_paths, true));
+    out += &format!("## Depends on and exposes\nDepends on:\n{}Exposes:\n{}\n", none(&c.depends_on, false), none(&c.exposes, false));
+    out += "## Memories\n";
+    if c.memory_ids.is_empty() {
+        out += "- none\n";
+    }
+    for id in &c.memory_ids {
+        match store.get_node(repo, *id)? {
+            Some(n) => out += &format!("### Memory {id}: {}\n{}\n\n", n.name.unwrap_or_default(), cut(n.content.as_deref().unwrap_or_default(), PHASE_MEMORY_CHAR_BUDGET)),
+            None => out += &format!("### Memory {id}\nNot in this repo any more.\n\n"),
+        }
+    }
+    out += "\n## Earlier phases' reports\n";
+    let earlier: Vec<_> = plan.milestones.iter().flat_map(|em| em.phases.iter().map(move |ep| (em, ep))).filter(|(em, ep)| (em.position, ep.position) < (m.position, p.position) && ep.status == agentops_graph::PhaseStatus::Done).collect();
+    if earlier.is_empty() {
+        out += "- none\n";
+    }
+    for (em, ep) in earlier {
+        out += &format!("### Phase {}.{} {}\n{}\n\n", em.position, ep.position, ep.title, cut(ep.result.as_deref().unwrap_or("No report was stored."), PHASE_REPORT_CHAR_BUDGET));
+    }
+    let text = agentops_security::redact(&format!("{}\n\n{PHASE_REPORT_INSTRUCTION}\n", cut(&out, PHASE_GUIDE_CHAR_BUDGET))).text;
+    // A session id of its own per handoff: a restarted or sent-back phase
+    // hands off again, and a taken receipt stays open for good.
+    let from_session = format!("plan:{plan_id}:p{phase_id}:{}", crate::hooks::now_nanos());
+    let reason = format!("plan {plan_id} phase {}.{}", m.position, p.position);
+    let receipt = freeze(store, repo, &from_session, PLAN_AGENT, to, Some(&reason), &text, false, agentops_graph::HandoffTrigger::Manual)?;
+    Ok(HandedOff { receipt, guide: text })
 }
 
 /// The session-start payload field carrying a receipt the incoming
@@ -560,5 +657,114 @@ mod tests {
         let (done, error) = hand_off_reporting(&store, "r", "s2", "claude-code", "codex", None, Some(&config), Default::default()).unwrap();
         assert!(done.receipt.llm_fields && error.is_none());
         assert!(hand_off_reporting(&store, "r", "s3", "claude-code", "codex", None, None, Default::default()).unwrap().1.is_none(), "no key: nothing to log");
+    }
+
+    /// A two-phase plan whose milestone is approved: phase one is done with
+    /// a report, phase two (returned) is pending. Its contract names every
+    /// field and two memories, one too long to carry whole.
+    fn phase_plan(store: &dyn GraphStore, repo: &str) -> (i64, i64) {
+        use serde_json::json;
+        let memory = |title: &str, body: String| store.add_node(NewNode { kind: NodeKind::Gotcha, repo: repo.into(), path: Some(format!("vault:{title}")), name: Some(title.into()), container: None, start_line: None, end_line: None, content: Some(body) }).unwrap();
+        let short = memory("short gotcha", "Commit and push are separate calls.".into());
+        let long = memory("long gotcha", format!("The head of the long body. {}", "y".repeat(PHASE_MEMORY_CHAR_BUDGET)));
+        let first = json!({ "goal": "lay the ground", "done_when": [{ "item": "ground laid", "proof": "a test" }], "owned_paths": ["src/a.rs"], "risk": "low" });
+        let second = json!({
+            "goal": "Build the plan handoff", "decided": ["Its own char budget"], "items": ["hand_off_phase in handoff.rs"],
+            "done_when": [{ "item": "The guide carries the contract", "proof": "Unit test | asserting it" }],
+            "owned_paths": ["src/handoff.rs"], "forbidden_paths": ["src/router"], "depends_on": ["M1 summary errors"], "exposes": ["handoff::hand_off_phase"],
+            "memory_ids": [short, long], "risk": "medium",
+        });
+        let plan = crate::plans::create(store, repo, &json!({ "title": "SPM", "milestones": [{ "title": "M", "phases": [{ "title": "First", "contract": first }, { "title": "Second", "contract": second }] }] })).unwrap();
+        let m = &plan.milestones[0];
+        crate::plans::approve(store, repo, plan.id, &[(m.id, m.rev)], "me", None, &crate::plans::render(&plan, None)).unwrap();
+        let first = m.phases[0].id;
+        crate::plans::start_phase(store, repo, first).unwrap();
+        crate::plans::move_phase(store, repo, first, agentops_graph::PhaseStatus::InReview, Some("Phase one summary: the ground is laid.\n\nMore detail.")).unwrap();
+        crate::plans::move_phase(store, repo, first, agentops_graph::PhaseStatus::Done, None).unwrap();
+        (plan.id, m.phases[1].id)
+    }
+
+    /// SPM2 2.1: the frozen guide carries every contract field, in the
+    /// decided order, each memory body (cut visibly when long), the earlier
+    /// done phase's report, and ends with the report instruction.
+    #[test]
+    fn a_plan_handoff_freezes_the_contract_and_the_memory_bodies() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let (plan, phase) = phase_plan(&store, "r");
+        crate::plans::start_phase(&store, "r", phase).unwrap();
+        let done = hand_off_phase(&store, "r", plan, phase, "codex").unwrap();
+        let node = store.get_node("r", done.receipt.receipt_id).unwrap().unwrap();
+        assert_eq!(node.content.as_deref(), Some(done.guide.as_str()), "the guide is what was frozen");
+        assert_eq!(agentops_security::api_key::sha256_hex(done.guide.as_bytes()), done.receipt.content_hash);
+        assert!(!done.receipt.llm_fields && done.receipt.to_agent == "codex" && done.receipt.from_session.starts_with(&format!("plan:{plan}:p{phase}:")));
+        let g = &done.guide;
+        let in_order = ["## Goal\nBuild the plan handoff", "## Decided\n- Its own char budget", "## Items\n- hand_off_phase in handoff.rs", "| The guide carries the contract | Unit test \\| asserting it |", "Owned (change nothing else):\n- `src/handoff.rs`", "Forbidden:\n- `src/router`", "Depends on:\n- M1 summary errors", "Exposes:\n- handoff::hand_off_phase", "### Memory", "Commit and push are separate calls.", "The head of the long body.", "## Earlier phases' reports\n### Phase 1.1 First\nPhase one summary: the ground is laid.", PHASE_REPORT_INSTRUCTION];
+        let mut at = 0;
+        for part in in_order {
+            let found = g[at..].find(part).unwrap_or_else(|| panic!("{part:?} missing or out of order in:\n{g}"));
+            at += found + part.len();
+        }
+        assert!(g.contains("Risk: medium") && g.contains("phase 1.2 Second"), "{g}");
+        assert!(g.contains(&format!("{TRUNCATED} {PHASE_MEMORY_CHAR_BUDGET} of ")), "the long memory's cut is visible: {g}");
+        assert!(!g.contains(&"y".repeat(PHASE_MEMORY_CHAR_BUDGET)), "and it is cut");
+        assert!(g.trim_end().ends_with(PHASE_REPORT_INSTRUCTION), "the instruction comes last");
+        assert!(store.open_handoff_from("r", &done.receipt.from_session).unwrap().is_some_and(|h| h.from_agent == PLAN_AGENT && h.to_session.is_none()));
+
+        // The whole guide has a budget of its own, and its cut is visible
+        // too; the closing instruction survives it.
+        assert!(cut(&"z".repeat(PHASE_GUIDE_CHAR_BUDGET + 10), PHASE_GUIDE_CHAR_BUDGET).ends_with(&format!("{TRUNCATED} {PHASE_GUIDE_CHAR_BUDGET} of {} characters shown]", PHASE_GUIDE_CHAR_BUDGET + 10)));
+        assert!(PHASE_GUIDE_CHAR_BUDGET > crate::session_guide::GUIDE_CHAR_BUDGET);
+    }
+
+    /// SPM2 2.1: pending, in-review, done and failed phases are refused
+    /// with a 409, and nothing is stored: no guide node, no handoff row.
+    #[test]
+    fn a_plan_handoff_of_a_phase_that_isnt_running_is_refused_and_writes_nothing() {
+        use agentops_graph::PhaseStatus::*;
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let (plan, phase) = phase_plan(&store, "r");
+        let nodes = || store.all_nodes("r").unwrap().len();
+        let before = nodes();
+        let refused = |status| {
+            let e = hand_off_phase(&store, "r", plan, phase, "codex").unwrap_err();
+            let r = e.downcast_ref::<crate::plans::Refused>().unwrap_or_else(|| panic!("{status:?}: not a refusal: {e:#}"));
+            assert!(r.status == 409 && r.message.contains("only for a running phase"), "{status:?}: {r:?}");
+        };
+        refused(Pending);
+        crate::plans::start_phase(&store, "r", phase).unwrap();
+        crate::plans::move_phase(&store, "r", phase, InReview, None).unwrap();
+        refused(InReview);
+        crate::plans::move_phase(&store, "r", phase, Done, None).unwrap();
+        refused(Done);
+        store.move_phase("r", phase, &[Done], Failed, false, None).unwrap();
+        refused(Failed);
+        assert_eq!(nodes(), before, "no guide was stored");
+        assert!(store.handoffs("r", None).unwrap().is_empty(), "no handoff was recorded");
+
+        let e = hand_off_phase(&store, "r", plan, 999, "codex").unwrap_err();
+        assert_eq!(e.downcast_ref::<crate::plans::Refused>().map(|r| r.status), Some(404));
+        let e = hand_off_phase(&store, "r", plan, phase, "gemini").unwrap_err();
+        assert_eq!(e.downcast_ref::<crate::plans::Refused>().map(|r| r.status), Some(400));
+    }
+
+    /// SPM2 2.1: `receive` binds a plan handoff's receipt as it binds a
+    /// session's, and a restarted phase can hand off again.
+    #[test]
+    fn a_plan_handoff_is_received_like_a_session_handoff_and_a_restart_hands_off_again() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let (plan, phase) = phase_plan(&store, "r");
+        crate::plans::start_phase(&store, "r", phase).unwrap();
+        let done = hand_off_phase(&store, "r", plan, phase, "claude-code").unwrap();
+        let r = &done.receipt;
+        assert!(receive(&store, "r", "w1", "codex", r.receipt_id, &r.content_hash).unwrap_err().to_string().contains("issued to claude-code"));
+        assert_eq!(receive(&store, "r", "w1", "claude-code", r.receipt_id, &r.content_hash).unwrap(), done.guide);
+        assert!(is_bound_to(&store, "r", r.receipt_id, "w1").unwrap());
+        assert!(receive(&store, "r", "w2", "claude-code", r.receipt_id, &r.content_hash).unwrap_err().to_string().contains("already taken by session w1"));
+        assert!(session_lines(&store, "r", "w1").unwrap()[0].contains(&format!("received from {PLAN_AGENT}")));
+
+        crate::plans::move_phase(&store, "r", phase, agentops_graph::PhaseStatus::Failed, None).unwrap();
+        crate::plans::start_phase(&store, "r", phase).unwrap();
+        let again = hand_off_phase(&store, "r", plan, phase, "codex").unwrap();
+        assert_ne!(again.receipt.receipt_id, r.receipt_id, "a restarted phase gets a new receipt");
     }
 }

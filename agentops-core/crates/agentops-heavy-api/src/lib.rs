@@ -316,6 +316,7 @@ fn build_router_with_tools_flag(
         .route("/repos/{id}/plans/{plan_id}/phases", put(dashboard::add_phase_json))
         .route("/repos/{id}/plans/{plan_id}/phases/{phase_id}", put(dashboard::put_phase_json))
         .route("/repos/{id}/plans/{plan_id}/phases/{phase_id}/status", post(dashboard::phase_status_json))
+        .route("/repos/{id}/plans/{plan_id}/phases/{phase_id}/handoff", post(dashboard::phase_handoff_json))
         .route("/repos/{id}/plans/{plan_id}/approve", post(dashboard::approve_plan_json))
         .route("/libraries", get(libraries_http::list_libraries_json))
         .route("/libraries/tools/{name}", post(libraries_http::call_library_tool_json))
