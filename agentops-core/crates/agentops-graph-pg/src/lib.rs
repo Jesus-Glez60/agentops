@@ -1226,10 +1226,15 @@ impl GraphStore for PostgresGraphStore {
                 .map(|r| (r.get(0), agentops_graph::Milestone { id: r.get(1), position: r.get(2), title: r.get(3), goal: r.get(4), rev: r.get(5), approved_rev: r.get(6), approved_at: r.get(7), approved_by: r.get(8), approved_session: r.get(9), phases: Vec::new() }))
                 .collect();
             let phases = client
-                .query("SELECT p.milestone_id, p.id, p.position, p.title, p.contract, p.status, p.result, p.updated_at FROM plan_phases p JOIN plan_milestones m ON m.id = p.milestone_id WHERE p.repo = $1 AND ($2::bigint IS NULL OR m.plan_id = $2) ORDER BY p.milestone_id, p.position, p.id", &[&repo, &plan_id])
+                .query("SELECT p.milestone_id, p.id, p.position, p.title, p.contract, p.status, p.result, p.updated_at, p.base_sha, p.merge_approved_sha, p.merge_approved_by, p.merged_sha FROM plan_phases p JOIN plan_milestones m ON m.id = p.milestone_id WHERE p.repo = $1 AND ($2::bigint IS NULL OR m.plan_id = $2) ORDER BY p.milestone_id, p.position, p.id", &[&repo, &plan_id])
                 .await?
                 .iter()
-                .map(|r| (r.get(0), agentops_graph::Phase { id: r.get(1), position: r.get(2), title: r.get(3), contract: r.get(4), status: agentops_graph::PhaseStatus::from_db_str(r.get(5)).unwrap_or_default(), result: r.get(6), updated_at: r.get(7) }))
+                .map(|r| {
+                    (
+                        r.get(0),
+                        agentops_graph::Phase { id: r.get(1), position: r.get(2), title: r.get(3), contract: r.get(4), status: agentops_graph::PhaseStatus::from_db_str(r.get(5)).unwrap_or_default(), result: r.get(6), updated_at: r.get(7), base_sha: r.get(8), merge_approved_sha: r.get(9), merge_approved_by: r.get(10), merged_sha: r.get(11) },
+                    )
+                })
                 .collect();
             let links = client
                 .query("SELECT plan_id, node_id, relation FROM plan_links WHERE repo = $1 AND ($2::bigint IS NULL OR plan_id = $2) ORDER BY plan_id, node_id", &[&repo, &plan_id])
@@ -1306,25 +1311,43 @@ impl GraphStore for PostgresGraphStore {
         })
     }
 
-    fn move_phase(&self, repo: &str, phase_id: i64, from: &[agentops_graph::PhaseStatus], to: agentops_graph::PhaseStatus, needs_approval: bool, result: Option<&str>) -> Result<agentops_graph::PhaseMove> {
+    fn move_phase(&self, repo: &str, phase_id: i64, from: &[agentops_graph::PhaseStatus], to: agentops_graph::PhaseStatus, needs_approval: bool, result: Option<&str>, refs: &agentops_graph::PhaseRefs) -> Result<agentops_graph::PhaseMove> {
         use agentops_graph::{PhaseMove, PhaseStatus};
         self.rt.block_on(async {
             let mut client = self.pool.get().await?;
             let txn = client.transaction().await?;
-            let Some(row) = txn.query_opt("SELECT p.status, p.contract, m.rev, m.approved_rev FROM plan_phases p JOIN plan_milestones m ON m.id = p.milestone_id WHERE p.repo = $1 AND p.id = $2 FOR UPDATE", &[&repo, &phase_id]).await? else {
+            let Some(row) = txn.query_opt("SELECT p.status, p.contract, m.rev, m.approved_rev, p.merge_approved_sha FROM plan_phases p JOIN plan_milestones m ON m.id = p.milestone_id WHERE p.repo = $1 AND p.id = $2 FOR UPDATE", &[&repo, &phase_id]).await? else {
                 return Ok(PhaseMove::Missing);
             };
             let status = PhaseStatus::from_db_str(row.get(0)).unwrap_or_default();
-            let (contract, rev, approved_rev): (String, i64, Option<i64>) = (row.get(1), row.get(2), row.get(3));
+            let (contract, rev, approved_rev, merge_approved): (String, i64, Option<i64>, Option<String>) = (row.get(1), row.get(2), row.get(3), row.get(4));
             if !from.contains(&status) {
                 return Ok(PhaseMove::From(status));
             }
             if needs_approval && approved_rev != Some(rev) {
                 return Ok(PhaseMove::NotApproved);
             }
-            txn.execute("UPDATE plan_phases SET status = $2, result = COALESCE($3, result), updated_at = $4 WHERE id = $1", &[&phase_id, &to.as_db_str(), &result, &agentops_graph::unix_now()]).await?;
+            let (base, merged, clear) = match agentops_graph::merge_check(to, result, merge_approved, refs) {
+                Ok(written) => written,
+                Err(refused) => return Ok(refused),
+            };
+            txn.execute(
+                "UPDATE plan_phases SET status = $2, result = COALESCE($3, result), updated_at = $4, base_sha = COALESCE($5, base_sha), merged_sha = COALESCE($6, merged_sha), merge_approved_sha = CASE WHEN $7 THEN NULL ELSE merge_approved_sha END, merge_approved_by = CASE WHEN $7 THEN NULL ELSE merge_approved_by END WHERE id = $1",
+                &[&phase_id, &to.as_db_str(), &result, &agentops_graph::unix_now(), &base, &merged, &clear],
+            )
+            .await?;
             txn.commit().await?;
             Ok(PhaseMove::Moved { contract, rev })
+        })
+    }
+
+    fn approve_merge(&self, repo: &str, phase_id: i64, head_sha: &str, by: &str, result: Option<&str>, base_sha: Option<&str>) -> Result<bool> {
+        self.rt.block_on(async {
+            let client = self.pool.get().await?;
+            Ok(client
+                .execute("UPDATE plan_phases SET merge_approved_sha = $3, merge_approved_by = $4 WHERE repo = $1 AND id = $2 AND status = 'in_review' AND result IS NOT DISTINCT FROM $5 AND base_sha IS NOT DISTINCT FROM $6", &[&repo, &phase_id, &head_sha, &by, &result, &base_sha])
+                .await?
+                == 1)
         })
     }
 
@@ -1379,7 +1402,11 @@ impl GraphStore for PostgresGraphStore {
                     .await?
                     .get(0);
                 for p in &m.phases {
-                    txn.execute("INSERT INTO plan_phases (repo, milestone_id, position, title, contract, status, result, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", &[&repo, &milestone_id, &p.position, &p.title, &p.contract, &p.status.as_db_str(), &p.result, &p.updated_at]).await?;
+                    txn.execute(
+                        "INSERT INTO plan_phases (repo, milestone_id, position, title, contract, status, result, updated_at, base_sha, merge_approved_sha, merge_approved_by, merged_sha) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                        &[&repo, &milestone_id, &p.position, &p.title, &p.contract, &p.status.as_db_str(), &p.result, &p.updated_at, &p.base_sha, &p.merge_approved_sha, &p.merge_approved_by, &p.merged_sha],
+                    )
+                    .await?;
                 }
             }
             for l in &plan.links {
@@ -2799,7 +2826,7 @@ mod tests {
         let (m1, m2) = (p.milestones[0].clone(), p.milestones[1].clone());
         let a = m1.phases[0].id;
 
-        let before = store.move_phase(&repo, a, &[Pending], Running, true, None).unwrap();
+        let before = store.move_phase(&repo, a, &[Pending], Running, true, None, &Default::default()).unwrap();
         let partial = store.approve_milestones(&repo, id, &[(m1.id, 1), (m2.id, 9)], "me", Some("s1")).unwrap();
         let after_partial = read().milestones[0].approved();
         let ok = store.approve_milestones(&repo, id, &[(m1.id, 1)], "me", Some("s1")).unwrap();
@@ -2807,9 +2834,9 @@ mod tests {
         let edit = agentops_graph::NewPhase { title: "a2".into(), contract: "{}".into() };
         let edited = (store.set_phase(&repo, m1.id, Some(a), &edit).unwrap(), read().milestones[0].rev, read().milestones[0].approved());
         store.approve_milestones(&repo, id, &[(m1.id, 2)], "me", None).unwrap();
-        let started = store.move_phase(&repo, a, &[Pending], Running, true, None).unwrap();
+        let started = store.move_phase(&repo, a, &[Pending], Running, true, None, &Default::default()).unwrap();
         let locked = store.set_phase(&repo, m1.id, Some(a), &edit).unwrap();
-        let in_review = (store.move_phase(&repo, a, &[Running], InReview, false, Some("report")).unwrap(), read().milestones[0].phases[0].result.clone());
+        let in_review = (store.move_phase(&repo, a, &[Running], InReview, false, Some("report"), &Default::default()).unwrap(), read().milestones[0].phases[0].result.clone());
         let renamed = (store.update_plan(&repo, id, Some("Renamed"), None, None).unwrap(), read().milestones.iter().map(|m| m.rev).collect::<Vec<_>>());
         let imported = store.import_plan(&repo, &read()).unwrap();
         let copy = store.plans(&repo, Some(imported)).unwrap().remove(0);
@@ -2828,6 +2855,52 @@ mod tests {
         assert_eq!(renamed, (true, vec![3, 2]), "a plan edit raises every rev");
         assert_eq!((copy.milestones[0].rev, copy.milestones[0].approved_rev, copy.milestones[0].phases[0].status, copy.links.len()), (3, Some(2), InReview, 1), "an import keeps every column");
         assert_eq!(wiped, 0, "wipe_repo removes the plan rows");
+    }
+
+    /// SPM2 2.2 (ADR 0061), as on SQLite: in_review → done is refused with
+    /// no merge approval, with one for another head, and with the approved
+    /// head but no merged sha; with both it moves and records the merged
+    /// sha. The refs travel through an import, and wipe_repo clears them.
+    #[test]
+    fn nothing_reaches_done_without_a_merge_approval_for_that_head_on_postgres() {
+        use agentops_graph::{PhaseMove, PhaseRefs, PhaseStatus::*};
+        let store = require_store!();
+        let repo = unique_repo("pg-plan-merge");
+        let id = store.create_plan(&repo, "Plan", "", &[], None, &two_milestones()).unwrap();
+        let m1 = store.plans(&repo, Some(id)).unwrap()[0].milestones[0].clone();
+        let a = m1.phases[0].id;
+        let phase = || store.plans(&repo, Some(id)).unwrap()[0].milestones[0].phases[0].clone();
+        let (base, head, other, merged) = ("b".repeat(40), "h".repeat(40), "o".repeat(40), "m".repeat(40));
+        let with = |h: &str, m: Option<&str>| store.move_phase(&repo, a, &[InReview], Done, false, None, &PhaseRefs { head_sha: Some(h), merged_sha: m, ..Default::default() }).unwrap();
+        store.approve_milestones(&repo, id, &[(m1.id, 1)], "me", None).unwrap();
+        store.move_phase(&repo, a, &[Pending], Running, true, None, &PhaseRefs { base_sha: Some(&base), ..Default::default() }).unwrap();
+        let based = phase().base_sha;
+        store.move_phase(&repo, a, &[Running], InReview, false, Some("report"), &Default::default()).unwrap();
+
+        let none = with(&head, Some(&merged));
+        let other_text = store.approve_merge(&repo, a, &head, "me", Some("another report"), Some(&base)).unwrap();
+        store.approve_merge(&repo, a, &other, "me", Some("report"), Some(&base)).unwrap();
+        let other_head = with(&head, Some(&merged));
+        store.approve_merge(&repo, a, &head, "me", Some("report"), Some(&base)).unwrap();
+        let no_merged = with(&head, None);
+        let still = (phase().status, phase().merge_approved_sha);
+        let moved = with(&head, Some(&merged));
+        let p = phase();
+        let imported = store.import_plan(&repo, &store.plans(&repo, Some(id)).unwrap()[0]).unwrap();
+        let copy = store.plans(&repo, Some(imported)).unwrap()[0].milestones[0].phases[0].clone();
+        store.wipe_repo(&repo).unwrap();
+        let wiped = store.plans(&repo, None).unwrap().len();
+
+        assert_eq!(based.as_deref(), Some(base.as_str()), "the start records base_sha");
+        assert_eq!(none, PhaseMove::Unmerged { approved: None }, "no approval");
+        assert!(!other_text, "an approval of other text is refused");
+        assert_eq!(other_head, PhaseMove::Unmerged { approved: Some(other.clone()) }, "an approval for another head");
+        assert_eq!(no_merged, PhaseMove::Unmerged { approved: Some(head.clone()) }, "the approved head but no merged sha");
+        assert_eq!(still, (InReview, Some(head.clone())), "every refusal left it in review");
+        assert!(matches!(moved, PhaseMove::Moved { .. }), "{moved:?}");
+        assert_eq!((p.status, p.merged_sha.as_deref(), p.merge_approved_sha.as_deref(), p.merge_approved_by.as_deref()), (Done, Some(merged.as_str()), Some(head.as_str()), Some("me")), "merged_sha stored, the approval kept as history");
+        assert_eq!((copy.base_sha, copy.merge_approved_sha, copy.merge_approved_by, copy.merged_sha), (Some(base), Some(head), Some("me".into()), Some(merged)), "an import keeps the refs");
+        assert_eq!(wiped, 0);
     }
 
     /// An approval racing an edit of the same milestone: whichever commits
