@@ -66,6 +66,7 @@ Decisions with a recorded reason, one file each. A record exists only when its "
 | [0058](0058-stop-may-turn-back-once.md) | The Stop hook may turn a stop back once (verify gate) | H8 |
 | [0059](0059-approval-gate.md) | The human approval gate: plan first, then only the approval tier asks | Approval gate v1 |
 | [0060](0060-plans-in-the-store.md) | Plans live in the store, and only an accepted plan approves them | Super plan mode, Phase 1 |
+| [0061](0061-merge-approval-and-worker-scope.md) | A phase merges only with a stored approval of its head, and a worker gets its phase's scope | Super plan mode, Phase 2 (SPM2 2.2) |
 
 ## Pending: rationale not recorded
 
