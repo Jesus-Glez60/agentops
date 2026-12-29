@@ -490,6 +490,14 @@ fn capture_approval(payload: &Value, agent: &str) -> Option<String> {
     if let Some(merge) = agentops_mcp::plans::parse_merge_marker(&text) {
         return say(capture_merge_approval(&root, session, &merge, &text));
     }
+    if agentops_mcp::plans::last_marker_is_merge(&text) {
+        return say("a merge marker was found but couldn't be read (it needs `agentops-plan: <plan> merge: p<phase> head <full lowercase sha> onto <branch>`), so nothing was approved and the session's plan is unchanged; render the merge again with `get_plan` merge_phase.".into());
+    }
+    // A plan worker's scope is its phase's owned paths (ADR 0061); a plan it
+    // gets accepted doesn't widen it back to drift.
+    if gate_cmd::read_plan(&root, session).is_ok_and(|p| p.is_some_and(|p| p.scope.owned_only)) {
+        return say(format!("this session works under its phase's owned-paths scope, so an accepted plan doesn't replace it and nothing was approved{not_approved}."));
+    }
     let scope = gate::Scope::parse(&text);
     let mode = payload.get("permission_mode").and_then(Value::as_str).map(String::from);
     let approved = gate_cmd::ApprovedPlan { plan: text.clone(), scope: scope.clone().unwrap_or_default(), approved_at: crate::recall_eval::unix_secs(), permission_mode: mode.clone() };
@@ -1108,6 +1116,38 @@ mod tests {
         let outside = pre(dir.path(), false, "Edit", json!({ "file_path": file("src/b.rs") }));
         assert_eq!(decision(&outside), "deny");
         assert!(outside.unwrap()["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap().contains("outside this phase's owned paths"));
+
+        // Send-back item 2: the worker's own accepted plan, plain or naming
+        // a stored plan, replaces nothing and approves nothing.
+        let session_file = dir.path().join(".context").join("agentops-plans").join("sess-1.json");
+        let before = std::fs::read(&session_file).unwrap();
+        let plan = stored_plan(dir.path());
+        for text in ["# Widen\n## Scope\n- src/b.rs\n".to_string(), presented(&plan, None)] {
+            let message = system_message(accept(dir.path(), &text));
+            assert!(message.contains("owned-paths scope") && message.contains("nothing was approved"), "{message}");
+            assert_eq!(std::fs::read(&session_file).unwrap(), before, "the worker's scope file is untouched");
+        }
+        assert!(reread(dir.path(), plan.id).milestones.iter().all(|m| !m.approved()), "no milestone approved");
+        assert_eq!(decision(&pre(dir.path(), false, "Edit", json!({ "file_path": file("src/b.rs") }))), "deny", "still denied outside the owned paths");
+    }
+
+    /// Send-back item 3: a merge marker that doesn't parse (a short or
+    /// uppercase sha, a bad branch) approves nothing and is never saved as
+    /// the session's plan.
+    #[test]
+    fn a_malformed_merge_marker_approves_nothing_and_leaves_the_session_plan_alone() {
+        let dir = gated_repo(true);
+        let (plan, a) = in_review(dir.path(), "report");
+        accept(dir.path(), "# Overseer session\n## Scope\n- docs/engineering/adr\n");
+        let file = dir.path().join(".context").join("agentops-plans").join("sess-1.json");
+        let before = std::fs::read(&file).unwrap();
+        let good = merge_text(&plan, a);
+        for bad in [good.replace(HEAD, &HEAD[..12]), good.replace(HEAD, &HEAD.to_uppercase()), good.replace("onto main", "onto")] {
+            let message = system_message(accept(dir.path(), &bad));
+            assert!(message.contains("a merge marker was found but couldn't be read") && message.contains("nothing was approved"), "{message}");
+            assert_eq!(std::fs::read(&file).unwrap(), before, "the session plan is untouched");
+        }
+        assert_eq!(phase_of(dir.path(), plan.id, a).merge_approved_sha, None);
     }
 
     /// SPM2 2.2: a remote repo approves a merge through the existing

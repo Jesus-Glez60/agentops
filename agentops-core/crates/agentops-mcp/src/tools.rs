@@ -509,7 +509,7 @@ fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "set_phase_status",
-            description: "Moves a phase: pending → running, running → in_review or failed, in_review → done, failed or running (sent back), failed → running. Every other move is refused. A move to running needs the milestone approved at its current rev, and clears any merge approval. in_review → done needs head_sha equal to the phase's stored merge approval (recorded only when the author accepts its merge rendering through ExitPlanMode) and merged_sha, the merge commit, which is recorded; send no `result` with it, since writing one clears the approval. `result` stores the phase's report (Markdown).",
+            description: "Moves a phase: pending → running, running → in_review or failed, in_review → done, failed or running (sent back), failed → running. Every other move is refused. A move to running needs the milestone approved at its current rev, records base_sha (the base branch head the phase branch was cut from; pass the stored one again on a send-back) and clears any merge approval. in_review → done needs head_sha equal to the phase's stored merge approval (recorded only when the author accepts its merge rendering through ExitPlanMode) and merged_sha, the merge commit, which is recorded; send no `result` with it, since writing one clears the approval. `result` stores the phase's report (Markdown).",
             access: AccessMode::Full,
             annotations: WRITE_IDEMPOTENT,
             input_schema: || {
@@ -520,6 +520,7 @@ fn tool_specs() -> Vec<ToolSpec> {
                         "phase_id": { "type": "integer" },
                         "status": { "type": "string", "enum": ["running", "in_review", "done", "failed"] },
                         "result": { "type": "string" },
+                        "base_sha": { "type": "string", "description": "A move to running: the base branch head the phase branch was cut from (the full sha)." },
                         "head_sha": { "type": "string", "description": "in_review → done: the merged branch head, which must equal the stored merge approval." },
                         "merged_sha": { "type": "string", "description": "in_review → done: the merge commit's sha." },
                     },

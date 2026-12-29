@@ -498,6 +498,13 @@ pub fn parse_merge_marker(text: &str) -> Option<MergeMarker> {
     (is_sha(head) && valid_branch(branch)).then_some(MergeMarker { plan_id: plan.trim().parse().ok()?, phase_id: phase.strip_prefix('p')?.parse().ok()?, head_sha: head.to_string(), base_branch: branch.to_string() })
 }
 
+/// Whether the last marker line in `text` is of the merge kind, readable
+/// or not, so a malformed merge marker is refused rather than read as a
+/// plain plan.
+pub fn last_marker_is_merge(text: &str) -> bool {
+    text.lines().rev().find_map(marker_payload).is_some_and(|p| p.contains(" merge:"))
+}
+
 /// A branch name a marker can carry: git refuses whitespace in one, and
 /// the marker splits on it.
 fn valid_branch(branch: &str) -> bool {

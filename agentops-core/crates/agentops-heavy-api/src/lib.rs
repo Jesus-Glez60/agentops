@@ -3069,7 +3069,8 @@ mod tests {
     /// SPM2 2.2 (ADR 0061) over hosted `/mcp` in Full mode (gotcha 657635):
     /// `set_phase_status` can't move an in-review phase to done with no
     /// merge approval, or without head_sha or merged_sha; the phase stays
-    /// in review. With an approval of that head and both shas it moves.
+    /// in review. With an approval of that head and both shas it moves. A
+    /// hand start through the same tool records its base_sha.
     #[tokio::test]
     async fn set_phase_status_over_mcp_cant_mark_a_phase_done_without_its_merge_approval() {
         use agentops_graph::PhaseStatus;
@@ -3088,21 +3089,26 @@ mod tests {
         let plan = agentops_mcp::plans::create(graph.as_ref(), &repo, &json!({ "title": "P", "milestones": [{ "title": "M1", "phases": [{ "title": "a", "contract": contract }] }] })).unwrap();
         let (m1, a) = (plan.milestones[0].id, plan.milestones[0].phases[0].id);
         agentops_mcp::plans::approve(graph.as_ref(), &repo, plan.id, &[(m1, 1)], "me", None, &agentops_mcp::plans::render(&plan, None)).unwrap();
-        agentops_mcp::plans::start_phase(graph.as_ref(), &repo, a, &base).unwrap();
-        agentops_mcp::plans::move_phase(graph.as_ref(), &repo, a, PhaseStatus::InReview, Some("report"), &Default::default()).unwrap();
         let status = || agentops_mcp::plans::get(graph.as_ref(), &repo, plan.id).unwrap().milestones[0].phases[0].status;
         let teams = TeamStore::open_in_memory().unwrap();
         teams.set_mcp_access_mode(&user.tenant, "full").unwrap();
         let app = build_router(store, secrets, None, None, None, PathBuf::from("unused-docbrain-dir"), Some(accounts), Some(teams), test_indexing_store(), checkouts.path().to_path_buf(), None);
-        let done = |extra: Value| {
-            let mut arguments = json!({ "path": "plan-repo", "phase_id": a, "status": "done" });
+        let set_status = |to: &str, extra: Value| {
+            let mut arguments = json!({ "path": "plan-repo", "phase_id": a, "status": to });
             arguments.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             let mut req = mcp_request("tools/call", json!({ "name": "set_phase_status", "arguments": arguments }), 1);
             req.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
             let app = app.clone();
             async move { body_json(app.oneshot(req).await.unwrap()).await }
         };
+        let done = |extra: Value| set_status("done", extra);
         let text = |body: &Value| body["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
+
+        // A hand start through the tool records base_sha (send-back item 1).
+        let body = set_status("running", json!({ "base_sha": base })).await;
+        assert_eq!(body["result"]["isError"], false, "{body:?}");
+        assert_eq!(agentops_mcp::plans::get(graph.as_ref(), &repo, plan.id).unwrap().milestones[0].phases[0].base_sha.as_deref(), Some(base.as_str()), "set_phase_status running stored base_sha");
+        agentops_mcp::plans::move_phase(graph.as_ref(), &repo, a, PhaseStatus::InReview, Some("report"), &Default::default()).unwrap();
 
         for (extra, why) in [(json!({ "head_sha": head, "merged_sha": merged }), "no merge approval"), (json!({}), "needs head_sha"), (json!({ "merged_sha": merged }), "needs head_sha")] {
             let body = done(extra.clone()).await;

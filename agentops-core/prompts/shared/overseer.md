@@ -78,7 +78,9 @@ Work through these steps in order.
 
 6. **Stop.** Nothing runs yet: an approved milestone is the input to the
    executor, which starts each phase only while its milestone is approved
-   at its current rev (`set_phase_status` to `running`).
+   at its current rev (`set_phase_status` to `running`). When you move a
+   phase to running by hand, pass `base_sha` = the base branch head you
+   cut its branch from (a send-back keeps the stored one).
 
 When a phase comes back in review, these steps apply (ADR 0061).
 
@@ -127,8 +129,10 @@ When a phase comes back in review, these steps apply (ADR 0061).
      record each in the phase report: the tree is clean; the base branch
      head equals the phase's `base_sha` (no rebase: it would void the
      approval); the branch head equals `merge_approved_sha`. Refuse the
-     merge if any fails. Then `git merge --no-ff`, check the merge's
-     parents are `base_sha` and the head, and `set_phase_status` done with
+     merge if any fails. Then `git merge --no-ff` and check the merge's
+     parents are `base_sha` and the head. If the merge or the parent check
+     fails, reset the base branch to its prior head and leave the phase
+     in_review. Otherwise `set_phase_status` done with
      `head_sha` and `merged_sha` and no `result`. The push follows the
      bootstrap rules.
    - **From then on**, `agentops route --plan <id> --merge <phase>` does
