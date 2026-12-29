@@ -902,7 +902,10 @@ impl Milestone {
 
 /// A milestone's phase. `contract` is JSON text, whose shape
 /// `agentops_mcp::plans` owns; status and result are execution state and
-/// don't change the milestone's `rev`.
+/// don't change the milestone's `rev`. The shas are git refs the executor
+/// reports (SPM2 2.2, ADR 0061): the base it started from, the branch head
+/// the author approved for merging (and who approved it), and the merge
+/// commit recorded when the phase moved to done.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Phase {
     pub id: i64,
@@ -912,6 +915,25 @@ pub struct Phase {
     pub status: PhaseStatus,
     pub result: Option<String>,
     pub updated_at: i64,
+    #[serde(default)]
+    pub base_sha: Option<String>,
+    #[serde(default)]
+    pub merge_approved_sha: Option<String>,
+    #[serde(default)]
+    pub merge_approved_by: Option<String>,
+    #[serde(default)]
+    pub merged_sha: Option<String>,
+}
+
+/// The git refs a phase move carries (ADR 0061). A move to running records
+/// `base_sha` when given; a move to done needs `head_sha` equal to the
+/// stored merge approval and a `merged_sha`, which it records. Both are
+/// caller-asserted: the store can't see git.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhaseRefs<'a> {
+    pub base_sha: Option<&'a str>,
+    pub head_sha: Option<&'a str>,
+    pub merged_sha: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -990,7 +1012,32 @@ pub enum PhaseMove {
     From(PhaseStatus),
     /// Refused: the move needs the milestone approved at its current `rev`.
     NotApproved,
+    /// Refused: a move to done needs a stored merge approval for exactly
+    /// the given `head_sha`, and a `merged_sha`. `approved` is the head the
+    /// stored approval names, if any (a result written with the move
+    /// clears it first).
+    Unmerged { approved: Option<String> },
     Missing,
+}
+
+/// The merge rule both stores' `move_phase` apply once the status and
+/// milestone checks pass (ADR 0061). A move to running or a result write
+/// clears the merge approval, so the approval only ever covers the state
+/// the author saw. A move to done needs `head_sha` equal to the approval
+/// still standing and a `merged_sha`; else `Unmerged`. Returns what the
+/// write sets: the base sha (moves to running), the merged sha (done), and
+/// whether to clear the approval.
+pub fn merge_check<'a>(to: PhaseStatus, result: Option<&str>, merge_approved: Option<String>, refs: &PhaseRefs<'a>) -> std::result::Result<(Option<&'a str>, Option<&'a str>, bool), PhaseMove> {
+    let clear = to == PhaseStatus::Running || result.is_some();
+    if to == PhaseStatus::Done {
+        let approved = merge_approved.filter(|_| !clear);
+        if approved.is_none() || refs.head_sha != approved.as_deref() || refs.merged_sha.is_none_or(str::is_empty) {
+            return Err(PhaseMove::Unmerged { approved });
+        }
+    }
+    let base = refs.base_sha.filter(|_| to == PhaseStatus::Running);
+    let merged = refs.merged_sha.filter(|_| to == PhaseStatus::Done);
+    Ok((base, merged, clear))
 }
 
 /// Now, in unix seconds: plan rows' clock on both stores.
@@ -1587,8 +1634,17 @@ pub trait GraphStore {
     /// Moves a phase to `to` when its status is one of `from`, and, with
     /// `needs_approval`, only while its milestone is approved at the
     /// current `rev`: check and write in one transaction. `result`, when
-    /// given, replaces the stored one.
-    fn move_phase(&self, repo: &str, phase_id: i64, from: &[PhaseStatus], to: PhaseStatus, needs_approval: bool, result: Option<&str>) -> Result<PhaseMove>;
+    /// given, replaces the stored one. A move to running records
+    /// `refs.base_sha` when given and clears the merge approval, as does
+    /// any result write. A move to done is refused (`Unmerged`) unless
+    /// `refs.head_sha` equals the stored merge approval and
+    /// `refs.merged_sha` is given, which it then records (ADR 0061).
+    fn move_phase(&self, repo: &str, phase_id: i64, from: &[PhaseStatus], to: PhaseStatus, needs_approval: bool, result: Option<&str>, refs: &PhaseRefs) -> Result<PhaseMove>;
+    /// Records the author's merge approval of an in-review phase at
+    /// `head_sha`, by `by`, in one conditional write: only while the phase
+    /// is in review with exactly this stored `result` and `base_sha`, the
+    /// ones the accepted merge rendering showed. False otherwise.
+    fn approve_merge(&self, repo: &str, phase_id: i64, head_sha: &str, by: &str, result: Option<&str>, base_sha: Option<&str>) -> Result<bool>;
     /// Approves each `(milestone_id, rev)` of the plan, all or none: one
     /// transaction, a conditional write per milestone. Returns the ids that
     /// weren't at that `rev` (or aren't the plan's); empty means approved.

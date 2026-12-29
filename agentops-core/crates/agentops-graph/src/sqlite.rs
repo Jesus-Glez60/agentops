@@ -587,6 +587,15 @@ const MIGRATIONS_SLICE: &[M<'_>] = &[
             UNIQUE (plan_id, node_id, relation)
         );",
     ),
+    // A phase's git refs (SPM2 2.2, ADR 0061): the base it started from,
+    // the head the author approved for merging and who approved it, and
+    // the merge commit recorded at done.
+    M::up(
+        "ALTER TABLE plan_phases ADD COLUMN base_sha TEXT;
+        ALTER TABLE plan_phases ADD COLUMN merge_approved_sha TEXT;
+        ALTER TABLE plan_phases ADD COLUMN merge_approved_by TEXT;
+        ALTER TABLE plan_phases ADD COLUMN merged_sha TEXT;",
+    ),
 ];
 
 /// An unbound handoff still waiting for its incoming session: the one rule
@@ -1403,9 +1412,14 @@ impl GraphStore for SqliteGraphStore {
         let milestones = stmt
             .query_map(rusqlite::params![repo, plan_id], |r| Ok((r.get(0)?, crate::Milestone { id: r.get(1)?, position: r.get(2)?, title: r.get(3)?, goal: r.get(4)?, rev: r.get(5)?, approved_rev: r.get(6)?, approved_at: r.get(7)?, approved_by: r.get(8)?, approved_session: r.get(9)?, phases: Vec::new() })))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut stmt = self.conn.prepare("SELECT p.milestone_id, p.id, p.position, p.title, p.contract, p.status, p.result, p.updated_at FROM plan_phases p JOIN plan_milestones m ON m.id = p.milestone_id WHERE p.repo = ?1 AND (?2 IS NULL OR m.plan_id = ?2) ORDER BY p.milestone_id, p.position, p.id")?;
+        let mut stmt = self.conn.prepare("SELECT p.milestone_id, p.id, p.position, p.title, p.contract, p.status, p.result, p.updated_at, p.base_sha, p.merge_approved_sha, p.merge_approved_by, p.merged_sha FROM plan_phases p JOIN plan_milestones m ON m.id = p.milestone_id WHERE p.repo = ?1 AND (?2 IS NULL OR m.plan_id = ?2) ORDER BY p.milestone_id, p.position, p.id")?;
         let phases = stmt
-            .query_map(rusqlite::params![repo, plan_id], |r| Ok((r.get(0)?, crate::Phase { id: r.get(1)?, position: r.get(2)?, title: r.get(3)?, contract: r.get(4)?, status: crate::PhaseStatus::from_db_str(&r.get::<_, String>(5)?).unwrap_or_default(), result: r.get(6)?, updated_at: r.get(7)? })))?
+            .query_map(rusqlite::params![repo, plan_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    crate::Phase { id: r.get(1)?, position: r.get(2)?, title: r.get(3)?, contract: r.get(4)?, status: crate::PhaseStatus::from_db_str(&r.get::<_, String>(5)?).unwrap_or_default(), result: r.get(6)?, updated_at: r.get(7)?, base_sha: r.get(8)?, merge_approved_sha: r.get(9)?, merge_approved_by: r.get(10)?, merged_sha: r.get(11)? },
+                ))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut stmt = self.conn.prepare("SELECT plan_id, node_id, relation FROM plan_links WHERE repo = ?1 AND (?2 IS NULL OR plan_id = ?2) ORDER BY plan_id, rowid")?;
         let links = stmt.query_map(rusqlite::params![repo, plan_id], |r| Ok((r.get(0)?, crate::PlanLink { node_id: r.get(1)?, relation: r.get(2)? })))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1475,12 +1489,14 @@ impl GraphStore for SqliteGraphStore {
         Ok(edit)
     }
 
-    fn move_phase(&self, repo: &str, phase_id: i64, from: &[crate::PhaseStatus], to: crate::PhaseStatus, needs_approval: bool, result: Option<&str>) -> Result<crate::PhaseMove> {
+    fn move_phase(&self, repo: &str, phase_id: i64, from: &[crate::PhaseStatus], to: crate::PhaseStatus, needs_approval: bool, result: Option<&str>, refs: &crate::PhaseRefs) -> Result<crate::PhaseMove> {
         let tx = self.conn.unchecked_transaction()?;
         let row = tx
-            .query_row("SELECT p.status, p.contract, m.rev, m.approved_rev FROM plan_phases p JOIN plan_milestones m ON m.id = p.milestone_id WHERE p.repo = ?1 AND p.id = ?2", rusqlite::params![repo, phase_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?)))
+            .query_row("SELECT p.status, p.contract, m.rev, m.approved_rev, p.merge_approved_sha FROM plan_phases p JOIN plan_milestones m ON m.id = p.milestone_id WHERE p.repo = ?1 AND p.id = ?2", rusqlite::params![repo, phase_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<String>>(4)?))
+            })
             .optional()?;
-        let Some((status, contract, rev, approved_rev)) = row else { return Ok(crate::PhaseMove::Missing) };
+        let Some((status, contract, rev, approved_rev, merge_approved)) = row else { return Ok(crate::PhaseMove::Missing) };
         let status = crate::PhaseStatus::from_db_str(&status).unwrap_or_default();
         if !from.contains(&status) {
             return Ok(crate::PhaseMove::From(status));
@@ -1488,9 +1504,23 @@ impl GraphStore for SqliteGraphStore {
         if needs_approval && approved_rev != Some(rev) {
             return Ok(crate::PhaseMove::NotApproved);
         }
-        tx.execute("UPDATE plan_phases SET status = ?2, result = COALESCE(?3, result), updated_at = ?4 WHERE id = ?1", rusqlite::params![phase_id, to.as_db_str(), result, crate::unix_now()])?;
+        let (base, merged, clear) = match crate::merge_check(to, result, merge_approved, refs) {
+            Ok(written) => written,
+            Err(refused) => return Ok(refused),
+        };
+        tx.execute(
+            "UPDATE plan_phases SET status = ?2, result = COALESCE(?3, result), updated_at = ?4, base_sha = COALESCE(?5, base_sha), merged_sha = COALESCE(?6, merged_sha), merge_approved_sha = CASE WHEN ?7 THEN NULL ELSE merge_approved_sha END, merge_approved_by = CASE WHEN ?7 THEN NULL ELSE merge_approved_by END WHERE id = ?1",
+            rusqlite::params![phase_id, to.as_db_str(), result, crate::unix_now(), base, merged, clear],
+        )?;
         tx.commit()?;
         Ok(crate::PhaseMove::Moved { contract, rev })
+    }
+
+    fn approve_merge(&self, repo: &str, phase_id: i64, head_sha: &str, by: &str, result: Option<&str>, base_sha: Option<&str>) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE plan_phases SET merge_approved_sha = ?3, merge_approved_by = ?4 WHERE repo = ?1 AND id = ?2 AND status = 'in_review' AND result IS ?5 AND base_sha IS ?6",
+            rusqlite::params![repo, phase_id, head_sha, by, result, base_sha],
+        )? == 1)
     }
 
     fn approve_milestones(&self, repo: &str, plan_id: i64, revs: &[(i64, i64)], by: &str, session: Option<&str>) -> Result<Vec<i64>> {
@@ -1528,7 +1558,10 @@ impl GraphStore for SqliteGraphStore {
             )?;
             let milestone_id = tx.last_insert_rowid();
             for p in &m.phases {
-                tx.execute("INSERT INTO plan_phases (repo, milestone_id, position, title, contract, status, result, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", rusqlite::params![repo, milestone_id, p.position, p.title, p.contract, p.status.as_db_str(), p.result, p.updated_at])?;
+                tx.execute(
+                    "INSERT INTO plan_phases (repo, milestone_id, position, title, contract, status, result, updated_at, base_sha, merge_approved_sha, merge_approved_by, merged_sha) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    rusqlite::params![repo, milestone_id, p.position, p.title, p.contract, p.status.as_db_str(), p.result, p.updated_at, p.base_sha, p.merge_approved_sha, p.merge_approved_by, p.merged_sha],
+                )?;
             }
         }
         for l in &plan.links {
@@ -3250,7 +3283,7 @@ mod tests {
         let (m1, m2) = (read().milestones[0].clone(), read().milestones[1].clone());
         let a = m1.phases[0].id;
 
-        assert_eq!(store.move_phase("r", a, &[Pending], Running, true, None).unwrap(), PhaseMove::NotApproved, "unapproved: no start");
+        assert_eq!(store.move_phase("r", a, &[Pending], Running, true, None, &Default::default()).unwrap(), PhaseMove::NotApproved, "unapproved: no start");
         assert_eq!(store.approve_milestones("r", id, &[(m1.id, 1), (m2.id, 9)], "me", Some("s1")).unwrap(), vec![m2.id], "one stale rev");
         assert!(!read().milestones[0].approved(), "all or none: the fresh one wasn't approved either");
         assert!(store.approve_milestones("r", id, &[(m1.id, 1)], "me", Some("s1")).unwrap().is_empty());
@@ -3260,12 +3293,12 @@ mod tests {
         let edit = crate::NewPhase { title: "a2".into(), contract: "{}".into() };
         assert_eq!(store.set_phase("r", m1.id, Some(a), &edit).unwrap(), PhaseEdit::Written(a));
         assert_eq!((read().milestones[0].rev, read().milestones[0].approved()), (2, false), "an edited contract unapproves");
-        assert_eq!(store.move_phase("r", a, &[Pending], Running, true, None).unwrap(), PhaseMove::NotApproved);
+        assert_eq!(store.move_phase("r", a, &[Pending], Running, true, None, &Default::default()).unwrap(), PhaseMove::NotApproved);
         assert!(store.approve_milestones("r", id, &[(m1.id, 2)], "me", None).unwrap().is_empty());
-        assert_eq!(store.move_phase("r", a, &[Pending], Running, true, None).unwrap(), PhaseMove::Moved { contract: "{}".into(), rev: 2 }, "approved at the current rev: it starts");
+        assert_eq!(store.move_phase("r", a, &[Pending], Running, true, None, &Default::default()).unwrap(), PhaseMove::Moved { contract: "{}".into(), rev: 2 }, "approved at the current rev: it starts");
         assert_eq!(store.set_phase("r", m1.id, Some(a), &edit).unwrap(), PhaseEdit::Locked(Running), "a running phase's contract can't change");
-        assert_eq!(store.move_phase("r", a, &[Pending], Running, true, None).unwrap(), PhaseMove::From(Running));
-        assert_eq!(store.move_phase("r", a, &[Running], InReview, false, Some("report")).unwrap(), PhaseMove::Moved { contract: "{}".into(), rev: 2 });
+        assert_eq!(store.move_phase("r", a, &[Pending], Running, true, None, &Default::default()).unwrap(), PhaseMove::From(Running));
+        assert_eq!(store.move_phase("r", a, &[Running], InReview, false, Some("report"), &Default::default()).unwrap(), PhaseMove::Moved { contract: "{}".into(), rev: 2 });
         assert_eq!(read().milestones[0].phases[0].result.as_deref(), Some("report"));
         assert_eq!(read().milestones[0].rev, 2, "status and result don't change rev");
 
@@ -3275,7 +3308,7 @@ mod tests {
         assert!(store.update_plan("r", id, Some("Renamed"), None, None).unwrap());
         assert_eq!(read().milestones.iter().map(|m| (m.rev, m.approved())).collect::<Vec<_>>(), vec![(3, false), (3, false), (2, false)], "a plan edit raises every rev");
         assert_eq!(store.set_phase("other", m1.id, Some(a), &edit).unwrap(), PhaseEdit::Missing, "another repo can't edit it");
-        assert_eq!(store.move_phase("other", a, &[InReview], Done, false, None).unwrap(), PhaseMove::Missing);
+        assert_eq!(store.move_phase("other", a, &[InReview], Done, false, None, &Default::default()).unwrap(), PhaseMove::Missing);
         assert!(!store.update_plan("other", id, Some("x"), None, None).unwrap());
     }
 
@@ -3285,9 +3318,18 @@ mod tests {
         let id = store.create_plan("r", "Plan", "", &[], None, &two_milestones()).unwrap();
         let m1 = store.plans("r", Some(id)).unwrap()[0].milestones[0].clone();
         store.approve_milestones("r", id, &[(m1.id, 1)], "me", Some("s1")).unwrap();
-        store.move_phase("r", m1.phases[0].id, &[crate::PhaseStatus::Pending], crate::PhaseStatus::Running, true, None).unwrap();
+        // The first phase carries every git ref: base, approval and merge.
+        let (a, b) = (m1.phases[0].id, m1.phases[1].id);
+        let (base, head, merged) = ("b".repeat(40), "h".repeat(40), "m".repeat(40));
+        store.move_phase("r", a, &[crate::PhaseStatus::Pending], crate::PhaseStatus::Running, true, None, &crate::PhaseRefs { base_sha: Some(&base), ..Default::default() }).unwrap();
+        store.move_phase("r", a, &[crate::PhaseStatus::Running], crate::PhaseStatus::InReview, false, Some("report"), &Default::default()).unwrap();
+        assert!(store.approve_merge("r", a, &head, "me", Some("report"), Some(&base)).unwrap());
+        store.move_phase("r", a, &[crate::PhaseStatus::InReview], crate::PhaseStatus::Done, false, None, &crate::PhaseRefs { head_sha: Some(&head), merged_sha: Some(&merged), ..Default::default() }).unwrap();
+        store.move_phase("r", b, &[crate::PhaseStatus::Pending], crate::PhaseStatus::Running, true, None, &Default::default()).unwrap();
         store.link_plan("r", id, 7, "decision").unwrap();
         let original = store.plans("r", Some(id)).unwrap().remove(0);
+        let p = &original.milestones[0].phases[0];
+        assert_eq!((p.base_sha.as_deref(), p.merge_approved_sha.as_deref(), p.merge_approved_by.as_deref(), p.merged_sha.as_deref()), (Some(base.as_str()), Some(head.as_str()), Some("me"), Some(merged.as_str())));
         let target = SqliteGraphStore::open_in_memory().unwrap();
         target.create_plan("r", "Already there", "", &[], None, &two_milestones()).unwrap();
         let copied = target.plans("r", Some(target.import_plan("r", &original).unwrap())).unwrap().remove(0);
@@ -3304,5 +3346,40 @@ mod tests {
         };
         assert_ne!(copied.id, original.id, "new ids");
         assert_eq!(strip(&copied), strip(&original), "every other column kept, approval and status included");
+    }
+
+    /// SPM2 2.2 (ADR 0061): in_review → done is refused with no merge
+    /// approval, with one for another head, and with the approved head but
+    /// no merged sha; with both it moves and records the merged sha.
+    #[test]
+    fn nothing_reaches_done_without_a_merge_approval_for_that_head_on_sqlite() {
+        use crate::{PhaseMove, PhaseRefs, PhaseStatus::*};
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let id = store.create_plan("r", "Plan", "", &[], None, &two_milestones()).unwrap();
+        let m1 = store.plans("r", Some(id)).unwrap()[0].milestones[0].clone();
+        let a = m1.phases[0].id;
+        let phase = || store.plans("r", Some(id)).unwrap()[0].milestones[0].phases[0].clone();
+        let (base, head, other, merged) = ("b".repeat(40), "h".repeat(40), "o".repeat(40), "m".repeat(40));
+        store.approve_milestones("r", id, &[(m1.id, 1)], "me", None).unwrap();
+        store.move_phase("r", a, &[Pending], Running, true, None, &PhaseRefs { base_sha: Some(&base), ..Default::default() }).unwrap();
+        assert_eq!(phase().base_sha.as_deref(), Some(base.as_str()), "the start records base_sha");
+        store.move_phase("r", a, &[Running], InReview, false, Some("report"), &Default::default()).unwrap();
+        let done = |refs: PhaseRefs| store.move_phase("r", a, &[InReview], Done, false, None, &refs).unwrap();
+
+        assert_eq!(done(PhaseRefs { head_sha: Some(&head), merged_sha: Some(&merged), ..Default::default() }), PhaseMove::Unmerged { approved: None }, "no approval");
+        assert!(!store.approve_merge("r", a, &head, "me", Some("another report"), Some(&base)).unwrap(), "an approval of other text is refused");
+        assert!(store.approve_merge("r", a, &other, "me", Some("report"), Some(&base)).unwrap());
+        assert_eq!(done(PhaseRefs { head_sha: Some(&head), merged_sha: Some(&merged), ..Default::default() }), PhaseMove::Unmerged { approved: Some(other.clone()) }, "an approval for another head");
+        assert!(store.approve_merge("r", a, &head, "me", Some("report"), Some(&base)).unwrap());
+        assert_eq!(done(PhaseRefs { head_sha: Some(&head), ..Default::default() }), PhaseMove::Unmerged { approved: Some(head.clone()) }, "the approved head but no merged sha");
+        assert_eq!(done(PhaseRefs { head_sha: Some(&head), merged_sha: Some(""), ..Default::default() }), PhaseMove::Unmerged { approved: Some(head.clone()) }, "an empty merged sha");
+        assert_eq!(store.move_phase("r", a, &[InReview], Done, false, Some("rewritten"), &PhaseRefs { head_sha: Some(&head), merged_sha: Some(&merged), ..Default::default() }).unwrap(), PhaseMove::Unmerged { approved: None }, "a result written with the move clears the approval first");
+        assert_eq!(phase().status, InReview, "every refusal left it in review");
+        assert_eq!(phase().merge_approved_sha.as_deref(), Some(head.as_str()), "and a refused write changed nothing");
+
+        assert!(matches!(done(PhaseRefs { head_sha: Some(&head), merged_sha: Some(&merged), ..Default::default() }), PhaseMove::Moved { .. }));
+        let p = phase();
+        assert_eq!((p.status, p.merged_sha.as_deref(), p.merge_approved_sha.as_deref(), p.merge_approved_by.as_deref(), p.result.as_deref()), (Done, Some(merged.as_str()), Some(head.as_str()), Some("me"), Some("report")), "merged_sha stored, the approval kept as history");
+        assert!(!store.approve_merge("r", a, &head, "me", Some("report"), Some(&base)).unwrap(), "only an in-review phase can be approved");
     }
 }

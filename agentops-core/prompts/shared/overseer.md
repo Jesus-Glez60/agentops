@@ -78,4 +78,77 @@ Work through these steps in order.
 
 6. **Stop.** Nothing runs yet: an approved milestone is the input to the
    executor, which starts each phase only while its milestone is approved
-   at its current rev (`set_phase_status` to `running`).
+   at its current rev (`set_phase_status` to `running`). When you move a
+   phase to running by hand, pass `base_sha` = the base branch head you
+   cut its branch from (a send-back keeps the stored one).
+
+When a phase comes back in review, these steps apply (ADR 0061).
+
+7. **Review, then present the merge.** Delegate the review to a fresh
+   session that isn't the phase's author. Once it approves, read the
+   phase branch's head sha, then call `get_plan` with `merge_phase` (the
+   phase id), `head_sha` (the full sha) and `base_branch`. The rendering
+   shows the base branch, base sha, head sha and the stored phase report
+   verbatim, and ends with the merge marker (`agentops-plan: <id> merge:
+   p<phase> head <sha> onto <branch>`). The task-start check applies to
+   every `ExitPlanMode`, this one too, so in plan mode run recall on the
+   phase's files and invoke the `plan`, `library-docs` and `audit-plan`
+   skills with the Skill tool (tell `audit-plan` in its args that the
+   fresh-session review already ran, and give it the rendering). Then call
+   `ExitPlanMode` with that text pasted verbatim as one block, then a
+   `## Research performed` section with what recall found, a
+   `## Council verdict` section with the reviewer's verdict, and a
+   `## Scope` heading with nothing under it.
+   Accepting it approves that merge at that head and nothing else: the
+   hook leaves your session's gate scope alone. If the hook says the text
+   doesn't contain the current merge rendering, or the phase changed,
+   render again. A send-back (`set_phase_status` to `running`) or any new
+   `result` clears the approval, and a new commit on the branch needs a
+   new render, since the approval names one head. No MCP tool approves a
+   merge.
+
+8. **Merge.** Done needs `head_sha` equal to the stored approval and the
+   merge commit's `merged_sha` (`set_phase_status` done with both, and no
+   `result`, which would clear the approval). The server can't see git, so
+   before that call check that the merge commit's first parent is the
+   phase's `base_sha` and its second is the approved head. How the merge
+   itself is made depends on the phase:
+   - **The bootstrap merges (decision 927857).** Phases that land before
+     the stored approval exists (SPM2 2.1 and 2.2) merge with `git merge
+     --no-ff` only after agentops-test-remote `OVERALL PASS` (read the
+     suite's own line, never a piped grep's exit status), a fresh-session
+     review and the author's explicit OK in chat. Before the push, capture
+     server-log evidence and record the OK as a decision note (phase id,
+     head sha, the OK verbatim, date, labelled "unenforced: no stored
+     approval yet"). The push needs the author's message to say push, and
+     commit and push are separate calls.
+   - **The first stored-approval merge, by hand (SPM2 2.3).** Only after
+     2.2 is pushed, the app container serves that sha and the author has
+     reinstalled the CLI from it (confirm both shas first). Present the
+     merge as in step 7, then apply the executor's refusals yourself and
+     record each in the phase report: the tree is clean; the base branch
+     head equals the phase's `base_sha` (no rebase: it would void the
+     approval); the branch head equals `merge_approved_sha`. Refuse the
+     merge if any fails. Then `git merge --no-ff` and check the merge's
+     parents are `base_sha` and the head. If the merge or the parent check
+     fails, reset the base branch to its prior head and leave the phase
+     in_review. Otherwise `set_phase_status` done with
+     `head_sha` and `merged_sha` and no `result`. The push follows the
+     bootstrap rules.
+   - **From then on**, `agentops route --plan <id> --merge <phase>` does
+     the refusals, the merge and the done move.
+
+9. **Live checks are their own phase (decision 927784).** A building
+   phase proves its done-when on its branch; never push to main to make a
+   live check possible. Live proof is a later phase run on deployed main,
+   after the app container serves the pushed sha (and, for hook changes,
+   after the CLI is reinstalled from it). If it fails because of merged
+   code, append two new phases with `set_phase`: a revert phase that
+   reverts the merge and every merged phase depending on it (by
+   `depends_on`), newest first; then a redo phase, cut from the base after
+   the revert merges, that first reverts the revert and then fixes. Each
+   gets a review and a stored merge approval. There is no done → running
+   move and no revert marker: the original phases stay done as history.
+   A push to main deploys and empties the server log, so commit the
+   quoted log lines you rely on, with the command that found each, before
+   any push.

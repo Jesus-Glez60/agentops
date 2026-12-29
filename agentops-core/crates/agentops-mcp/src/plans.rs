@@ -15,10 +15,16 @@
 //! `plans.approve`. The check compares text, so markup the author's view
 //! hides isn't caught, and on the remote path the caller supplies the
 //! text (ADR 0060).
+//!
+//! Merging works the same way (ADR 0061): `render_merge` presents one
+//! in-review phase's stored report with its base and head shas and ends
+//! with a merge marker; `approve_merge` records the approved head after the
+//! same presented check; and the store refuses in_review → done unless the
+//! caller's `head_sha` equals that approval and a `merged_sha` is given.
 
 use std::fmt;
 
-use agentops_graph::{GraphStore, NewMilestone, NewPhase, PhaseEdit, PhaseMove, PhaseStatus, Plan};
+use agentops_graph::{GraphStore, NewMilestone, NewPhase, PhaseEdit, PhaseMove, PhaseRefs, PhaseStatus, Plan};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -99,8 +105,9 @@ pub fn parse_contract(value: &Value) -> Result<PhaseContract> {
 }
 
 /// An owned or forbidden path as stored: normalized, relative, inside the
-/// repo and outside the gate's directories; else why not.
-fn contract_path(path: &str) -> std::result::Result<String, String> {
+/// repo and outside the gate's directories; else why not. A worker's gate
+/// scope is built from paths checked by it too (ADR 0061).
+pub fn contract_path(path: &str) -> std::result::Result<String, String> {
     let path = path.trim();
     if path.starts_with('/') {
         return Err(format!("`{path}` is absolute; paths are relative to the repo"));
@@ -176,22 +183,50 @@ pub const TRANSITIONS: &[(PhaseStatus, PhaseStatus, bool)] = &[
 /// transaction; a move to `running` is the start guard, and returns the
 /// approved contract and `rev` for the executor to freeze. Refused (409)
 /// when the move isn't in the table or the milestone isn't approved at its
-/// current `rev`; 404 when there is no such phase.
-pub fn move_phase(store: &dyn GraphStore, repo: &str, phase_id: i64, to: PhaseStatus, result: Option<&str>) -> Result<(String, i64)> {
+/// current `rev`; 404 when there is no such phase. `refs` carries the git
+/// shas (ADR 0061): a move to running records `base_sha` when given, and
+/// a move to done needs `head_sha` equal to the stored merge approval and
+/// a `merged_sha` (400 when either is missing, 409 without a matching
+/// approval).
+pub fn move_phase(store: &dyn GraphStore, repo: &str, phase_id: i64, to: PhaseStatus, result: Option<&str>, refs: &PhaseRefs) -> Result<(String, i64)> {
     let from: Vec<PhaseStatus> = TRANSITIONS.iter().filter(|(_, t, _)| *t == to).map(|(f, _, _)| *f).collect();
     let needs_approval = TRANSITIONS.iter().any(|(_, t, a)| *t == to && *a);
-    match store.move_phase(repo, phase_id, &from, to, needs_approval, result)? {
+    match store.move_phase(repo, phase_id, &from, to, needs_approval, result, refs)? {
         PhaseMove::Moved { contract, rev } => Ok((contract, rev)),
         PhaseMove::From(status) => refuse(409, format!("phase {phase_id} is {}; it can't move to {}", status.as_db_str(), to.as_db_str())),
         PhaseMove::NotApproved => refuse(409, format!("phase {phase_id}'s milestone isn't approved at its current rev, so it can't start; present the plan again and have it approved")),
+        PhaseMove::Unmerged { .. } if refs.head_sha.is_none() || refs.merged_sha.is_none_or(str::is_empty) => refuse(400, format!("moving phase {phase_id} to done needs head_sha (the approved branch head) and merged_sha (the merge commit)")),
+        PhaseMove::Unmerged { approved: None } if result.is_some() => refuse(409, format!("phase {phase_id} can't move to done with a result: writing one clears the merge approval; move it without `result`")),
+        PhaseMove::Unmerged { approved: None } => refuse(409, format!("phase {phase_id} has no merge approval, so it can't move to done; present its merge rendering (`get_plan` with merge_phase) and have the author accept it")),
+        PhaseMove::Unmerged { approved: Some(sha) } => refuse(409, format!("phase {phase_id}'s merge approval is for head {sha}, not {}, so it can't move to done", refs.head_sha.unwrap_or_default())),
         PhaseMove::Missing => refuse(404, format!("no phase {phase_id} in this repo")),
     }
 }
 
-/// The start guard (Phase 2 calls it): `move_phase` to `running`.
-pub fn start_phase(store: &dyn GraphStore, repo: &str, phase_id: i64) -> Result<(PhaseContract, i64)> {
-    let (contract, rev) = move_phase(store, repo, phase_id, PhaseStatus::Running, None)?;
+/// The start guard: `move_phase` to `running`, recording `base_sha`, the
+/// base branch head the phase branch was cut from, in the same
+/// transaction (ADR 0061). A send-back passes the stored one again.
+pub fn start_phase(store: &dyn GraphStore, repo: &str, phase_id: i64, base_sha: &str) -> Result<(PhaseContract, i64)> {
+    if !is_sha(base_sha) {
+        return refuse(400, format!("base_sha `{base_sha}` isn't a git sha (40 or 64 hex characters)"));
+    }
+    let (contract, rev) = move_phase(store, repo, phase_id, PhaseStatus::Running, None, &PhaseRefs { base_sha: Some(base_sha), ..Default::default() })?;
     Ok((serde_json::from_str(&contract)?, rev))
+}
+
+/// Whether `s` is a full git object name: 40 hex characters (SHA-1) or 64
+/// (SHA-256), lowercase as git prints them.
+pub fn is_sha(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+/// An optional sha argument: absent, or a full sha (400 otherwise).
+fn sha_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if is_sha(s) => Ok(Some(s)),
+        Some(_) => refuse(400, format!("{key} must be a full git sha (40 or 64 lowercase hex characters)")),
+    }
 }
 
 fn str_list(args: &Value, key: &str) -> Result<Option<Vec<String>>> {
@@ -289,18 +324,27 @@ pub fn set_phase(store: &dyn GraphStore, repo: &str, args: &Value) -> Result<i64
     }
 }
 
-/// Moves a phase from `{phase_id, status, result?}` (`move_phase`).
+/// Moves a phase from `{phase_id, status, result?, base_sha?, head_sha?,
+/// merged_sha?}` (`move_phase`). in_review → done needs head_sha and
+/// merged_sha; base_sha counts on a move to running only.
 pub fn set_status(store: &dyn GraphStore, repo: &str, args: &Value) -> Result<(String, i64)> {
     let phase_id = id(args, "phase_id")?;
     let status = required(args, "status")?;
     let Some(to) = PhaseStatus::from_db_str(status) else { return refuse(400, format!("unknown status '{status}'")) };
-    move_phase(store, repo, phase_id, to, text(args, "result"))
+    let refs = PhaseRefs { base_sha: sha_arg(args, "base_sha")?, head_sha: sha_arg(args, "head_sha")?, merged_sha: sha_arg(args, "merged_sha")? };
+    move_phase(store, repo, phase_id, to, text(args, "result"), &refs)
 }
 
 /// `text` with every run of whitespace as one space, for comparing a
 /// rendering with text that went through a dialog.
 fn collapsed(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The one presented check, for plan and merge approvals alike: whether
+/// the accepted text contains `rendering`, whitespace aside.
+fn shows(presented: &str, rendering: &str) -> bool {
+    collapsed(presented).contains(&collapsed(rendering))
 }
 
 /// Approves each `(milestone_id, rev)` of a plan, all or none, as the gate
@@ -316,7 +360,7 @@ pub fn approve(store: &dyn GraphStore, repo: &str, plan_id: i64, revs: &[(i64, i
         return refuse(400, "no milestones to approve");
     }
     let ids: Vec<i64> = revs.iter().map(|(m, _)| *m).collect();
-    if !collapsed(presented).contains(&collapsed(&render(&plan, Some(&ids)))) {
+    if !shows(presented, &render(&plan, Some(&ids))) {
         return refuse(409, format!("the accepted text doesn't contain the current rendering of plan {plan_id} (it changed, or the text was edited), so nothing was approved; present `get_plan render` again"));
     }
     let stale = store.approve_milestones(repo, plan_id, revs, by, session)?;
@@ -432,6 +476,92 @@ pub fn parse_marker(text: &str) -> Option<(i64, Vec<(i64, i64)>)> {
     (!revs.is_empty()).then_some((plan.trim().parse().ok()?, revs))
 }
 
+/// What a merge marker names (ADR 0061): one phase of a plan, the branch
+/// head the author approves merging, and the branch it merges into. It is
+/// a second kind in the plan marker grammar: `agentops-plan: <plan> merge:
+/// p<phase> head <sha> onto <branch>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeMarker {
+    pub plan_id: i64,
+    pub phase_id: i64,
+    pub head_sha: String,
+    pub base_branch: String,
+}
+
+/// The merge marker an accepted text ends with, read like `parse_marker`:
+/// the last marker line wins, so a plan marker after it means this isn't a
+/// merge acceptance. `None` when there is none or it's malformed.
+pub fn parse_merge_marker(text: &str) -> Option<MergeMarker> {
+    let line = text.lines().rev().find_map(marker_payload)?;
+    let (plan, rest) = line.trim().trim_end_matches('`').split_once(" merge:")?;
+    let [phase, "head", head, "onto", branch] = rest.split_whitespace().collect::<Vec<_>>()[..] else { return None };
+    (is_sha(head) && valid_branch(branch)).then_some(MergeMarker { plan_id: plan.trim().parse().ok()?, phase_id: phase.strip_prefix('p')?.parse().ok()?, head_sha: head.to_string(), base_branch: branch.to_string() })
+}
+
+/// Whether the last marker line in `text` is of the merge kind, readable
+/// or not, so a malformed merge marker is refused rather than read as a
+/// plain plan.
+pub fn last_marker_is_merge(text: &str) -> bool {
+    text.lines().rev().find_map(marker_payload).is_some_and(|p| p.contains(" merge:"))
+}
+
+/// A branch name a marker can carry: git refuses whitespace in one, and
+/// the marker splits on it.
+fn valid_branch(branch: &str) -> bool {
+    !branch.is_empty() && !branch.chars().any(|c| c.is_whitespace() || c == '`')
+}
+
+/// The text an overseer presents through `ExitPlanMode` to merge one
+/// in-review phase (ADR 0061): the phase, its base branch and base sha,
+/// the head sha to merge, and the phase's stored report verbatim, never
+/// regenerated; it ends with the merge marker. Like `render`, it holds
+/// only what the approval covers, so `approve_merge` can render it again
+/// and compare. 404 for a phase not in the plan, 409 for one that isn't in
+/// review, 400 for a malformed sha or branch.
+pub fn render_merge(plan: &Plan, phase_id: i64, head_sha: &str, base_branch: &str) -> Result<String> {
+    let Some((m, p)) = plan.milestones.iter().find_map(|m| m.phases.iter().find(|p| p.id == phase_id).map(|p| (m, p))) else {
+        return refuse(404, format!("no phase {phase_id} in plan {}", plan.id));
+    };
+    if p.status != PhaseStatus::InReview {
+        return refuse(409, format!("phase {phase_id} is {}; only an in-review phase can be presented for merging", p.status.as_db_str()));
+    }
+    if !is_sha(head_sha) {
+        return refuse(400, format!("head_sha `{head_sha}` isn't a full git sha (40 or 64 lowercase hex characters)"));
+    }
+    if !valid_branch(base_branch) {
+        return refuse(400, format!("base_branch `{base_branch}` isn't a branch name"));
+    }
+    let base_sha = p.base_sha.as_deref().map_or_else(|| "not recorded".to_string(), |s| format!("`{s}`"));
+    let mut out = format!("# Merge phase {}.{}: {} (plan {}, p{phase_id})\n\n", m.position, p.position, p.title, plan.id);
+    out.push_str(&format!("- **Base branch:** `{base_branch}`\n- **Base sha:** {base_sha}\n- **Head sha:** `{head_sha}`\n\n"));
+    out.push_str("## Phase report (stored, verbatim)\n\n");
+    out.push_str(p.result.as_deref().filter(|r| !r.trim().is_empty()).unwrap_or("(no report stored)"));
+    out.push_str(&format!("\n\nApproving this merges phase p{phase_id} of plan {} at head {head_sha} into {base_branch}.\n\n", plan.id));
+    out.push_str(&format!("{MARKER} {} merge: p{phase_id} head {head_sha} onto {base_branch}\n", plan.id));
+    Ok(out)
+}
+
+/// Records the author's merge approval of one in-review phase, as the gate
+/// hook asks after an accepted `ExitPlanMode` whose marker is a merge
+/// marker. `presented` must contain the phase's current merge rendering
+/// for that head and branch (whitespace aside), with the same check as
+/// `approve`, so an edited or stale render approves nothing (409). The
+/// store then writes it only while the phase still has the report and
+/// base sha that rendering showed (409 otherwise). No MCP tool calls this
+/// (ADR 0060's self-approval reason).
+pub fn approve_merge(store: &dyn GraphStore, repo: &str, merge: &MergeMarker, by: &str, presented: &str) -> Result<()> {
+    let plan = get(store, repo, merge.plan_id)?;
+    let shown = render_merge(&plan, merge.phase_id, &merge.head_sha, &merge.base_branch)?;
+    if !shows(presented, &shown) {
+        return refuse(409, format!("the accepted text doesn't contain the current merge rendering of phase {} (it changed, or the text was edited), so nothing was approved; present `get_plan` with merge_phase again", merge.phase_id));
+    }
+    let phase = plan.milestones.iter().flat_map(|m| &m.phases).find(|p| p.id == merge.phase_id).expect("render_merge found it");
+    if !store.approve_merge(repo, merge.phase_id, &merge.head_sha, by, phase.result.as_deref(), phase.base_sha.as_deref())? {
+        return refuse(409, format!("phase {} changed since its merge rendering was presented, so nothing was approved", merge.phase_id));
+    }
+    Ok(())
+}
+
 /// A plan as JSON for tools and routes: the stored plan, each contract
 /// parsed, and each milestone's `approved` flag.
 pub fn to_json(plan: &Plan) -> Value {
@@ -439,15 +569,44 @@ pub fn to_json(plan: &Plan) -> Value {
         .milestones
         .iter()
         .map(|m| {
-            let phases: Vec<Value> = m.phases.iter().map(|p| json!({ "id": p.id, "position": p.position, "title": p.title, "status": p.status, "result": p.result, "updated_at": p.updated_at, "contract": serde_json::from_str::<Value>(&p.contract).unwrap_or(Value::Null) })).collect();
+            let phases: Vec<Value> = m
+                .phases
+                .iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id, "position": p.position, "title": p.title, "status": p.status, "result": p.result, "updated_at": p.updated_at, "contract": serde_json::from_str::<Value>(&p.contract).unwrap_or(Value::Null),
+                        "base_sha": p.base_sha, "merge_approved_sha": p.merge_approved_sha, "merge_approved_by": p.merge_approved_by, "merged_sha": p.merged_sha,
+                    })
+                })
+                .collect();
             json!({ "id": m.id, "position": m.position, "title": m.title, "goal": m.goal, "rev": m.rev, "approved": m.approved(), "approved_rev": m.approved_rev, "approved_at": m.approved_at, "approved_by": m.approved_by, "approved_session": m.approved_session, "phases": phases })
         })
         .collect();
     json!({ "id": plan.id, "title": plan.title, "goal": plan.goal, "decided": plan.decided, "created_session": plan.created_session, "created_at": plan.created_at, "updated_at": plan.updated_at, "milestones": milestones, "links": plan.links })
 }
 
+/// Shas and a merge step for tests in this crate that need a phase done.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    pub(crate) const BASE: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    pub(crate) const HEAD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    pub(crate) const MERGED: &str = "dddddddddddddddddddddddddddddddddddddddd";
+
+    /// Approves an in-review phase's merge at `HEAD` through its rendering,
+    /// as the gate does, and moves it to done with `MERGED`.
+    pub(crate) fn merge(store: &dyn GraphStore, repo: &str, phase_id: i64) {
+        let plan = store.plans(repo, None).unwrap().into_iter().find(|p| p.milestones.iter().any(|m| m.phases.iter().any(|ph| ph.id == phase_id))).unwrap();
+        let marker = MergeMarker { plan_id: plan.id, phase_id, head_sha: HEAD.into(), base_branch: "main".into() };
+        approve_merge(store, repo, &marker, "me", &render_merge(&plan, phase_id, HEAD, "main").unwrap()).unwrap();
+        move_phase(store, repo, phase_id, PhaseStatus::Done, None, &PhaseRefs { head_sha: Some(HEAD), merged_sha: Some(MERGED), ..Default::default() }).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::testing::{BASE, HEAD, MERGED};
     use super::*;
     use agentops_graph::SqliteGraphStore;
 
@@ -532,28 +691,38 @@ mod tests {
         let all = [Pending, Running, InReview, Done, Failed];
         // From pending, only running is listed, and it needs approval.
         for to in all.iter().filter(|t| **t != Running) {
-            assert_eq!(refused(move_phase(&store, "r", a, *to, None)).0, 409, "pending → {to:?}");
+            assert_eq!(refused(move_phase(&store, "r", a, *to, None, &Default::default())).0, 409, "pending → {to:?}");
         }
-        assert!(refused(start_phase(&store, "r", a)).1.contains("isn't approved"));
+        assert!(refused(start_phase(&store, "r", a, BASE)).1.contains("isn't approved"));
         approve(&store, "r", p.id, &[(m1, 1)], "me", None, &shown(&store, p.id, &[m1])).unwrap();
-        assert_eq!(start_phase(&store, "r", a).unwrap().1, 1);
-        // Walk every status and try every move from it.
+        assert_eq!(start_phase(&store, "r", a, BASE).unwrap().1, 1);
+        // Walk every status and try every move from it. Done needs a merge
+        // approval and both shas (ADR 0061), so each move carries them and
+        // an in-review phase is approved for merging first.
+        let refs = PhaseRefs { head_sha: Some(HEAD), merged_sha: Some(MERGED), ..Default::default() };
         let reach = |s: PhaseStatus| {
-            store.move_phase("r", a, &all, s, false, None).unwrap();
+            if s == Done {
+                store.move_phase("r", a, &all, InReview, false, None, &refs).unwrap();
+                assert!(store.approve_merge("r", a, HEAD, "me", None, Some(BASE)).unwrap());
+            }
+            assert!(matches!(store.move_phase("r", a, &all, s, false, None, &refs).unwrap(), PhaseMove::Moved { .. }), "reach {s:?}");
         };
         for from in all {
             for to in all {
                 reach(from);
+                if from == InReview {
+                    store.approve_merge("r", a, HEAD, "me", None, Some(BASE)).unwrap();
+                }
                 let listed = TRANSITIONS.iter().any(|(f, t, _)| *f == from && *t == to);
-                let moved = move_phase(&store, "r", a, to, None);
+                let moved = move_phase(&store, "r", a, to, None, &refs);
                 assert_eq!(moved.is_ok(), listed, "{from:?} → {to:?}: {moved:?}");
             }
         }
         // A send-back needs approval at the current rev too.
         reach(InReview);
         store.set_milestone("r", p.id, Some(m1), "M1 renamed", "").unwrap();
-        assert!(refused(move_phase(&store, "r", a, Running, None)).1.contains("isn't approved"), "an edit after approval blocks the send-back");
-        assert_eq!(refused(move_phase(&store, "r", 999, Running, None)).0, 404);
+        assert!(refused(move_phase(&store, "r", a, Running, None, &Default::default())).1.contains("isn't approved"), "an edit after approval blocks the send-back");
+        assert_eq!(refused(move_phase(&store, "r", 999, Running, None, &Default::default())).0, 404);
     }
 
     #[test]
@@ -565,7 +734,7 @@ mod tests {
         assert!(status == 409 && message.contains(&format!("m{m2}")) && !message.contains(&format!("m{m1},")), "{message}");
         assert!(!get(&store, "r", p.id).unwrap().milestones[0].approved(), "nothing approved");
         approve(&store, "r", p.id, &[(m1, 1), (m2, 1)], "me", Some("s"), &shown(&store, p.id, &[m1, m2])).unwrap();
-        start_phase(&store, "r", a).unwrap();
+        start_phase(&store, "r", a, BASE).unwrap();
         let edit = json!({ "milestone_id": m1, "phase_id": a, "title": "a", "contract": contract() });
         assert_eq!(refused(set_phase(&store, "r", &edit)).0, 409, "locked while running");
         assert_eq!(refused(approve(&store, "r", 999, &[(m1, 1)], "me", None, "")).0, 404);
@@ -616,7 +785,7 @@ mod tests {
         let reflowed = format!("# Overseer plan\n\n{}\n## Research performed\n- x\n## Scope\n", only_m1.replace('\n', "\n\n   "));
         approve(&store, "r", p.id, &[(m1, 1)], "me", None, &reflowed).unwrap();
         // A status change doesn't touch the rendering, and accepting again is a no-op.
-        store.move_phase("r", a, &[PhaseStatus::Pending], PhaseStatus::Running, true, None).unwrap();
+        store.move_phase("r", a, &[PhaseStatus::Pending], PhaseStatus::Running, true, None, &Default::default()).unwrap();
         approve(&store, "r", p.id, &[(m1, 1)], "me", None, &reflowed).unwrap();
         assert!(get(&store, "r", p.id).unwrap().milestones[0].approved());
     }
@@ -635,5 +804,119 @@ mod tests {
         assert_eq!(parse_marker("no marker here"), None);
         assert_eq!(parse_marker("agentops-plan: 3 approve: mX@1"), None, "malformed");
         assert_eq!(parse_marker("`agentops-plan: 3 approve: m4@2`"), Some((3, vec![(4, 2)])), "backticks are fine");
+    }
+
+    /// A plan whose one phase is in review with `report`, started at BASE.
+    fn in_review(store: &dyn GraphStore, report: &str) -> (Plan, i64) {
+        let p = plan(store);
+        let (m1, a) = (p.milestones[0].id, p.milestones[0].phases[0].id);
+        approve(store, "r", p.id, &[(m1, 1)], "me", None, &shown(store, p.id, &[m1])).unwrap();
+        start_phase(store, "r", a, BASE).unwrap();
+        move_phase(store, "r", a, PhaseStatus::InReview, Some(report), &Default::default()).unwrap();
+        (get(store, "r", p.id).unwrap(), a)
+    }
+
+    fn phase_of(store: &dyn GraphStore, plan_id: i64, phase_id: i64) -> agentops_graph::Phase {
+        get(store, "r", plan_id).unwrap().milestones.into_iter().flat_map(|m| m.phases).find(|p| p.id == phase_id).unwrap()
+    }
+
+    fn merge(plan_id: i64, phase_id: i64) -> MergeMarker {
+        MergeMarker { plan_id, phase_id, head_sha: HEAD.into(), base_branch: "main".into() }
+    }
+
+    /// SPM2 2.2 (ADR 0061): start_phase stores the base sha it is given; a
+    /// send-back (in review → running) and a result write each clear a
+    /// merge approval, so it only ever covers the state the author saw.
+    #[test]
+    fn base_sha_is_recorded_at_start_and_a_restart_or_a_result_write_clears_the_merge_approval() {
+        use PhaseStatus::*;
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let (p, a) = in_review(&store, "report");
+        assert_eq!(phase_of(&store, p.id, a).base_sha.as_deref(), Some(BASE), "start_phase stored base_sha");
+        assert_eq!(refused(start_phase(&store, "r", a, "not-a-sha")).0, 400);
+
+        let accepted = render_merge(&p, a, HEAD, "main").unwrap();
+        approve_merge(&store, "r", &merge(p.id, a), "me", &accepted).unwrap();
+        assert_eq!(phase_of(&store, p.id, a).merge_approved_sha.as_deref(), Some(HEAD));
+        // running → in_review → approved → running: the send-back clears it.
+        start_phase(&store, "r", a, BASE).unwrap();
+        let sent_back = phase_of(&store, p.id, a);
+        assert_eq!((sent_back.merge_approved_sha, sent_back.merge_approved_by, sent_back.base_sha.as_deref()), (None, None, Some(BASE)), "the restart cleared the approval and kept the base");
+        move_phase(&store, "r", a, InReview, None, &Default::default()).unwrap();
+        assert_eq!(phase_of(&store, p.id, a).merge_approved_sha, None, "and it doesn't come back");
+
+        // A result written after the approval clears it too.
+        approve_merge(&store, "r", &merge(p.id, a), "me", &accepted).unwrap();
+        store.move_phase("r", a, &[InReview], InReview, false, Some("a later report"), &Default::default()).unwrap();
+        assert_eq!(phase_of(&store, p.id, a).merge_approved_sha, None, "a result write cleared it");
+        let refs = PhaseRefs { head_sha: Some(HEAD), merged_sha: Some(MERGED), ..Default::default() };
+        assert!(refused(move_phase(&store, "r", a, Done, None, &refs)).1.contains("has no merge approval"));
+    }
+
+    /// SPM2 2.2: done needs both shas (400) and a stored approval of that
+    /// head (409), and then records the merged sha; a result sent with the
+    /// done move is refused, since it would clear the approval.
+    #[test]
+    fn done_needs_both_shas_and_an_approval_of_that_head() {
+        use PhaseStatus::*;
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let (p, a) = in_review(&store, "report");
+        let done = |head: Option<&str>, merged: Option<&str>, result: Option<&str>| move_phase(&store, "r", a, Done, result, &PhaseRefs { head_sha: head, merged_sha: merged, ..Default::default() });
+        assert!(refused(done(Some(HEAD), Some(MERGED), None)).1.contains("has no merge approval"));
+        approve_merge(&store, "r", &merge(p.id, a), "me", &render_merge(&p, a, HEAD, "main").unwrap()).unwrap();
+        for (head, merged) in [(None, Some(MERGED)), (Some(HEAD), None), (None, None)] {
+            assert_eq!(refused(done(head, merged, None)).0, 400, "{head:?} {merged:?}");
+        }
+        let (status, message) = refused(done(Some(MERGED), Some(MERGED), None));
+        assert!(status == 409 && message.contains(&format!("is for head {HEAD}")), "{message}");
+        assert!(refused(done(Some(HEAD), Some(MERGED), Some("new report"))).1.contains("without `result`"));
+        assert_eq!(refused(set_status(&store, "r", &json!({ "phase_id": a, "status": "done", "head_sha": "abc", "merged_sha": MERGED }))).0, 400, "a short sha");
+        set_status(&store, "r", &json!({ "phase_id": a, "status": "done", "head_sha": HEAD, "merged_sha": MERGED })).unwrap();
+        let after = phase_of(&store, p.id, a);
+        assert_eq!((after.status, after.merged_sha.as_deref(), after.result.as_deref()), (Done, Some(MERGED), Some("report")));
+        assert_eq!(to_json(&get(&store, "r", p.id).unwrap())["milestones"][0]["phases"][0]["merged_sha"], json!(MERGED));
+    }
+
+    /// SPM2 2.2: the merge rendering shows the phase, base branch, base sha,
+    /// head sha and the stored report verbatim, and ends with a marker that
+    /// parses back; only its current rendering approves, and an edited or
+    /// stale one approves nothing.
+    #[test]
+    fn a_merge_is_approved_only_through_its_current_rendering_and_its_marker_parses_back() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let report = "# Phase report\n\n| Done when | Proof |\n| --- | --- |\n| it works | `a_test` passed |\n";
+        let (p, a) = in_review(&store, report);
+        let shown = render_merge(&p, a, HEAD, "main").unwrap();
+        for part in [format!("(plan {}, p{a})", p.id), "**Base branch:** `main`".into(), format!("**Base sha:** `{BASE}`"), format!("**Head sha:** `{HEAD}`"), report.trim_end().to_string()] {
+            assert!(shown.contains(&part), "{part:?} missing from:\n{shown}");
+        }
+        assert!(shown.trim_end().ends_with(&format!("agentops-plan: {} merge: p{a} head {HEAD} onto main", p.id)), "{shown}");
+        assert_eq!(parse_merge_marker(&shown), Some(merge(p.id, a)));
+        assert_eq!(parse_marker(&shown), None, "a merge marker isn't a milestone marker");
+        assert_eq!(parse_merge_marker(&render(&p, None)), None, "and the other way round");
+        assert_eq!(parse_merge_marker(&format!("agentops-plan: 1 merge: p3 head {} onto main", &HEAD[..12])), None, "a short sha");
+        assert_eq!(parse_merge_marker(&format!("`agentops-plan: 1 merge: p3 head {HEAD} onto main`")), Some(MergeMarker { plan_id: 1, phase_id: 3, head_sha: HEAD.into(), base_branch: "main".into() }), "backticks are fine");
+        assert_eq!(refused(render_merge(&p, 999, HEAD, "main")).0, 404);
+        assert_eq!(refused(render_merge(&p, a, "HEAD", "main")).0, 400);
+
+        // An edited report, another head, a stale render: nothing approved.
+        let edited = shown.replace("passed", "failed");
+        let (status, message) = refused(approve_merge(&store, "r", &merge(p.id, a), "me", &edited));
+        assert!(status == 409 && message.contains("current merge rendering"), "{message}");
+        let other_head = MergeMarker { head_sha: MERGED.into(), ..merge(p.id, a) };
+        assert_eq!(refused(approve_merge(&store, "r", &other_head, "me", &shown)).0, 409, "the text shows another head");
+        assert_eq!(phase_of(&store, p.id, a).merge_approved_sha, None, "nothing approved");
+        // The same rendering reflowed inside a larger plan text approves.
+        let reflowed = format!("# Overseer merge\n\n{}\n## Scope\n", shown.replace('\n', "\n\n  "));
+        approve_merge(&store, "r", &merge(p.id, a), "me", &reflowed).unwrap();
+        assert_eq!(phase_of(&store, p.id, a).merge_approved_by.as_deref(), Some("me"));
+        // A send-back and a new report make the old rendering stale.
+        start_phase(&store, "r", a, BASE).unwrap();
+        move_phase(&store, "r", a, PhaseStatus::InReview, Some("a second report"), &Default::default()).unwrap();
+        assert_eq!(refused(approve_merge(&store, "r", &merge(p.id, a), "me", &shown)).0, 409, "stale render");
+        assert_eq!(phase_of(&store, p.id, a).merge_approved_sha, None);
+        // Only an in-review phase renders.
+        start_phase(&store, "r", a, BASE).unwrap();
+        assert_eq!(refused(render_merge(&get(&store, "r", p.id).unwrap(), a, HEAD, "main")).0, 409);
     }
 }

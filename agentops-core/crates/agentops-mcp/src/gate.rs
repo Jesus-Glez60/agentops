@@ -46,6 +46,11 @@ pub struct Scope {
     /// Lines left out: the gate's own directories, a path leaving the repo,
     /// or a `tool:` line too broad or naming Bash or an edit tool.
     pub dropped: Vec<String>,
+    /// A router worker's scope, built from its phase's owned paths (ADR
+    /// 0061): an edit outside `paths` is denied rather than passed as
+    /// drift. Never set by parsing a plan.
+    #[serde(default)]
+    pub owned_only: bool,
 }
 
 /// What the hook should answer.
@@ -958,6 +963,10 @@ pub fn decide(tool_name: &str, tool_input: &Value, edit_path: Option<&str>, plan
             // A subagent can't do either; `ask` gives it its one instruction.
             if subagent { "" } else { " Ask the user to allow this one call, or enter plan mode and get a plan accepted: then calls like this are allowed, and logged as drift in .context/agentops-gate-log.jsonl." }
         )),
+        // A router worker may edit only its phase's owned paths (ADR 0061).
+        (Tier::ScopedWrite | Tier::Elevated, Some(scope)) if edit && scope.owned_only && !edit_path.and_then(normalize).is_some_and(|p| scope.covers_path(&p)) => {
+            Decision::Deny(format!("AgentOps approval gate: {} is outside this phase's owned paths ({}), so this worker can't change it. Don't retry it another way: say in your report which file needs the change and why.", what(), scope.paths.join(", ")))
+        }
         // An accepted plan is the human's grant for routine work: what its
         // Scope doesn't cover passes, logged as drift. Only tier 3 asks.
         (Tier::ScopedWrite, Some(scope)) if edit && !edit_path.and_then(normalize).is_some_and(|p| scope.covers_path(&p)) => Decision::Drift(format!("{} is outside the accepted Scope", what()), key),

@@ -538,6 +538,25 @@ CREATE TABLE IF NOT EXISTS plan_phases (
     updated_at BIGINT NOT NULL
 );
 DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'idx_plan_phases_milestone') THEN CREATE INDEX idx_plan_phases_milestone ON plan_phases(milestone_id); END IF; END $$;
+-- SPM2 2.2 (ADR 0061): a phase's git refs, added once. Each ALTER runs only
+-- when its column is missing, so a replay takes no exclusive lock (gotcha
+-- 382829), as session_handoffs' "trigger" does.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'plan_phases' AND column_name = 'base_sha') THEN
+        ALTER TABLE plan_phases ADD COLUMN base_sha TEXT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'plan_phases' AND column_name = 'merge_approved_sha') THEN
+        ALTER TABLE plan_phases ADD COLUMN merge_approved_sha TEXT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'plan_phases' AND column_name = 'merge_approved_by') THEN
+        ALTER TABLE plan_phases ADD COLUMN merge_approved_by TEXT;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'plan_phases' AND column_name = 'merged_sha') THEN
+        ALTER TABLE plan_phases ADD COLUMN merged_sha TEXT;
+    END IF;
+END
+$$;
 CREATE TABLE IF NOT EXISTS plan_links (
     repo TEXT NOT NULL,
     plan_id BIGINT NOT NULL,

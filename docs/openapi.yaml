@@ -1882,7 +1882,7 @@ paths:
     post:
       tags: [Repositories]
       summary: Move a phase under the transition table
-      description: "Needs `plans.edit`. Allowed: pending → running, running → in_review or failed, in_review → done, failed or running (sent back), failed → running. A move to running needs the milestone approved at its current rev; check and move are one transaction. Anything else is 409."
+      description: "Needs `plans.edit`. Allowed: pending → running, running → in_review or failed, in_review → done, failed or running (sent back), failed → running. A move to running needs the milestone approved at its current rev; check and move are one transaction. A move to running records `base_sha` when given and clears any merge approval, as does any `result` write. in_review → done needs `head_sha` equal to the phase's stored merge approval (ADR 0061) and `merged_sha`, which is recorded; `merged_sha` is caller-asserted, since the server can't see git. Anything else is 409. The body is read after the capability check: a viewer gets 403 whatever it sends."
       security: [{ sessionOrApiKey: [] }]
       parameters:
         - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
@@ -1893,12 +1893,21 @@ paths:
         required: true
         content:
           application/json:
-            schema: { type: object, required: [status], properties: { status: { type: string, enum: [running, in_review, done, failed] }, result: { type: string, description: "The phase's report (Markdown); replaces the stored one" } } }
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [running, in_review, done, failed] }
+                result: { type: string, description: "The phase's report (Markdown); replaces the stored one and clears a merge approval" }
+                base_sha: { type: string, description: "A move to running: the base branch head the phase branch was cut from (40 or 64 hex characters)" }
+                head_sha: { type: string, description: "in_review → done: the merged branch head; must equal the stored merge approval" }
+                merged_sha: { type: string, description: "in_review → done: the merge commit" }
       responses:
-        "200": { description: Moved, content: { application/json: { schema: { type: object, properties: { phase_id: { type: integer }, status: { type: string }, rev: { type: integer } } } } } }
+        "200": { description: "Moved. The frozen contract and the phase's stored refs come back, so a remote executor starts from them", content: { application/json: { schema: { type: object, properties: { phase_id: { type: integer }, status: { type: string }, rev: { type: integer }, contract: { $ref: "#/components/schemas/PhaseContract" }, base_sha: { type: string, nullable: true }, merge_approved_sha: { type: string, nullable: true }, merged_sha: { type: string, nullable: true } } } } } }
+        "400": { description: "Malformed JSON, a non-object body, a malformed sha, or in_review → done without head_sha or merged_sha" }
         "403": { description: "The caller lacks plans.edit" }
         "404": { description: "No such phase in this plan" }
-        "409": { description: "A move not in the table, or a start on an unapproved milestone" }
+        "409": { description: "A move not in the table, a start on an unapproved milestone, or done without a merge approval of head_sha" }
 
   /repos/{id}/plans/{plan_id}/phases/{phase_id}/handoff:
     post:
@@ -1926,8 +1935,8 @@ paths:
   /repos/{id}/plans/{plan_id}/approve:
     post:
       tags: [Repositories]
-      summary: Approve milestones at the revs an accepted plan named
-      description: "Needs `plans.approve` (admin, member). The approval gate's hook calls it after the author accepts the rendered plan through ExitPlanMode (ADR 0060); no UI does. All or none: one transaction, a conditional write per milestone; any milestone not at its given rev makes it 409 and nothing is approved. `approved_by` is the caller's account (or `instance API key`), never taken from the body."
+      summary: Approve milestones at the revs an accepted plan named, or one phase's merge
+      description: "Needs `plans.approve` (admin, member). The approval gate's hook calls it after the author accepts a rendering through ExitPlanMode (ADR 0060, 0061); no UI does. Without `kind` (or with `milestones`): all or none, one transaction, a conditional write per milestone; any milestone not at its given rev makes it 409 and nothing is approved. With `kind: merge`: `presented` must contain the phase's current merge rendering (`get_plan` with merge_phase) for that head and base branch, and the phase must still be in review with the report and base sha it showed; then `merge_approved_sha` is set to `head_sha`. `approved_by` is the caller's account (or `instance API key`), never taken from the body. The body is read after the capability check: a viewer gets 403 whatever it sends."
       security: [{ sessionOrApiKey: [] }]
       parameters:
         - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
@@ -1938,18 +1947,29 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              required: [milestones, presented]
-              properties:
-                session_id: { type: string, description: The Claude Code session that accepted the plan }
-                milestones: { type: array, items: { type: object, required: [id, rev], properties: { id: { type: integer }, rev: { type: integer } } } }
-                presented: { type: string, description: "The accepted plan text. It must contain the plan's current rendering of these milestones (whitespace aside)." }
+              oneOf:
+                - type: object
+                  required: [milestones, presented]
+                  properties:
+                    kind: { type: string, enum: [milestones] }
+                    session_id: { type: string, description: The Claude Code session that accepted the plan }
+                    milestones: { type: array, items: { type: object, required: [id, rev], properties: { id: { type: integer }, rev: { type: integer } } } }
+                    presented: { type: string, description: "The accepted plan text. It must contain the plan's current rendering of these milestones (whitespace aside)." }
+                - type: object
+                  required: [kind, phase_id, head_sha, base_branch, presented]
+                  properties:
+                    kind: { type: string, enum: [merge] }
+                    session_id: { type: string, description: "The Claude Code session that accepted it (not stored)" }
+                    phase_id: { type: integer }
+                    head_sha: { type: string, description: "The branch head the merge marker named" }
+                    base_branch: { type: string, description: "The branch the merge marker named" }
+                    presented: { type: string, description: "The accepted text. It must contain the phase's current merge rendering (whitespace aside)." }
       responses:
-        "200": { description: Approved, content: { application/json: { schema: { type: object, properties: { plan_id: { type: integer }, approved: { type: array, items: { type: object, properties: { id: { type: integer }, rev: { type: integer } } } }, approved_by: { type: string } } } } } }
+        "200": { description: "Approved: `{plan_id, approved: [{id, rev}], approved_by}`, or for a merge `{plan_id, kind, phase_id, merge_approved_sha, approved_by}`", content: { application/json: { schema: { type: object, properties: { plan_id: { type: integer }, approved: { type: array, items: { type: object, properties: { id: { type: integer }, rev: { type: integer } } } }, kind: { type: string }, phase_id: { type: integer }, merge_approved_sha: { type: string }, approved_by: { type: string } } } } } }
+        "400": { description: "Malformed JSON, a non-object body, a missing field, an unknown kind, or a malformed sha or branch" }
         "403": { description: "The caller lacks plans.approve" }
-        "404": { description: "No such plan" }
-        "409": { description: "The text doesn't contain the current rendering, or a milestone changed since; nothing approved" }
-        "422": { description: "presented missing or the body malformed" }
+        "404": { description: "No such plan, or no such phase in it" }
+        "409": { description: "The text doesn't contain the current rendering, a milestone changed since, the phase isn't in review, or it changed since it was presented; nothing approved" }
 
   /activity:
     get:

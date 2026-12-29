@@ -486,7 +486,7 @@ mod tests {
         drop(store);
         let err = format!("{:#}", hand_off_phase_here(dir.path(), plan.id, phase, "codex").unwrap_err());
         assert!(err.contains("only for a running phase"), "pending: {err}");
-        agentops_mcp::plans::move_phase(agentops_mcp::open_store(dir.path()).unwrap().as_ref(), &repo, phase, PhaseStatus::Running, None).unwrap();
+        agentops_mcp::plans::move_phase(agentops_mcp::open_store(dir.path()).unwrap().as_ref(), &repo, phase, PhaseStatus::Running, None, &Default::default()).unwrap();
 
         let done = hand_off_phase_here(dir.path(), plan.id, phase, "codex").unwrap();
         assert!(done.guide.contains("| a worker can receive it | this test |"), "{}", done.guide);

@@ -81,6 +81,22 @@ pub(crate) fn write_plan(root: &Path, session: &str, plan: &ApprovedPlan) -> Res
     write_atomic(&path, &serde_json::to_vec_pretty(plan)?)
 }
 
+/// Grants a router worker session an approved plan whose Scope is its
+/// phase's owned paths (ADR 0061's worker-scope trust grant): the session
+/// may edit those files, and under those directories, new files included;
+/// an edit anywhere else is denied, not passed as drift. The paths go
+/// through the contract's path rule, so an absolute path, the whole repo,
+/// one outside it or one in the gate's own directories is refused and
+/// nothing is written. Replaces any plan the session had.
+#[allow(dead_code)] // The plan executor (SPM2 2.3) calls it; until then only tests do.
+pub(crate) fn grant_worker_scope(root: &Path, session_id: &str, owned_paths: &[String]) -> Result<()> {
+    let paths = owned_paths.iter().map(|p| agentops_mcp::plans::contract_path(p).map_err(anyhow::Error::msg)).collect::<Result<Vec<_>>>()?;
+    anyhow::ensure!(!paths.is_empty(), "a worker scope needs at least one owned path");
+    let plan = format!("# Worker scope for session {session_id}\n\nGranted by the plan executor from the phase's owned paths (ADR 0061).\n\n## Scope\n{}\n", paths.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"));
+    let scope = Scope { paths, owned_only: true, ..Scope::default() };
+    write_plan(root, session_id, &ApprovedPlan { plan, scope, approved_at: crate::recall_eval::unix_secs(), permission_mode: None })
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map(Some).with_context(|| format!("{} is unreadable; delete it or rewrite it with `agentops gate on|off`", path.display())),
@@ -257,6 +273,36 @@ mod tests {
         for bad in ["", "../x", "a/b", "a.b"] {
             assert!(read_plan(dir.path(), bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// SPM2 2.2 (ADR 0061): a granted worker scope lets the gate allow an
+    /// Edit under an owned path (a new file under an owned directory too)
+    /// and deny one outside it; a path the contract rule refuses grants
+    /// nothing.
+    #[test]
+    fn a_granted_worker_scope_allows_edits_under_owned_paths_and_denies_the_rest() {
+        use agentops_mcp::gate::{decide, Decision};
+        let dir = tempfile::tempdir().unwrap();
+        grant_worker_scope(dir.path(), "worker-1", &["src/plans.rs".into(), "./docs/adr".into()]).unwrap();
+        let plan = read_plan(dir.path(), "worker-1").unwrap().unwrap();
+        assert_eq!((plan.scope.paths.clone(), plan.scope.owned_only), (vec!["src/plans.rs".to_string(), "docs/adr".to_string()], true));
+        let edit = |path: &str| decide("Edit", &json!({ "file_path": path }), Some(path), Some(&plan.scope), None, false);
+        assert_eq!(edit("src/plans.rs"), Decision::Allow);
+        assert_eq!(edit("docs/adr/0061-new.md"), Decision::Allow, "an owned directory covers a new file under it");
+        for outside in ["src/other.rs", "docs/adr-index.md", "/etc/hosts"] {
+            assert!(matches!(edit(outside), Decision::Deny(ref r) if r.contains("outside this phase's owned paths")), "{outside}: {:?}", edit(outside));
+        }
+        assert!(matches!(decide("Write", &json!({ "file_path": "src/new.rs" }), Some("src/new.rs"), Some(&plan.scope), None, true), Decision::Deny(_)), "a worker's subagent too");
+        // An ordinary accepted plan still passes the same edit as drift.
+        let ordinary = Scope::parse("## Scope\n- src/plans.rs").unwrap();
+        assert!(matches!(decide("Edit", &json!({ "file_path": "src/other.rs" }), Some("src/other.rs"), Some(&ordinary), None, false), Decision::Drift(..)));
+
+        for bad in ["/etc", ".", "../x", ".context/agentops-gate.json", ".Claude/settings.json"] {
+            assert!(grant_worker_scope(dir.path(), "worker-2", &[bad.to_string()]).is_err(), "{bad}");
+        }
+        assert!(grant_worker_scope(dir.path(), "worker-2", &[]).is_err(), "no owned paths");
+        assert!(grant_worker_scope(dir.path(), "a/b", &["src/a.rs".into()]).is_err(), "a crafted session id");
+        assert_eq!(read_plan(dir.path(), "worker-2").unwrap(), None, "nothing written");
     }
 
     #[test]

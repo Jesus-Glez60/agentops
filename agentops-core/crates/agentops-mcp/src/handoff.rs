@@ -692,9 +692,9 @@ mod tests {
         let m = &plan.milestones[0];
         crate::plans::approve(store, repo, plan.id, &[(m.id, m.rev)], "me", None, &crate::plans::render(&plan, None)).unwrap();
         let first = m.phases[0].id;
-        crate::plans::start_phase(store, repo, first).unwrap();
-        crate::plans::move_phase(store, repo, first, agentops_graph::PhaseStatus::InReview, Some(report)).unwrap();
-        crate::plans::move_phase(store, repo, first, agentops_graph::PhaseStatus::Done, None).unwrap();
+        crate::plans::start_phase(store, repo, first, crate::plans::testing::BASE).unwrap();
+        crate::plans::move_phase(store, repo, first, agentops_graph::PhaseStatus::InReview, Some(report), &Default::default()).unwrap();
+        crate::plans::testing::merge(store, repo, first);
         (plan.id, m.phases[1].id)
     }
 
@@ -705,7 +705,7 @@ mod tests {
     fn a_plan_handoff_freezes_the_contract_and_the_memory_bodies() {
         let store = SqliteGraphStore::open_in_memory().unwrap();
         let (plan, phase) = phase_plan(&store, "r");
-        crate::plans::start_phase(&store, "r", phase).unwrap();
+        crate::plans::start_phase(&store, "r", phase, crate::plans::testing::BASE).unwrap();
         let done = hand_off_phase(&store, "r", plan, phase, "codex").unwrap();
         let node = store.get_node("r", done.receipt.receipt_id).unwrap().unwrap();
         assert_eq!(node.content.as_deref(), Some(done.guide.as_str()), "the guide is what was frozen");
@@ -745,12 +745,12 @@ mod tests {
             assert!(r.status == 409 && r.message.contains("only for a running phase"), "{status:?}: {r:?}");
         };
         refused(Pending);
-        crate::plans::start_phase(&store, "r", phase).unwrap();
-        crate::plans::move_phase(&store, "r", phase, InReview, None).unwrap();
+        crate::plans::start_phase(&store, "r", phase, crate::plans::testing::BASE).unwrap();
+        crate::plans::move_phase(&store, "r", phase, InReview, None, &Default::default()).unwrap();
         refused(InReview);
-        crate::plans::move_phase(&store, "r", phase, Done, None).unwrap();
+        crate::plans::testing::merge(&store, "r", phase);
         refused(Done);
-        store.move_phase("r", phase, &[Done], Failed, false, None).unwrap();
+        store.move_phase("r", phase, &[Done], Failed, false, None, &Default::default()).unwrap();
         refused(Failed);
         assert_eq!(nodes(), before, "no guide was stored");
         assert!(store.handoffs("r", None).unwrap().is_empty(), "no handoff was recorded");
@@ -767,7 +767,7 @@ mod tests {
     fn a_plan_handoff_is_received_like_a_session_handoff_and_a_restart_hands_off_again() {
         let store = SqliteGraphStore::open_in_memory().unwrap();
         let (plan, phase) = phase_plan(&store, "r");
-        crate::plans::start_phase(&store, "r", phase).unwrap();
+        crate::plans::start_phase(&store, "r", phase, crate::plans::testing::BASE).unwrap();
         let done = hand_off_phase(&store, "r", plan, phase, "claude-code").unwrap();
         let r = &done.receipt;
         assert!(receive(&store, "r", "w1", "codex", r.receipt_id, &r.content_hash).unwrap_err().to_string().contains("issued to claude-code"));
@@ -776,8 +776,8 @@ mod tests {
         assert!(receive(&store, "r", "w2", "claude-code", r.receipt_id, &r.content_hash).unwrap_err().to_string().contains("already taken by session w1"));
         assert!(session_lines(&store, "r", "w1").unwrap()[0].contains(&format!("received from {PLAN_AGENT}")));
 
-        crate::plans::move_phase(&store, "r", phase, agentops_graph::PhaseStatus::Failed, None).unwrap();
-        crate::plans::start_phase(&store, "r", phase).unwrap();
+        crate::plans::move_phase(&store, "r", phase, agentops_graph::PhaseStatus::Failed, None, &Default::default()).unwrap();
+        crate::plans::start_phase(&store, "r", phase, crate::plans::testing::BASE).unwrap();
         let again = hand_off_phase(&store, "r", plan, phase, "codex").unwrap();
         assert_ne!(again.receipt.receipt_id, r.receipt_id, "a restarted phase gets a new receipt");
     }
@@ -802,7 +802,7 @@ mod tests {
             "owned_paths": ["src/handoff.rs"], "memory_ids": [plain, straddle], "risk": "low",
         });
         let (plan, phase) = plan_with(&store, "r", second, &format!("Phase one summary: used {anthropic} to call the model."));
-        crate::plans::start_phase(&store, "r", phase).unwrap();
+        crate::plans::start_phase(&store, "r", phase, crate::plans::testing::BASE).unwrap();
         let g = hand_off_phase(&store, "r", plan, phase, "codex").unwrap().guide;
         for rule in ["aws-access-key-id", "gitlab-token", "anthropic-api-key"] {
             assert!(g.contains(&format!("[REDACTED:{rule}]")), "{rule} marker missing: {g}");
@@ -825,7 +825,7 @@ mod tests {
         let ids: Vec<i64> = (0..count).map(|i| memory(&store, "r", &format!("big {i}"), "m ".repeat(PHASE_MEMORY_CHAR_BUDGET))).collect();
         let second = serde_json::json!({ "goal": "a big phase", "done_when": [{ "item": "done", "proof": "a test" }], "owned_paths": ["src/a.rs"], "memory_ids": ids, "risk": "low" });
         let (plan, phase) = plan_with(&store, "r", second, "Phase one summary.");
-        crate::plans::start_phase(&store, "r", phase).unwrap();
+        crate::plans::start_phase(&store, "r", phase, crate::plans::testing::BASE).unwrap();
         let g = hand_off_phase(&store, "r", plan, phase, "codex").unwrap().guide;
         assert!(g.contains(&format!("{TRUNCATED} {PHASE_GUIDE_CHAR_BUDGET} of ")), "the whole guide's cut is visible");
         assert!(g.trim_end().ends_with(PHASE_REPORT_INSTRUCTION), "the instruction survives the cut");

@@ -1450,24 +1450,45 @@ pub(crate) async fn put_phase_json(State(state): State<AppState>, user: Option<a
     .await
 }
 
+/// A plan route's raw body as a JSON object, read after the capability
+/// check: a `Json` extractor would answer a bad body (422) before the
+/// handler could answer a viewer's 403 (gotcha 903711). Malformed JSON and
+/// a non-object are 400s with a JSON error.
+fn object_from(bytes: &[u8]) -> Result<Value, (StatusCode, Json<Value>)> {
+    let body: Value = serde_json::from_slice(bytes).map_err(|e| (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("the body isn't valid JSON: {e}") }))))?;
+    object_body(&body)?;
+    Ok(body)
+}
+
 /// `POST /repos/{id}/plans/{plan_id}/phases/{phase_id}/status` -- moves a
 /// phase under the transition table, as the `set_phase_status` tool
-/// (`plans.edit`); 409 for a move not in the table or an unapproved start.
-pub(crate) async fn phase_status_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id, phase_id)): AxumPath<(String, i64, i64)>, Query(q): Query<TenantQuery>, Json(mut body): Json<Value>) -> (StatusCode, Json<Value>) {
+/// (`plans.edit`); 409 for a move not in the table, an unapproved start,
+/// or in_review → done without a matching merge approval (ADR 0061).
+/// `base_sha` is recorded on a move to running; in_review → done needs
+/// `head_sha` and `merged_sha` (400 without them). Replies with the frozen
+/// contract and the phase's stored shas, so the executor works the same on
+/// a remote repo.
+pub(crate) async fn phase_status_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id, phase_id)): AxumPath<(String, i64, i64)>, Query(q): Query<TenantQuery>, body: axum::body::Bytes) -> (StatusCode, Json<Value>) {
     let tenant = match tenant_with(&state, &user, q.tenant.as_deref(), agentops_teams::CAP_PLANS_EDIT).await {
         Ok(t) => t,
         Err(e) => return e,
     };
-    if let Err(e) = object_body(&body) {
-        return e;
-    }
+    let mut body = match object_from(&body) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
     body["phase_id"] = json!(phase_id);
     with_plans(state, tenant, id, move |store, repo| {
         if !agentops_mcp::plans::get(store, repo, plan_id)?.milestones.iter().any(|m| m.phases.iter().any(|p| p.id == phase_id)) {
             return Err(agentops_mcp::plans::Refused { status: 404, message: format!("no phase {phase_id} in plan {plan_id}") }.into());
         }
-        let (_, rev) = agentops_mcp::plans::set_status(store, repo, &body)?;
-        Ok(json!({ "phase_id": phase_id, "status": body["status"], "rev": rev }))
+        let (contract, rev) = agentops_mcp::plans::set_status(store, repo, &body)?;
+        let plan = agentops_mcp::plans::get(store, repo, plan_id)?;
+        let phase = plan.milestones.iter().flat_map(|m| &m.phases).find(|p| p.id == phase_id);
+        Ok(json!({
+            "phase_id": phase_id, "status": body["status"], "rev": rev, "contract": serde_json::from_str::<Value>(&contract).unwrap_or(Value::Null),
+            "base_sha": phase.and_then(|p| p.base_sha.clone()), "merge_approved_sha": phase.and_then(|p| p.merge_approved_sha.clone()), "merged_sha": phase.and_then(|p| p.merged_sha.clone()),
+        }))
     })
     .await
 }
@@ -1505,26 +1526,66 @@ pub(crate) struct ApproveMilestone {
     rev: i64,
 }
 
+/// `kind: "merge"` on `/approve` (ADR 0061): what the accepted merge
+/// marker named, and the accepted text.
+#[derive(Deserialize)]
+pub(crate) struct ApproveMergeBody {
+    phase_id: i64,
+    head_sha: String,
+    base_branch: String,
+    presented: String,
+}
+
 /// `POST /repos/{id}/plans/{plan_id}/approve` -- approves milestones at the
-/// revs the accepted plan named, all or none (`plans.approve`; ADR 0060).
-/// `presented`, the accepted text, must contain the plan's current
-/// rendering of those milestones (409 otherwise; a missing field is axum's
-/// 422). The approval gate's hook calls it after an accepted
-/// `ExitPlanMode`; no UI does. `approved_by` is the caller's account,
-/// never the body; the instance-wide key has none. 409 also names
-/// milestones not at that rev.
-pub(crate) async fn approve_plan_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id)): AxumPath<(String, i64)>, Query(q): Query<TenantQuery>, Json(body): Json<ApproveBody>) -> (StatusCode, Json<Value>) {
+/// revs the accepted plan named, all or none (`plans.approve`; ADR 0060),
+/// or with `kind: "merge"` one in-review phase's merge at the head sha its
+/// merge marker named (ADR 0061). `presented`, the accepted text, must
+/// contain the plan's current rendering of those milestones, or the
+/// phase's current merge rendering (409 otherwise). The approval gate's
+/// hook calls it after an accepted `ExitPlanMode`; no UI does.
+/// `approved_by` is the caller's account, never the body; the instance-wide
+/// key has none. 409 also names milestones not at that rev, and a phase
+/// that changed since it was presented. The body is read after the
+/// capability check, so a bad one is a 400 for a member and a 403 for a
+/// viewer.
+pub(crate) async fn approve_plan_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id)): AxumPath<(String, i64)>, Query(q): Query<TenantQuery>, body: axum::body::Bytes) -> (StatusCode, Json<Value>) {
     let tenant = match tenant_with(&state, &user, q.tenant.as_deref(), agentops_teams::CAP_PLANS_APPROVE).await {
         Ok(t) => t,
         Err(e) => return e,
     };
+    let body = match object_from(&body) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
     let by = user.as_ref().map(|axum::Extension(u)| u.email.clone()).unwrap_or_else(|| "instance API key".into());
-    let revs: Vec<(i64, i64)> = body.milestones.iter().map(|m| (m.id, m.rev)).collect();
-    with_plans(state, tenant, id, move |store, repo| {
-        agentops_mcp::plans::approve(store, repo, plan_id, &revs, &by, body.session_id.as_deref(), &body.presented)?;
-        Ok(json!({ "plan_id": plan_id, "approved": revs.iter().map(|(m, rev)| json!({ "id": m, "rev": rev })).collect::<Vec<_>>(), "approved_by": by }))
-    })
-    .await
+    let bad = |e: serde_json::Error| (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("invalid approval body: {e}") })));
+    match body.get("kind").and_then(Value::as_str) {
+        Some("merge") => {
+            let merge: ApproveMergeBody = match serde_json::from_value(body) {
+                Ok(m) => m,
+                Err(e) => return bad(e),
+            };
+            let marker = agentops_mcp::plans::MergeMarker { plan_id, phase_id: merge.phase_id, head_sha: merge.head_sha, base_branch: merge.base_branch };
+            with_plans(state, tenant, id, move |store, repo| {
+                agentops_mcp::plans::approve_merge(store, repo, &marker, &by, &merge.presented)?;
+                Ok(json!({ "plan_id": plan_id, "kind": "merge", "phase_id": marker.phase_id, "merge_approved_sha": marker.head_sha, "approved_by": by }))
+            })
+            .await
+        }
+        None | Some("milestones") => {
+            let body: ApproveBody = match serde_json::from_value(body) {
+                Ok(b) => b,
+                Err(e) => return bad(e),
+            };
+            let revs: Vec<(i64, i64)> = body.milestones.iter().map(|m| (m.id, m.rev)).collect();
+            with_plans(state, tenant, id, move |store, repo| {
+                agentops_mcp::plans::approve(store, repo, plan_id, &revs, &by, body.session_id.as_deref(), &body.presented)?;
+                Ok(json!({ "plan_id": plan_id, "approved": revs.iter().map(|(m, rev)| json!({ "id": m, "rev": rev })).collect::<Vec<_>>(), "approved_by": by }))
+            })
+            .await
+        }
+        Some(other) => (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("unknown approval kind '{other}' (milestones or merge)") }))),
+    }
 }
 
 /// `POST /repos/{id}/memories/consolidate/candidates` -- the batch dry
@@ -2253,8 +2314,8 @@ mod tests {
         assert_eq!(call("GET", &format!("plans/{plan_id}"), &token, None).await.1["milestones"][0]["approved"], json!(false));
         let (status, body) = call("POST", &format!("plans/{plan_id}/approve"), &token, Some(json!({ "milestones": [{ "id": m1, "rev": rev(0) }], "presented": "not the rendering" }))).await;
         assert!(status == S::CONFLICT && body["error"].as_str().unwrap().contains("current rendering"), "accepted text that isn't the rendering: {body:?}");
-        let (status, _) = call("POST", &format!("plans/{plan_id}/approve"), &token, Some(json!({ "milestones": [{ "id": m1, "rev": rev(0) }] }))).await;
-        assert_eq!(status, S::UNPROCESSABLE_ENTITY, "presented is required");
+        let (status, body) = call("POST", &format!("plans/{plan_id}/approve"), &token, Some(json!({ "milestones": [{ "id": m1, "rev": rev(0) }] }))).await;
+        assert!(status == S::BAD_REQUEST && body["error"].as_str().unwrap().contains("presented"), "presented is required, read after the capability check: {status} {body:?}");
         let (status, body) = call("POST", &format!("plans/{plan_id}/approve"), &token, Some(json!({ "session_id": "s1", "milestones": [{ "id": m1, "rev": rev(0) }, { "id": m2, "rev": rev(1) }], "presented": shown, "approved_by": "spoofed" }))).await;
         assert_eq!((status, body["approved_by"].clone()), (S::OK, json!("owner@example.com")), "approved_by is the caller, not the body: {body:?}");
         let (status, body) = start().await;
@@ -2334,6 +2395,87 @@ mod tests {
         assert_eq!((status, got["guide"].as_str()), (S::OK, Some(guide)), "a worker binds it like a session handoff");
         assert_eq!(call("POST", format!("plans/{plan_id}/phases/999999/handoff"), &member_token, Some(json!({ "to_agent": "codex" }))).await.0, S::NOT_FOUND);
         assert_eq!(call("POST", handoff, &member_token, Some(json!({ "to_agent": "gemini" }))).await.0, S::BAD_REQUEST);
+    }
+
+    /// SPM2 2.2 (ADR 0061): `/status` records base_sha and returns the
+    /// frozen contract; a member with plans.approve approves a merge
+    /// through `/approve` with `kind: "merge"`, a viewer gets 403 (a bad
+    /// body too), and text that isn't the current merge rendering gets 409;
+    /// then `/status` with head_sha and merged_sha moves the phase to done.
+    #[tokio::test]
+    async fn a_member_approves_a_merge_through_the_route_and_status_moves_it_to_done_with_the_shas() {
+        use axum::http::StatusCode as S;
+        let (base, head, merged) = ("b".repeat(40), "c".repeat(40), "d".repeat(40));
+        let (store, secrets) = test_state();
+        let checkouts_dir = tempfile::tempdir().unwrap();
+        let accounts = agentops_accounts::AccountStore::open_in_memory().unwrap();
+        let (owner, token) = signup(&accounts, "owner@example.com");
+        let (member, member_token) = signup(&accounts, "member@example.com");
+        let (viewer, viewer_token) = signup(&accounts, "viewer@example.com");
+        let teams = agentops_teams::TeamStore::open_in_memory().unwrap();
+        teams.add_member(&owner.tenant, owner.id, "admin").unwrap();
+        teams.add_member(&owner.tenant, member.id, "member").unwrap();
+        teams.add_member(&owner.tenant, viewer.id, "viewer").unwrap();
+        accounts.switch_tenant(member.id, &owner.tenant).unwrap();
+        accounts.switch_tenant(viewer.id, &owner.tenant).unwrap();
+        let connection_id = seed_active_indexed_connection(checkouts_dir.path(), &store, secrets.as_ref(), &owner.tenant, "widgets");
+        let checkout = crate::indexing::checkout_path(checkouts_dir.path(), &owner.tenant, &connection_id);
+        let app = crate::build_router(store, secrets, None, None, None, std::path::PathBuf::from("unused-docbrain-dir"), Some(accounts), Some(teams), agentops_repo_access::indexing_store::IndexingStore::open_in_memory().unwrap(), checkouts_dir.path().to_path_buf(), None);
+        let send = |method: &str, rest: String, token: &str, body: Body| {
+            let req = Request::builder().method(method).uri(format!("/repos/{connection_id}/{rest}")).header("authorization", format!("Bearer {token}")).header("content-type", "application/json").body(body).unwrap();
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+            }
+        };
+        let call = |method: &str, rest: String, token: &str, payload: Value| send(method, rest, token, Body::from(payload.to_string()));
+        let contract = json!({ "goal": "merge it", "done_when": [{ "item": "merged", "proof": "this test" }], "owned_paths": ["src/a.rs"], "risk": "low" });
+        let (_, created) = call("POST", "plans".into(), &token, json!({ "title": "P", "milestones": [{ "title": "M1", "phases": [{ "title": "a", "contract": contract }] }] })).await;
+        let (plan_id, m1, a) = (created["id"].as_i64().unwrap(), created["milestones"][0]["id"].as_i64().unwrap(), created["milestones"][0]["phases"][0]["id"].as_i64().unwrap());
+        let shown = send("GET", format!("plans/{plan_id}?render=true"), &token, Body::empty()).await.1["text"].as_str().unwrap().to_string();
+        assert_eq!(call("POST", format!("plans/{plan_id}/approve"), &token, json!({ "milestones": [{ "id": m1, "rev": 1 }], "presented": shown })).await.0, S::OK);
+        let status = format!("plans/{plan_id}/phases/{a}/status");
+
+        // /status: the start records base_sha and returns the frozen contract.
+        let (code, started) = call("POST", status.clone(), &member_token, json!({ "status": "running", "base_sha": base })).await;
+        assert_eq!(code, S::OK, "{started:?}");
+        assert_eq!((started["contract"]["goal"].clone(), started["base_sha"].clone()), (json!("merge it"), json!(base)), "{started:?}");
+        assert_eq!(call("POST", status.clone(), &member_token, json!({ "status": "running", "base_sha": "nope" })).await.0, S::BAD_REQUEST, "a malformed sha");
+        assert_eq!(call("POST", status.clone(), &member_token, json!({ "status": "in_review", "result": "the report" })).await.0, S::OK);
+        let (_, one) = send("GET", format!("plans/{plan_id}"), &token, Body::empty()).await;
+        assert_eq!(one["milestones"][0]["phases"][0]["base_sha"], json!(base), "stored");
+
+        // Done before any merge approval is refused.
+        let (code, body) = call("POST", status.clone(), &member_token, json!({ "status": "done", "head_sha": head, "merged_sha": merged })).await;
+        assert!(code == S::CONFLICT && body["error"].as_str().unwrap().contains("no merge approval"), "{code} {body:?}");
+
+        let plan = agentops_mcp::plans::get(agentops_mcp::open_store(&checkout).unwrap().as_ref(), &agentops_mcp::repo_name(&checkout), plan_id).unwrap();
+        let rendering = agentops_mcp::plans::render_merge(&plan, a, &head, "main").unwrap();
+        let approve = format!("plans/{plan_id}/approve");
+        let merge = |presented: &str| json!({ "kind": "merge", "phase_id": a, "head_sha": head, "base_branch": "main", "presented": presented });
+        assert_eq!(call("POST", approve.clone(), &viewer_token, merge(&rendering)).await.0, S::FORBIDDEN, "a viewer lacks plans.approve");
+        assert_eq!(send("POST", approve.clone(), &viewer_token, Body::from("{not json")).await.0, S::FORBIDDEN, "a viewer's bad body is still a 403");
+        assert_eq!(call("POST", approve.clone(), &viewer_token, json!({ "kind": "merge" })).await.0, S::FORBIDDEN);
+        let (code, body) = call("POST", approve.clone(), &member_token, merge(&rendering.replace("the report", "another report"))).await;
+        assert!(code == S::CONFLICT && body["error"].as_str().unwrap().contains("current merge rendering"), "wrong presented text: {code} {body:?}");
+        assert_eq!(send("POST", approve.clone(), &member_token, Body::from("{not json")).await.0, S::BAD_REQUEST);
+        assert_eq!(call("POST", approve.clone(), &member_token, json!({ "kind": "merge", "phase_id": a })).await.0, S::BAD_REQUEST, "missing fields");
+        assert_eq!(call("POST", approve.clone(), &member_token, json!({ "kind": "revert", "presented": "x" })).await.0, S::BAD_REQUEST, "an unknown kind");
+        let (code, body) = call("POST", approve.clone(), &member_token, merge(&format!("# Merge\n\n{rendering}\n## Scope\n"))).await;
+        assert_eq!((code, body["merge_approved_sha"].clone(), body["approved_by"].clone()), (S::OK, json!(head), json!("member@example.com")), "{body:?}");
+
+        // /status done: without both shas 400, another head 409, then done.
+        assert_eq!(call("POST", status.clone(), &member_token, json!({ "status": "done", "head_sha": head })).await.0, S::BAD_REQUEST);
+        assert_eq!(call("POST", status.clone(), &member_token, json!({ "status": "done", "head_sha": merged, "merged_sha": merged })).await.0, S::CONFLICT);
+        assert_eq!(call("POST", status.clone(), &viewer_token, json!({ "status": "done", "head_sha": head, "merged_sha": merged })).await.0, S::FORBIDDEN);
+        let (code, done) = call("POST", status.clone(), &member_token, json!({ "status": "done", "head_sha": head, "merged_sha": merged })).await;
+        assert_eq!((code, done["status"].clone(), done["merged_sha"].clone(), done["merge_approved_sha"].clone()), (S::OK, json!("done"), json!(merged), json!(head)), "{done:?}");
+        let (_, one) = send("GET", format!("plans/{plan_id}"), &token, Body::empty()).await;
+        let p = &one["milestones"][0]["phases"][0];
+        assert_eq!((p["status"].clone(), p["merged_sha"].clone(), p["merge_approved_by"].clone(), p["result"].clone()), (json!("done"), json!(merged), json!("member@example.com"), json!("the report")));
     }
 
     #[tokio::test]
