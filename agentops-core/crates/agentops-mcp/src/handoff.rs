@@ -163,10 +163,11 @@ pub const PHASE_REPORT_INSTRUCTION: &str = "## When you finish\nEnd with your ph
 /// Hands a running phase to `to_agent` (SPM2 2.1): its guide is built from
 /// the phase contract, not from session events. Sections, in order: goal,
 /// decided, items, the done-when table, owned and forbidden paths,
-/// depends_on and exposes, the memory_ids' bodies (each cut to
-/// `PHASE_MEMORY_CHAR_BUDGET`), and the reports of earlier done phases
-/// (each cut to `PHASE_REPORT_CHAR_BUDGET`); the whole cut to
-/// `PHASE_GUIDE_CHAR_BUDGET`, then `PHASE_REPORT_INSTRUCTION`. Frozen and
+/// depends_on and exposes, the memory_ids' bodies (each redacted, then
+/// cut to `PHASE_MEMORY_CHAR_BUDGET`), and the reports of earlier done
+/// phases (each redacted, then cut to `PHASE_REPORT_CHAR_BUDGET`); the
+/// whole redacted, then cut to `PHASE_GUIDE_CHAR_BUDGET`, then
+/// `PHASE_REPORT_INSTRUCTION`. Frozen and
 /// recorded like a session handoff, so `receive` binds it. No LLM call:
 /// the contract is the summary, and `llm_fields` is false. Refused (a
 /// `plans::Refused`) for an unknown agent (400), a phase that isn't in
@@ -199,7 +200,7 @@ pub fn hand_off_phase(store: &dyn GraphStore, repo: &str, plan_id: i64, phase_id
     }
     for id in &c.memory_ids {
         match store.get_node(repo, *id)? {
-            Some(n) => out += &format!("### Memory {id}: {}\n{}\n\n", n.name.unwrap_or_default(), cut(n.content.as_deref().unwrap_or_default(), PHASE_MEMORY_CHAR_BUDGET)),
+            Some(n) => out += &format!("### Memory {id}: {}\n{}\n\n", n.name.unwrap_or_default(), cut(&agentops_security::redact(n.content.as_deref().unwrap_or_default()).text, PHASE_MEMORY_CHAR_BUDGET)),
             None => out += &format!("### Memory {id}\nNot in this repo any more.\n\n"),
         }
     }
@@ -209,9 +210,13 @@ pub fn hand_off_phase(store: &dyn GraphStore, repo: &str, plan_id: i64, phase_id
         out += "- none\n";
     }
     for (em, ep) in earlier {
-        out += &format!("### Phase {}.{} {}\n{}\n\n", em.position, ep.position, ep.title, cut(ep.result.as_deref().unwrap_or("No report was stored."), PHASE_REPORT_CHAR_BUDGET));
+        out += &format!("### Phase {}.{} {}\n{}\n\n", em.position, ep.position, ep.title, cut(&agentops_security::redact(ep.result.as_deref().unwrap_or("No report was stored.")).text, PHASE_REPORT_CHAR_BUDGET));
     }
-    let text = agentops_security::redact(&format!("{}\n\n{PHASE_REPORT_INSTRUCTION}\n", cut(&out, PHASE_GUIDE_CHAR_BUDGET))).text;
+    // Redacted before every cut: a secret cut in two leaves a head too
+    // short for any rule to match. Memory bodies and reports were redacted
+    // above; this pass takes the contract and titles, and leaves markers be.
+    let out = agentops_security::redact(&out).text;
+    let text = format!("{}\n\n{PHASE_REPORT_INSTRUCTION}\n", cut(&out, PHASE_GUIDE_CHAR_BUDGET));
     // A session id of its own per handoff: a restarted or sent-back phase
     // hands off again, and a taken receipt stays open for good.
     let from_session = format!("plan:{plan_id}:p{phase_id}:{}", crate::hooks::now_nanos());
@@ -663,23 +668,32 @@ mod tests {
     /// a report, phase two (returned) is pending. Its contract names every
     /// field and two memories, one too long to carry whole.
     fn phase_plan(store: &dyn GraphStore, repo: &str) -> (i64, i64) {
-        use serde_json::json;
-        let memory = |title: &str, body: String| store.add_node(NewNode { kind: NodeKind::Gotcha, repo: repo.into(), path: Some(format!("vault:{title}")), name: Some(title.into()), container: None, start_line: None, end_line: None, content: Some(body) }).unwrap();
-        let short = memory("short gotcha", "Commit and push are separate calls.".into());
-        let long = memory("long gotcha", format!("The head of the long body. {}", "y".repeat(PHASE_MEMORY_CHAR_BUDGET)));
-        let first = json!({ "goal": "lay the ground", "done_when": [{ "item": "ground laid", "proof": "a test" }], "owned_paths": ["src/a.rs"], "risk": "low" });
-        let second = json!({
+        let short = memory(store, repo, "short gotcha", "Commit and push are separate calls.".into());
+        let long = memory(store, repo, "long gotcha", format!("The head of the long body. {}", "y".repeat(PHASE_MEMORY_CHAR_BUDGET)));
+        let second = serde_json::json!({
             "goal": "Build the plan handoff", "decided": ["Its own char budget"], "items": ["hand_off_phase in handoff.rs"],
             "done_when": [{ "item": "The guide carries the contract", "proof": "Unit test | asserting it" }],
             "owned_paths": ["src/handoff.rs"], "forbidden_paths": ["src/router"], "depends_on": ["M1 summary errors"], "exposes": ["handoff::hand_off_phase"],
             "memory_ids": [short, long], "risk": "medium",
         });
+        plan_with(store, repo, second, "Phase one summary: the ground is laid.\n\nMore detail.")
+    }
+
+    fn memory(store: &dyn GraphStore, repo: &str, title: &str, body: String) -> i64 {
+        store.add_node(NewNode { kind: NodeKind::Gotcha, repo: repo.into(), path: Some(format!("vault:{title}")), name: Some(title.into()), container: None, start_line: None, end_line: None, content: Some(body) }).unwrap()
+    }
+
+    /// `phase_plan` with the second phase's contract and the first phase's
+    /// stored report given.
+    fn plan_with(store: &dyn GraphStore, repo: &str, second: serde_json::Value, report: &str) -> (i64, i64) {
+        use serde_json::json;
+        let first = json!({ "goal": "lay the ground", "done_when": [{ "item": "ground laid", "proof": "a test" }], "owned_paths": ["src/a.rs"], "risk": "low" });
         let plan = crate::plans::create(store, repo, &json!({ "title": "SPM", "milestones": [{ "title": "M", "phases": [{ "title": "First", "contract": first }, { "title": "Second", "contract": second }] }] })).unwrap();
         let m = &plan.milestones[0];
         crate::plans::approve(store, repo, plan.id, &[(m.id, m.rev)], "me", None, &crate::plans::render(&plan, None)).unwrap();
         let first = m.phases[0].id;
         crate::plans::start_phase(store, repo, first).unwrap();
-        crate::plans::move_phase(store, repo, first, agentops_graph::PhaseStatus::InReview, Some("Phase one summary: the ground is laid.\n\nMore detail.")).unwrap();
+        crate::plans::move_phase(store, repo, first, agentops_graph::PhaseStatus::InReview, Some(report)).unwrap();
         crate::plans::move_phase(store, repo, first, agentops_graph::PhaseStatus::Done, None).unwrap();
         (plan.id, m.phases[1].id)
     }
@@ -766,5 +780,55 @@ mod tests {
         crate::plans::start_phase(&store, "r", phase).unwrap();
         let again = hand_off_phase(&store, "r", plan, phase, "codex").unwrap();
         assert_ne!(again.receipt.receipt_id, r.receipt_id, "a restarted phase gets a new receipt");
+    }
+
+    /// SPM2 2.1 send-back: a secret in the contract, in a memory body or in
+    /// an earlier phase's report never reaches the frozen guide, and one
+    /// that straddles a memory's cut leaves no recognisable head behind.
+    /// Fake keys are built at run time (gotcha 874143).
+    #[test]
+    fn a_plan_handoff_redacts_every_input_before_it_cuts() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let aws = format!("AKIA{}", "K".repeat(16));
+        let gitlab = format!("glpat-{}", "G".repeat(20));
+        let anthropic = format!("sk-ant-api03-{}", "N".repeat(40));
+        let github = format!("ghp_{}", "H".repeat(36));
+        let plain = memory(&store, "r", "plain secret", format!("The key is {gitlab} here."));
+        // The github token starts 20 characters before the body's cut, so a
+        // cut made first keeps a 20-character head no rule matches.
+        let straddle = memory(&store, "r", "straddling secret", format!("{}{github} tail", "p".repeat(PHASE_MEMORY_CHAR_BUDGET - 20)));
+        let second = serde_json::json!({
+            "goal": format!("Ship it with {aws} set"), "done_when": [{ "item": "it ships", "proof": "a test" }],
+            "owned_paths": ["src/handoff.rs"], "memory_ids": [plain, straddle], "risk": "low",
+        });
+        let (plan, phase) = plan_with(&store, "r", second, &format!("Phase one summary: used {anthropic} to call the model."));
+        crate::plans::start_phase(&store, "r", phase).unwrap();
+        let g = hand_off_phase(&store, "r", plan, phase, "codex").unwrap().guide;
+        for rule in ["aws-access-key-id", "gitlab-token", "anthropic-api-key"] {
+            assert!(g.contains(&format!("[REDACTED:{rule}]")), "{rule} marker missing: {g}");
+        }
+        for secret in [&aws, &gitlab, &anthropic, &github] {
+            for n in 12..=secret.len() {
+                assert!(!g.contains(&secret[..n]), "a {n}-character head of {secret:?} reached the guide: {g}");
+            }
+        }
+        assert!(g.contains(&format!("{TRUNCATED} {PHASE_MEMORY_CHAR_BUDGET} of ")), "the straddling body was still cut");
+        assert_eq!(agentops_security::redact(&g).text, g, "redacting the frozen guide again changes nothing");
+    }
+
+    /// SPM2 2.1 send-back: a guide over `PHASE_GUIDE_CHAR_BUDGET` shows its
+    /// cut and still ends with the report instruction.
+    #[test]
+    fn a_plan_handoff_over_its_budget_is_cut_visibly_and_keeps_its_closing_instruction() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let count = PHASE_GUIDE_CHAR_BUDGET / PHASE_MEMORY_CHAR_BUDGET + 2;
+        let ids: Vec<i64> = (0..count).map(|i| memory(&store, "r", &format!("big {i}"), "m ".repeat(PHASE_MEMORY_CHAR_BUDGET))).collect();
+        let second = serde_json::json!({ "goal": "a big phase", "done_when": [{ "item": "done", "proof": "a test" }], "owned_paths": ["src/a.rs"], "memory_ids": ids, "risk": "low" });
+        let (plan, phase) = plan_with(&store, "r", second, "Phase one summary.");
+        crate::plans::start_phase(&store, "r", phase).unwrap();
+        let g = hand_off_phase(&store, "r", plan, phase, "codex").unwrap().guide;
+        assert!(g.contains(&format!("{TRUNCATED} {PHASE_GUIDE_CHAR_BUDGET} of ")), "the whole guide's cut is visible");
+        assert!(g.trim_end().ends_with(PHASE_REPORT_INSTRUCTION), "the instruction survives the cut");
+        assert!(g.chars().count() < PHASE_GUIDE_CHAR_BUDGET + PHASE_REPORT_INSTRUCTION.chars().count() + 100);
     }
 }
