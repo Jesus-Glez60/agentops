@@ -1473,6 +1473,25 @@ pub(crate) async fn phase_status_json(State(state): State<AppState>, user: Optio
 }
 
 #[derive(Deserialize)]
+pub(crate) struct PhaseHandoffBody {
+    to_agent: String,
+}
+
+/// `POST /repos/{id}/plans/{plan_id}/phases/{phase_id}/handoff` -- a
+/// worker's starting handoff, built from a running phase's contract and
+/// frozen under a normal receipt (`plans.edit`; SPM2 2.1). Replies
+/// `{receipt, guide}` like the session handoff route; the worker binds it
+/// through `…/sessions/handoff/{receipt_id}/receive`. 400 for an unknown
+/// agent, 404 for a phase not in the plan, 409 for one that isn't running.
+pub(crate) async fn phase_handoff_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id, phase_id)): AxumPath<(String, i64, i64)>, Query(q): Query<TenantQuery>, Json(body): Json<PhaseHandoffBody>) -> (StatusCode, Json<Value>) {
+    let tenant = match tenant_with(&state, &user, q.tenant.as_deref(), agentops_teams::CAP_PLANS_EDIT).await {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    with_plans(state, tenant, id, move |store, repo| Ok(serde_json::to_value(agentops_mcp::handoff::hand_off_phase(store, repo, plan_id, phase_id, &body.to_agent)?)?)).await
+}
+
+#[derive(Deserialize)]
 pub(crate) struct ApproveBody {
     session_id: Option<String>,
     milestones: Vec<ApproveMilestone>,
@@ -2261,6 +2280,60 @@ mod tests {
         ] {
             assert_eq!(call(method, &rest, &viewer_token, Some(payload)).await.0, S::FORBIDDEN, "{method} {rest}");
         }
+    }
+
+    /// SPM2 2.1: a member gets a running phase's contract-built handoff and
+    /// a worker binds it through the receive route; a viewer gets 403, and
+    /// a phase that isn't running is a 409.
+    #[tokio::test]
+    async fn a_member_hands_off_a_running_phase_through_the_route_and_a_viewer_cant() {
+        use axum::http::StatusCode as S;
+        let (store, secrets) = test_state();
+        let checkouts_dir = tempfile::tempdir().unwrap();
+        let accounts = agentops_accounts::AccountStore::open_in_memory().unwrap();
+        let (owner, token) = signup(&accounts, "owner@example.com");
+        let (member, member_token) = signup(&accounts, "member@example.com");
+        let (viewer, viewer_token) = signup(&accounts, "viewer@example.com");
+        let teams = agentops_teams::TeamStore::open_in_memory().unwrap();
+        teams.add_member(&owner.tenant, owner.id, "admin").unwrap();
+        teams.add_member(&owner.tenant, member.id, "member").unwrap();
+        teams.add_member(&owner.tenant, viewer.id, "viewer").unwrap();
+        accounts.switch_tenant(member.id, &owner.tenant).unwrap();
+        accounts.switch_tenant(viewer.id, &owner.tenant).unwrap();
+        let connection_id = seed_active_indexed_connection(checkouts_dir.path(), &store, secrets.as_ref(), &owner.tenant, "widgets");
+        let app = crate::build_router(store, secrets, None, None, None, std::path::PathBuf::from("unused-docbrain-dir"), Some(accounts), Some(teams), agentops_repo_access::indexing_store::IndexingStore::open_in_memory().unwrap(), checkouts_dir.path().to_path_buf(), None);
+        let call = |method: &str, rest: String, token: &str, payload: Option<Value>| {
+            let builder = Request::builder().method(method).uri(format!("/repos/{connection_id}/{rest}")).header("authorization", format!("Bearer {token}")).header("content-type", "application/json");
+            let req = builder.body(payload.map(|p| Body::from(p.to_string())).unwrap_or_else(Body::empty)).unwrap();
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+            }
+        };
+        let contract = json!({ "goal": "build the plan handoff", "done_when": [{ "item": "the route works", "proof": "this test" }], "owned_paths": ["src/a.rs"], "risk": "low" });
+        let (_, created) = call("POST", "plans".into(), &token, Some(json!({ "title": "P", "milestones": [{ "title": "M1", "phases": [{ "title": "a", "contract": contract }] }] }))).await;
+        let (plan_id, m1, a) = (created["id"].as_i64().unwrap(), created["milestones"][0]["id"].as_i64().unwrap(), created["milestones"][0]["phases"][0]["id"].as_i64().unwrap());
+        let handoff = format!("plans/{plan_id}/phases/{a}/handoff");
+        let (status, body) = call("POST", handoff.clone(), &member_token, Some(json!({ "to_agent": "codex" }))).await;
+        assert!(status == S::CONFLICT && body["error"].as_str().unwrap().contains("only for a running phase"), "pending: {status} {body:?}");
+        let shown = call("GET", format!("plans/{plan_id}?render=true"), &token, None).await.1["text"].as_str().unwrap().to_string();
+        assert_eq!(call("POST", format!("plans/{plan_id}/approve"), &token, Some(json!({ "milestones": [{ "id": m1, "rev": 1 }], "presented": shown }))).await.0, S::OK);
+        assert_eq!(call("POST", format!("plans/{plan_id}/phases/{a}/status"), &token, Some(json!({ "status": "running" }))).await.0, S::OK);
+
+        assert_eq!(call("POST", handoff.clone(), &viewer_token, Some(json!({ "to_agent": "codex" }))).await.0, S::FORBIDDEN, "a viewer lacks plans.edit");
+        let (status, body) = call("POST", handoff.clone(), &member_token, Some(json!({ "to_agent": "codex" }))).await;
+        assert_eq!(status, S::OK, "{body:?}");
+        let guide = body["guide"].as_str().unwrap();
+        assert!(guide.contains("## Goal\nbuild the plan handoff") && guide.contains("| the route works | this test |"), "{guide}");
+        let (receipt, hash) = (body["receipt"]["receipt_id"].clone(), body["receipt"]["content_hash"].clone());
+        assert_eq!(body["receipt"]["llm_fields"], json!(false));
+        let (status, got) = call("POST", format!("sessions/handoff/{receipt}/receive"), &member_token, Some(json!({ "to_session": "w1", "agent": "codex", "content_hash": hash }))).await;
+        assert_eq!((status, got["guide"].as_str()), (S::OK, Some(guide)), "a worker binds it like a session handoff");
+        assert_eq!(call("POST", format!("plans/{plan_id}/phases/999999/handoff"), &member_token, Some(json!({ "to_agent": "codex" }))).await.0, S::NOT_FOUND);
+        assert_eq!(call("POST", handoff, &member_token, Some(json!({ "to_agent": "gemini" }))).await.0, S::BAD_REQUEST);
     }
 
     #[tokio::test]

@@ -178,6 +178,18 @@ pub(crate) fn hand_off_here(path: &Path, session: &str, from: &str, to: &str, re
     serde_json::from_value(reply).context("reading the handoff reply")
 }
 
+/// A running phase's starting handoff to `to` (SPM2 2.1), built from its
+/// contract on the server this checkout is connected to, or in its local
+/// store. The worker binds it with `receive_receipt`. No LLM call.
+#[allow(dead_code)] // The plan executor (SPM2 2.3) calls it; until then only tests do.
+pub(crate) fn hand_off_phase_here(path: &Path, plan_id: i64, phase_id: i64, to: &str) -> Result<agentops_mcp::handoff::HandedOff> {
+    let reply: Value = match read_remote_marker(path) {
+        Some(m) => remote_send_within(&m, &format!("plans/{plan_id}/phases/{phase_id}/handoff"), Some(&json!({ "to_agent": to })), TIMEOUT)?,
+        None => serde_json::to_value(agentops_mcp::handoff::hand_off_phase(agentops_mcp::open_store(path)?.as_ref(), &agentops_mcp::repo_name(path), plan_id, phase_id, to)?)?,
+    };
+    serde_json::from_value(reply).context("reading the plan handoff reply")
+}
+
 /// What binding a receipt gave: the frozen guide, or a refusal (taken,
 /// cancelled, expired, wrong hash or agent) that retrying won't change.
 #[derive(Debug, PartialEq)]
@@ -455,6 +467,48 @@ mod tests {
         assert!(matches!(receive_receipt(dir.path(), t, id, "s2", "codex", &done.receipt.content_hash).unwrap(), Received::Guide(_)), "the taker can present it again");
         assert!(matches!(receive_receipt(dir.path(), t, id, "s3", "codex", &done.receipt.content_hash).unwrap(), Received::Refused(e) if e.contains("already taken")));
         assert_eq!(open_handoff_of(dir.path(), t, "s1").unwrap().unwrap().to_session.as_deref(), Some("s2"));
+    }
+
+    /// SPM2 2.1: `receive_receipt` binds a plan handoff's receipt the way it
+    /// binds a session handoff's (the test above): the guide for the named
+    /// agent, again for the same session, refused for another.
+    #[test]
+    fn the_router_binds_a_plan_handoffs_receipt_like_a_session_handoffs() {
+        use agentops_graph::PhaseStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let t = Duration::from_secs(5);
+        let repo = agentops_mcp::repo_name(dir.path());
+        let store = agentops_mcp::open_store(dir.path()).unwrap();
+        let contract = json!({ "goal": "build the plan handoff", "done_when": [{ "item": "a worker can receive it", "proof": "this test" }], "owned_paths": ["src/a.rs"], "risk": "low" });
+        let plan = agentops_mcp::plans::create(store.as_ref(), &repo, &json!({ "title": "P", "milestones": [{ "title": "M", "phases": [{ "title": "a", "contract": contract }] }] })).unwrap();
+        let (m, phase) = (&plan.milestones[0], plan.milestones[0].phases[0].id);
+        agentops_mcp::plans::approve(store.as_ref(), &repo, plan.id, &[(m.id, m.rev)], "me", None, &agentops_mcp::plans::render(&plan, None)).unwrap();
+        drop(store);
+        let err = format!("{:#}", hand_off_phase_here(dir.path(), plan.id, phase, "codex").unwrap_err());
+        assert!(err.contains("only for a running phase"), "pending: {err}");
+        agentops_mcp::plans::move_phase(agentops_mcp::open_store(dir.path()).unwrap().as_ref(), &repo, phase, PhaseStatus::Running, None).unwrap();
+
+        let done = hand_off_phase_here(dir.path(), plan.id, phase, "codex").unwrap();
+        assert!(done.guide.contains("| a worker can receive it | this test |"), "{}", done.guide);
+        let id = done.receipt.receipt_id;
+        assert!(matches!(receive_receipt(dir.path(), t, id, "w1", "claude-code", &done.receipt.content_hash).unwrap(), Received::Refused(e) if e.contains("issued to codex")));
+        assert!(matches!(receive_receipt(dir.path(), t, id, "w1", "codex", &done.receipt.content_hash).unwrap(), Received::Guide(g) if g == done.guide));
+        assert!(matches!(receive_receipt(dir.path(), t, id, "w1", "codex", &done.receipt.content_hash).unwrap(), Received::Guide(_)), "the taker can present it again");
+        assert!(matches!(receive_receipt(dir.path(), t, id, "w2", "codex", &done.receipt.content_hash).unwrap(), Received::Refused(e) if e.contains("already taken")));
+        assert_eq!(open_handoff_of(dir.path(), t, &done.receipt.from_session).unwrap().unwrap().to_session.as_deref(), Some("w1"));
+    }
+
+    /// The remote path posts to the plan handoff route and reads its reply.
+    #[test]
+    fn a_remote_plan_handoff_posts_to_the_phase_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = json!({ "receipt": { "receipt_id": 7, "content_hash": "abc", "from_session": "plan:3:p4:1", "to_agent": "codex", "llm_fields": false }, "guide": "# Plan handoff" });
+        let (url, server) = script_server(vec![Some(reply)]);
+        std::fs::create_dir_all(dir.path().join(".context")).unwrap();
+        std::fs::write(crate::remote_marker::remote_marker_path(dir.path()), json!({ "server_url": url, "connection_id": "conn-1", "api_key": "k" }).to_string()).unwrap();
+        let done = hand_off_phase_here(dir.path(), 3, 4, "codex").unwrap();
+        assert_eq!((done.receipt.receipt_id, done.guide.as_str()), (7, "# Plan handoff"));
+        assert!(server.join().unwrap()[0].starts_with("POST /repos/conn-1/plans/3/phases/4/handoff "));
     }
 
     #[test]

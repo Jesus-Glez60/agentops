@@ -1900,6 +1900,29 @@ paths:
         "404": { description: "No such phase in this plan" }
         "409": { description: "A move not in the table, or a start on an unapproved milestone" }
 
+  /repos/{id}/plans/{plan_id}/phases/{phase_id}/handoff:
+    post:
+      tags: [Repositories]
+      summary: Hand a running phase to a worker
+      description: "Needs `plans.edit` (SPM2 2.1). Builds the worker's starting guide from the phase contract, not from session events: goal, decided, items, the done-when table, owned and forbidden paths, depends_on and exposes, each memory_id's body (cut to 2500 characters), and the reports of earlier done phases (cut to 3000), the whole cut to 40000 characters with every cut marked `[truncated: …]`, then the instruction to finish with a report in handoff-report shape. The guide is redacted and frozen under a normal handoff receipt (`from_agent` `agentops-plan`, `from_session` `plan:<plan_id>:p<phase_id>:<nanos>`, a new one per call, so a restarted phase hands off again). No LLM call: `receipt.llm_fields` is false. The worker binds it through `/sessions/handoff/{receipt_id}/receive`."
+      security: [{ sessionOrApiKey: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: Connection id }
+        - { name: plan_id, in: path, required: true, schema: { type: integer } }
+        - { name: phase_id, in: path, required: true, schema: { type: integer } }
+        - { name: tenant, in: query, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [to_agent], properties: { to_agent: { type: string, enum: [claude-code, codex] } } }
+      responses:
+        "200": { description: "The receipt and the frozen guide, as the session handoff route replies", content: { application/json: { schema: { type: object, properties: { receipt: { type: object, properties: { receipt_id: { type: integer }, content_hash: { type: string }, from_session: { type: string }, to_agent: { type: string }, llm_fields: { type: boolean } } }, guide: { type: string } } } } } }
+        "400": { description: "An unknown agent" }
+        "403": { description: "The caller lacks plans.edit" }
+        "404": { description: "No such plan, or no such phase in it" }
+        "409": { description: "The phase isn't running" }
+
   /repos/{id}/plans/{plan_id}/approve:
     post:
       tags: [Repositories]
