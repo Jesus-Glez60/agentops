@@ -90,10 +90,12 @@ Work through these steps in order.
    which paths the worker touched, then ask for the fix: a rerun with
    `agentops route --plan <id> --phase <phase>` recreates the branch from
    the base and hands a new worker the same contract, whose owned paths
-   it must keep to. A failed phase can't be sent back. The failed run's
-   branch head is saved under `refs/agentops/failed/<plan>/p<phase>/…`,
-   and the result names that ref, so the old commits stay reachable
-   after the rerun. If the contract itself was wrong, amend it with
+   it must keep to. A failed phase can't be sent back. Old work stays
+   reachable under `refs/agentops/failed/<plan>/p<phase>/…`: a run that
+   fails the phase saves its branch head and names the ref in the
+   result; for a phase recovered from a dead run, nothing is saved then,
+   and the rerun saves the old head when it recreates the branch,
+   printing the ref in its output rather than in any result. If the contract itself was wrong, amend it with
    `set_phase` and have it approved again before the rerun. A `report
    incomplete` failure lists the done-when items the final message
    lacked; it gets the same rerun.
