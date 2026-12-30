@@ -1493,23 +1493,27 @@ pub(crate) async fn phase_status_json(State(state): State<AppState>, user: Optio
     .await
 }
 
-#[derive(Deserialize)]
-pub(crate) struct PhaseHandoffBody {
-    to_agent: String,
-}
-
 /// `POST /repos/{id}/plans/{plan_id}/phases/{phase_id}/handoff` -- a
 /// worker's starting handoff, built from a running phase's contract and
 /// frozen under a normal receipt (`plans.edit`; SPM2 2.1). Replies
 /// `{receipt, guide}` like the session handoff route; the worker binds it
 /// through `…/sessions/handoff/{receipt_id}/receive`. 400 for an unknown
 /// agent, 404 for a phase not in the plan, 409 for one that isn't running.
-pub(crate) async fn phase_handoff_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id, phase_id)): AxumPath<(String, i64, i64)>, Query(q): Query<TenantQuery>, Json(body): Json<PhaseHandoffBody>) -> (StatusCode, Json<Value>) {
+/// The body is read after the capability check (gotcha 903711): malformed
+/// JSON, a non-object, or a missing or non-string `to_agent` is a 400.
+pub(crate) async fn phase_handoff_json(State(state): State<AppState>, user: Option<axum::Extension<User>>, AxumPath((id, plan_id, phase_id)): AxumPath<(String, i64, i64)>, Query(q): Query<TenantQuery>, body: axum::body::Bytes) -> (StatusCode, Json<Value>) {
     let tenant = match tenant_with(&state, &user, q.tenant.as_deref(), agentops_teams::CAP_PLANS_EDIT).await {
         Ok(t) => t,
         Err(e) => return e,
     };
-    with_plans(state, tenant, id, move |store, repo| Ok(serde_json::to_value(agentops_mcp::handoff::hand_off_phase(store, repo, plan_id, phase_id, &body.to_agent)?)?)).await
+    let body = match object_from(&body) {
+        Ok(b) => b,
+        Err(e) => return e,
+    };
+    let Some(to_agent) = body.get("to_agent").and_then(Value::as_str).map(String::from) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "to_agent is required and must be a string" })));
+    };
+    with_plans(state, tenant, id, move |store, repo| Ok(serde_json::to_value(agentops_mcp::handoff::hand_off_phase(store, repo, plan_id, phase_id, &to_agent)?)?)).await
 }
 
 #[derive(Deserialize)]
@@ -2363,9 +2367,8 @@ mod tests {
         accounts.switch_tenant(viewer.id, &owner.tenant).unwrap();
         let connection_id = seed_active_indexed_connection(checkouts_dir.path(), &store, secrets.as_ref(), &owner.tenant, "widgets");
         let app = crate::build_router(store, secrets, None, None, None, std::path::PathBuf::from("unused-docbrain-dir"), Some(accounts), Some(teams), agentops_repo_access::indexing_store::IndexingStore::open_in_memory().unwrap(), checkouts_dir.path().to_path_buf(), None);
-        let call = |method: &str, rest: String, token: &str, payload: Option<Value>| {
-            let builder = Request::builder().method(method).uri(format!("/repos/{connection_id}/{rest}")).header("authorization", format!("Bearer {token}")).header("content-type", "application/json");
-            let req = builder.body(payload.map(|p| Body::from(p.to_string())).unwrap_or_else(Body::empty)).unwrap();
+        let send = |method: &str, rest: String, token: &str, body: Body| {
+            let req = Request::builder().method(method).uri(format!("/repos/{connection_id}/{rest}")).header("authorization", format!("Bearer {token}")).header("content-type", "application/json").body(body).unwrap();
             let app = app.clone();
             async move {
                 let resp = app.oneshot(req).await.unwrap();
@@ -2374,6 +2377,7 @@ mod tests {
                 (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
             }
         };
+        let call = |method: &str, rest: String, token: &str, payload: Option<Value>| send(method, rest, token, payload.map(|p| Body::from(p.to_string())).unwrap_or_else(Body::empty));
         let contract = json!({ "goal": "build the plan handoff", "done_when": [{ "item": "the route works", "proof": "this test" }], "owned_paths": ["src/a.rs"], "risk": "low" });
         let (_, created) = call("POST", "plans".into(), &token, Some(json!({ "title": "P", "milestones": [{ "title": "M1", "phases": [{ "title": "a", "contract": contract }] }] }))).await;
         let (plan_id, m1, a) = (created["id"].as_i64().unwrap(), created["milestones"][0]["id"].as_i64().unwrap(), created["milestones"][0]["phases"][0]["id"].as_i64().unwrap());
@@ -2394,7 +2398,18 @@ mod tests {
         let (status, got) = call("POST", format!("sessions/handoff/{receipt}/receive"), &member_token, Some(json!({ "to_session": "w1", "agent": "codex", "content_hash": hash }))).await;
         assert_eq!((status, got["guide"].as_str()), (S::OK, Some(guide)), "a worker binds it like a session handoff");
         assert_eq!(call("POST", format!("plans/{plan_id}/phases/999999/handoff"), &member_token, Some(json!({ "to_agent": "codex" }))).await.0, S::NOT_FOUND);
-        assert_eq!(call("POST", handoff, &member_token, Some(json!({ "to_agent": "gemini" }))).await.0, S::BAD_REQUEST);
+        assert_eq!(call("POST", handoff.clone(), &member_token, Some(json!({ "to_agent": "gemini" }))).await.0, S::BAD_REQUEST);
+
+        // SPM2 2.3 (gotcha 903711): the body is read after the capability
+        // check, so a bad body is a 400 with a JSON error for a member and
+        // still a 403 for a viewer.
+        for bad in ["{}", r#"{"to_agent": 5}"#, "{not json", "[]"] {
+            let (status, body) = send("POST", handoff.clone(), &member_token, Body::from(bad)).await;
+            assert!(status == S::BAD_REQUEST && body["error"].is_string(), "member {bad}: {status} {body:?}");
+        }
+        for bad in ["{}", "{not json"] {
+            assert_eq!(send("POST", handoff.clone(), &viewer_token, Body::from(bad)).await.0, S::FORBIDDEN, "viewer {bad}");
+        }
     }
 
     /// SPM2 2.2 (ADR 0061): `/status` records base_sha and returns the
