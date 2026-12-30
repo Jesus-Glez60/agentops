@@ -220,8 +220,10 @@ pub(crate) trait Clock {
 }
 
 /// What happened, for a UI that shows state rather than lines. Every
-/// event is sent beside the `notify` line that already reports it, so a
-/// notifier that ignores events loses nothing.
+/// router event is sent beside the `notify` line that already reports it,
+/// so a notifier that ignores events loses nothing. The two plan events
+/// (`route --plan` only) have no such line: the headless notifier prints a
+/// line for each phase status change itself.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RouteEvent {
     TurnStarted { agent: Agent, session: Option<String>, turn: u32, max: u32 },
@@ -230,6 +232,11 @@ pub(crate) enum RouteEvent {
     /// benched with no known reset.
     Benched { agent: Agent, until: Option<Option<i64>> },
     HandedOff { trigger: HandoffTrigger, receipt_id: i64, from: Agent, to: Agent, to_session: Option<String> },
+    /// A plan phase's status: `from` is `None` for the plan as the run
+    /// first reads it, else the status the phase moved from.
+    PhaseStatus { phase_id: i64, title: String, from: Option<agentops_graph::PhaseStatus>, to: agentops_graph::PhaseStatus },
+    /// What waits for the author's approval on a phase, and how to give it.
+    AwaitingApproval { phase_id: i64, what: String },
 }
 
 pub(crate) trait Notifier {
@@ -812,6 +819,7 @@ pub(crate) mod tests {
                 RouteEvent::Benched { agent, until: Some(until) } => format!("benched {} {until:?}", agent.as_str()),
                 RouteEvent::Benched { agent, until: None } => format!("usable {}", agent.as_str()),
                 RouteEvent::HandedOff { trigger, receipt_id, from, to, to_session } => format!("handoff {}->{} #{receipt_id} {} {}", from.as_str(), to.as_str(), trigger.as_db_str(), to_session.is_none()),
+                other => format!("{other:?}"),
             })
             .collect();
         assert_eq!(
