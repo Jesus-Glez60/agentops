@@ -88,7 +88,6 @@ pub(crate) fn write_plan(root: &Path, session: &str, plan: &ApprovedPlan) -> Res
 /// through the contract's path rule, so an absolute path, the whole repo,
 /// one outside it or one in the gate's own directories is refused and
 /// nothing is written. Replaces any plan the session had.
-#[allow(dead_code)] // The plan executor (SPM2 2.3) calls it; until then only tests do.
 pub(crate) fn grant_worker_scope(root: &Path, session_id: &str, owned_paths: &[String]) -> Result<()> {
     let paths = owned_paths.iter().map(|p| agentops_mcp::plans::contract_path(p).map_err(anyhow::Error::msg)).collect::<Result<Vec<_>>>()?;
     anyhow::ensure!(!paths.is_empty(), "a worker scope needs at least one owned path");

@@ -217,12 +217,31 @@ enum Command {
     /// and hands it to the other agent when one hits its usage limit.
     /// Exits 0 when the agent replies DONE, 2 at --max-turns, 3 when a
     /// failure stops it, 4 when every agent is spent with no reset time, 5
-    /// when the next reset is past --max-wait.
+    /// when the next reset is past --max-wait. With --plan it runs one
+    /// phase of a stored plan instead, or merges one (--merge).
     Route {
         #[arg(long, default_value = ".")]
         path: PathBuf,
+        #[arg(long, required_unless_present = "plan")]
+        task: Option<String>,
+        /// Run the next startable phase of this stored plan (SPM2 2.3): on
+        /// `plan/<plan>/p<phase>`, cut from --base, to in_review (exit 0) or
+        /// failed (exit 3). Refused on a dirty tree or a HEAD off the base.
+        /// Not with --task (checked when it runs: a clap conflict would let
+        /// `requires = "plan"` pass whenever --task is given).
         #[arg(long)]
-        task: String,
+        plan: Option<i64>,
+        /// The phase to run instead of the next startable one; an in-review
+        /// phase is a send-back, continued on its branch.
+        #[arg(long, requires = "plan", conflicts_with = "merge")]
+        phase: Option<i64>,
+        /// The base branch; else the repo's default branch.
+        #[arg(long, requires = "plan")]
+        base: Option<String>,
+        /// Merge this in-review phase (`git merge --no-ff`) under its stored
+        /// merge approval, and mark it done.
+        #[arg(long, requires = "plan")]
+        merge: Option<i64>,
         /// The agent to start on: claude-code or codex.
         #[arg(long, default_value = "claude-code")]
         agent: String,
@@ -1190,8 +1209,9 @@ fn main() -> Result<()> {
         Command::WorkRecallEval { path, remote, embed, cases, baseline, repeat, sizing, replay, min_score, sources, sample, client_host, personal_repo } => work_recall_eval::run(&path, work_recall_eval::Options { remote, embed, cases: cases.as_deref(), baseline, repeat, sizing, replay: &replay, min_score, sources: sources.as_deref(), sample, client_host: client_host.as_deref(), personal_repo: personal_repo.as_deref() }),
         Command::Consolidate { path, session, all, dry_run, generate, backend } => consolidate_cmd::run(&path, session.as_deref(), all, dry_run, &generate, backend.as_deref()),
         Command::Handoff { path, to, session, from, reason, cancel } => handoff_cmd::run(&path, to.as_deref(), session.as_deref(), from.as_deref(), reason.as_deref(), cancel),
-        Command::Route { path, task, agent, max_turns, switch_threshold, on_reset, permission_mode, sandbox, codex_model, turn_timeout, max_wait, handoff_at } => {
-            let code = router::cmd::run(router::cmd::Options { path, task, agent, max_turns, switch_threshold, on_reset, handoff_at, permission_mode, sandbox, codex_model, turn_timeout, max_wait })?;
+        Command::Route { path, task, plan, phase, base, merge, agent, max_turns, switch_threshold, on_reset, permission_mode, sandbox, codex_model, turn_timeout, max_wait, handoff_at } => {
+            anyhow::ensure!(task.is_none() || plan.is_none(), "--task and --plan can't be combined: a plan run's task is its phase");
+            let code = router::cmd::run(router::cmd::Options { path, task: task.unwrap_or_default(), agent, max_turns, switch_threshold, on_reset, handoff_at, permission_mode, sandbox, codex_model, turn_timeout, max_wait, plan, phase, base, merge })?;
             std::process::exit(code)
         }
         Command::RecallStats { path, remote, since, by_writer } => recall_eval::stats(&path, remote, since.as_deref(), by_writer),
@@ -3681,6 +3701,21 @@ fn api_key_generate() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SPM2 2.3: `route` takes `--task` or `--plan`, and `--phase`,
+    /// `--base` and `--merge` only with `--plan`.
+    #[test]
+    fn route_takes_a_task_or_a_plan_and_the_plan_flags_need_plan() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["agentops", "route"], args].concat());
+        for ok in [&["--task", "t"][..], &["--plan", "1"], &["--plan", "1", "--phase", "4", "--base", "main"], &["--plan", "1", "--merge", "4"]] {
+            assert!(parse(ok).is_ok(), "{ok:?}");
+        }
+        for bad in [&[][..], &["--phase", "4", "--task", "t"], &["--merge", "4", "--task", "t"], &["--base", "main", "--task", "t"], &["--plan", "1", "--phase", "4", "--merge", "4"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        let Command::Route { task, plan, merge, .. } = parse(&["--plan", "1", "--merge", "4"]).unwrap().command else { panic!("route") };
+        assert_eq!((task, plan, merge), (None, Some(1), Some(4)));
+    }
 
     #[test]
     fn user_level_mcp_config_path_resolves_each_known_agent_and_none_for_unknown() {
