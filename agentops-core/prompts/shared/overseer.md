@@ -77,10 +77,23 @@ Work through these steps in order.
    repo whose approval gate is on.
 
 6. **Stop.** Nothing runs yet: an approved milestone is the input to the
-   executor, which starts each phase only while its milestone is approved
-   at its current rev (`set_phase_status` to `running`). When you move a
-   phase to running by hand, pass `base_sha` = the base branch head you
-   cut its branch from (a send-back keeps the stored one).
+   executor, `agentops route --plan <id>`, which starts each phase only
+   while its milestone is approved at its current rev (`set_phase_status`
+   to `running`). When you move a phase to running by hand, pass
+   `base_sha` = the base branch head you cut its branch from (a send-back
+   keeps the stored one).
+
+   **A failed phase: ask for a fix.** The executor fails a phase whose
+   branch or working tree changed a path outside its owned paths, or in a
+   forbidden one. Its stored result lists those paths. Don't widen the
+   contract to fit them, and don't fix them yourself. Tell the author
+   which paths the worker touched, then ask for the fix: a rerun with
+   `agentops route --plan <id> --phase <phase>` recreates the branch from
+   the base and hands a new worker the same contract, whose owned paths
+   it must keep to. If the contract itself was wrong, amend it with
+   `set_phase` and have it approved again before the rerun. A `report
+   incomplete` failure lists the done-when items the final message
+   lacked; it gets the same rerun.
 
 When a phase comes back in review, these steps apply (ADR 0061).
 
