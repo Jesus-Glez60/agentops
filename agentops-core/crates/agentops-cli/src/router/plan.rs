@@ -10,7 +10,8 @@
 //! base on every exit.
 //!
 //! The caller holds the route lock (`cmd`). A run that starts a phase
-//! names it in `.context/agentops-route-plan.json` with its pid, and
+//! names it in `.context/agentops-route-plan-<plan>.json` with its pid,
+//! before the start, and
 //! removes the file when it exits; a later run that finds the file with a
 //! dead pid fails that phase first, and leaves any other running phase
 //! alone. A rerun that recreates a phase branch first saves its old head
@@ -82,6 +83,10 @@ pub(crate) trait PlanStore {
     fn set_status(&mut self, plan_id: i64, phase_id: i64, args: Value) -> Result<i64>;
     /// The phase's plan handoff (`handoff_cmd::hand_off_phase_here`).
     fn hand_off(&mut self, plan_id: i64, phase_id: i64, to: Agent) -> Result<agentops_mcp::handoff::HandedOff>;
+    /// Whether a call's error may hide a move that committed (a reply lost
+    /// in transport), rather than a refusal, like `Handoffs::lost_reply`
+    /// (gotcha 589360). Only then is the phase re-read.
+    fn lost_reply(&self, e: &anyhow::Error) -> bool;
 }
 
 /// The real store: `plans::` on this checkout's store, or the plan routes
@@ -115,6 +120,10 @@ impl PlanStore for StorePlans {
 
     fn hand_off(&mut self, plan_id: i64, phase_id: i64, to: Agent) -> Result<agentops_mcp::handoff::HandedOff> {
         crate::handoff_cmd::hand_off_phase_here(&self.root, plan_id, phase_id, to.as_str())
+    }
+
+    fn lost_reply(&self, e: &anyhow::Error) -> bool {
+        crate::handoff_cmd::lost_reply(e, crate::remote_marker::read_remote_marker(&self.root).is_some())
     }
 }
 
@@ -218,23 +227,42 @@ struct RunMarker {
     started: u64,
 }
 
-fn marker_path(root: &Path) -> PathBuf {
-    root.join(".context/agentops-route-plan.json")
+/// One marker per plan, so a run of one plan never touches another's.
+fn marker_path(root: &Path, plan_id: i64) -> PathBuf {
+    root.join(format!(".context/agentops-route-plan-{plan_id}.json"))
 }
 
-fn read_marker(root: &Path) -> Option<RunMarker> {
-    serde_json::from_str(&std::fs::read_to_string(marker_path(root)).ok()?).ok()
+fn read_marker(root: &Path, plan_id: i64) -> Option<RunMarker> {
+    serde_json::from_str(&std::fs::read_to_string(marker_path(root, plan_id)).ok()?).ok()
 }
 
 fn write_marker(root: &Path, plan_id: i64, phase_id: i64) -> Result<()> {
     std::fs::create_dir_all(root.join(".context"))?;
     let marker = RunMarker { plan_id, phase_id, pid: std::process::id(), started: crate::recall_eval::unix_secs() };
-    crate::handoff_cmd::write_atomic(&marker_path(root), &serde_json::to_vec(&marker)?)
+    crate::handoff_cmd::write_atomic(&marker_path(root, plan_id), &serde_json::to_vec(&marker)?)
 }
 
-fn remove_marker(root: &Path) {
-    let _ = std::fs::remove_file(marker_path(root));
+fn remove_marker(root: &Path, plan_id: i64) {
+    let _ = std::fs::remove_file(marker_path(root, plan_id));
 }
+
+/// The in_review move's error, carrying the report and head, so the
+/// failure path can tell a move that committed after all (it re-reads the
+/// phase in review with this report) from one that didn't.
+#[derive(Debug)]
+struct InReviewMove {
+    report: String,
+    head: String,
+    error: anyhow::Error,
+}
+
+impl std::fmt::Display for InReviewMove {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "moving the phase to in_review failed: {:#}", self.error)
+    }
+}
+
+impl std::error::Error for InReviewMove {}
 
 /// The "changed under the run" failure: the phase is failed even when it
 /// is no longer running (someone moved it to in_review).
@@ -290,6 +318,7 @@ impl Executor<'_> {
             None => {
                 let (m, p) = plan.phases().into_iter().find(|(_, p)| p.status != PhaseStatus::Done).with_context(|| format!("every phase of plan {plan_id} is done"))?;
                 anyhow::ensure!(p.status != PhaseStatus::InReview, "phase {} is in review: merge it with --merge {0}, or send it back with --phase {0}", p.id);
+                anyhow::ensure!(p.status != PhaseStatus::Running, "phase {} is running (started elsewhere or by hand); finish it there, or fail it first", p.id);
                 (m, p)
             }
         };
@@ -309,15 +338,31 @@ impl Executor<'_> {
             }
             _ => base_head,
         };
+        // The marker goes first, so no crash leaves a running phase that
+        // recovery can't name.
+        write_marker(self.root, plan_id, phase.id)?;
         let rev = match self.store.set_status(plan_id, phase.id, json!({ "status": "running", "base_sha": base_sha })) {
             Ok(rev) => rev,
+            // A refusal (409 included: running -> running is always one)
+            // changed nothing, and is never taken for a lost reply.
+            Err(e) if !self.store.lost_reply(&e) => {
+                remove_marker(self.root, plan_id);
+                return Err(e);
+            }
             // The start may have committed with its reply lost: go on if so.
-            Err(e) => match self.store.plan(plan_id).ok().and_then(|now| now.phase(phase.id).filter(|(_, p)| p.status == PhaseStatus::Running && p.base_sha.as_deref() == Some(base_sha.as_str())).map(|(m, _)| m.rev)) {
-                Some(rev) => {
-                    self.notifier.notify(&format!("the start's reply was lost ({e:#}), but phase {} is running from {base_sha}; going on", phase.id));
-                    rev
-                }
-                None => return Err(e),
+            Err(e) => match self.store.plan(plan_id) {
+                Ok(now) => match now.phase(phase.id).filter(|(_, p)| p.status == PhaseStatus::Running && p.base_sha.as_deref() == Some(base_sha.as_str())).map(|(m, _)| m.rev) {
+                    Some(rev) => {
+                        self.notifier.notify(&format!("the start's reply was lost ({e:#}), but phase {} is running from {base_sha}; going on", phase.id));
+                        rev
+                    }
+                    None => {
+                        remove_marker(self.root, plan_id);
+                        return Err(e);
+                    }
+                },
+                // Unknown: the marker stays, so a later run can recover it.
+                Err(r) => return Err(e.context(format!("the start's reply was lost, and re-reading the plan failed too ({r:#}); the run marker stays, so the next run fails phase {} if it is running", phase.id))),
             },
         };
 
@@ -343,43 +388,64 @@ impl Executor<'_> {
                 Ended::InReview { phase_id: phase.id, head }
             }
             Err(e) => {
-                let mut why = format!("{e:#}");
-                if let Err(r) = restored {
-                    why += &format!("\n\n{r:#}");
-                }
-                if let Some(r) = &saved {
-                    why += &format!("\n\nThe head {branch} had before this run is saved at {r}.");
-                }
-                // Kept for a rerun, which recreates the branch from the base.
-                match branch_head(self.root, &branch).filter(|h| *h != base_sha) {
-                    Some(head) => match save_head(self.root, plan_id, phase.id, &head) {
-                        Ok(r) => why += &format!("\n\nThis run's branch head {head} is saved at {r}. A rerun (`agentops route --plan {plan_id} --phase {}`) recreates {branch} from the base; take the old work from that ref.", phase.id),
-                        Err(s) => why += &format!("\n\nSaving this run's branch head {head} failed ({s:#}); keep it by hand before a rerun, which recreates {branch} from the base."),
-                    },
-                    None => {}
-                }
-                // Fail it only while it is running (or for a change under the
-                // run): a lost reply may have left it in review with its report.
                 let forced = e.downcast_ref::<ChangedUnderRun>().is_some();
-                match self.store.plan(plan_id).ok().and_then(|now| now.phase(phase.id).map(|(_, p)| p.status)) {
-                    Some(PhaseStatus::Running) | None => self.fail(plan_id, phase.id, &why),
-                    Some(PhaseStatus::InReview) if forced => self.fail(plan_id, phase.id, &why),
-                    Some(status) => {
-                        why += &format!("\n\nPhase {} is {} now, so it was left as is.", phase.id, status.as_db_str());
-                        self.notifier.notify(&format!("phase {} is {}, so it wasn't failed", phase.id, status.as_db_str()));
+                let moved = e.downcast_ref::<InReviewMove>().map(|m| (m.report.clone(), m.head.clone()));
+                let now = self.store.plan(plan_id).ok().and_then(|now| now.phase(phase.id).map(|(_, p)| (p.status, p.result.clone())));
+                match (now, moved) {
+                    // The in_review move committed after all: in review.
+                    (Some((PhaseStatus::InReview, Some(stored))), Some((report, head))) if !forced && stored == report => {
+                        if let Err(r) = restored {
+                            self.notifier.notify(&format!("{r:#}"));
+                        }
+                        self.notifier.notify(&format!("phase {} is in review with the report after all ({e:#})", phase.id));
+                        Ended::InReview { phase_id: phase.id, head }
+                    }
+                    (now, _) => {
+                        let mut why = format!("{e:#}");
+                        if let Err(r) = restored {
+                            why += &format!("\n\n{r:#}");
+                        }
+                        if let Some(r) = &saved {
+                            why += &format!("\n\nThe head {branch} had before this run is saved at {r}.");
+                        }
+                        // Fail it only while it is running (or for a change
+                        // under the run).
+                        let status = now.map(|(s, _)| s);
+                        let failing = matches!(status, Some(PhaseStatus::Running) | None) || (forced && status == Some(PhaseStatus::InReview));
+                        // Kept for a rerun, which recreates the branch from the base.
+                        if let Some(head) = branch_head(self.root, &branch).filter(|h| *h != base_sha) {
+                            match save_head(self.root, plan_id, phase.id, &head) {
+                                Ok(r) if failing => why += &format!("\n\nThis run's branch head {head} is saved at {r}. A rerun (`agentops route --plan {plan_id} --phase {}`) recreates {branch} from the base; take the old work from that ref.", phase.id),
+                                Ok(r) => why += &format!("\n\nThis run's branch head {head} is saved at {r}."),
+                                Err(s) => why += &format!("\n\nSaving this run's branch head {head} failed ({s:#}); keep it by hand before anything recreates {branch}."),
+                            }
+                        }
+                        if failing {
+                            if !self.fail(plan_id, phase.id, &why) {
+                                // Still running: the marker stays for the next run's recovery.
+                                return Ok(Ended::Failed { phase_id: phase.id, why: format!("{why}\n\nMoving phase {} to failed failed too; the run marker stays, so the next run fails it.", phase.id) });
+                            }
+                        } else if let Some(status) = status {
+                            why += &format!("\n\nPhase {} is {} now, so it was left as is.", phase.id, status.as_db_str());
+                            self.notifier.notify(&format!("phase {} is {}, so it wasn't failed", phase.id, status.as_db_str()));
+                        }
+                        Ended::Failed { phase_id: phase.id, why }
                     }
                 }
-                Ended::Failed { phase_id: phase.id, why }
             }
         };
-        remove_marker(self.root);
+        remove_marker(self.root, plan_id);
         Ok(ended)
     }
 
-    /// Moves a phase to failed with `why` as its result.
-    fn fail(&mut self, plan_id: i64, phase_id: i64, why: &str) {
-        if let Err(m) = self.store.set_status(plan_id, phase_id, json!({ "status": "failed", "result": format!("Phase failed (agentops route --plan): {why}") })) {
-            self.notifier.notify(&format!("couldn't mark phase {phase_id} failed: {m:#}"));
+    /// Moves a phase to failed with `why` as its result; whether it moved.
+    fn fail(&mut self, plan_id: i64, phase_id: i64, why: &str) -> bool {
+        match self.store.set_status(plan_id, phase_id, json!({ "status": "failed", "result": format!("Phase failed (agentops route --plan): {why}") })) {
+            Ok(_) => true,
+            Err(m) => {
+                self.notifier.notify(&format!("couldn't mark phase {phase_id} failed: {m:#}"));
+                false
+            }
         }
     }
 
@@ -387,7 +453,7 @@ impl Executor<'_> {
     /// marker with a dead pid, and leaves any other running phase alone.
     /// The caller holds the route lock.
     fn recover(&mut self, plan_id: i64) -> Result<()> {
-        let dead = read_marker(self.root).filter(|m| m.plan_id == plan_id && !super::cmd::pid_alive(m.pid));
+        let dead = read_marker(self.root, plan_id).filter(|m| m.plan_id == plan_id && !super::cmd::pid_alive(m.pid));
         for (_, p) in self.store.plan(plan_id)?.phases().into_iter().filter(|(_, p)| p.status == PhaseStatus::Running) {
             if dead.as_ref().is_some_and(|m| m.phase_id == p.id) {
                 let why = "the run in this checkout that started it ended without finishing it (its pid is gone), so it was failed before the next run";
@@ -398,16 +464,15 @@ impl Executor<'_> {
             }
         }
         if dead.is_some() {
-            remove_marker(self.root);
+            remove_marker(self.root, plan_id);
         }
         Ok(())
     }
 
-    /// Names the phase in the run marker and puts HEAD on its branch: the
-    /// existing one for a send-back; else cut from `base_sha`, after saving
-    /// an existing branch's head that differs from it. Returns that ref.
+    /// Puts HEAD on the phase branch: the existing one for a send-back;
+    /// else cut from `base_sha`, after saving an existing branch's head
+    /// that differs from it. Returns that ref.
     fn enter(&mut self, plan_id: i64, phase: &PhaseView, branch: &str, base_sha: &str) -> Result<Option<String>> {
-        write_marker(self.root, plan_id, phase.id)?;
         if phase.status == PhaseStatus::InReview {
             git(self.root, &["checkout", "-q", branch])?;
             return Ok(None);
@@ -451,15 +516,16 @@ impl Executor<'_> {
         let mut paths: Vec<String> = git(self.root, &["diff", "--name-only", "--no-renames", "-z", &format!("{base_sha}...{head}")])?.split('\0').filter(|p| !p.is_empty()).map(String::from).collect();
         paths.extend(left.iter().cloned());
         let bad = owned_violations(&paths, &c.owned_paths, &c.forbidden_paths);
-        anyhow::ensure!(bad.is_empty(), "changed paths outside the owned paths, or in forbidden ones:\n{}\nHave a worker fix these paths: rerun with `agentops route --plan {plan_id} --phase {}`. The rerun recreates {branch} from the base; this run's head is saved under refs/agentops/failed/{plan_id}/p{} (named below).", bad.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"), phase.id, phase.id);
+        anyhow::ensure!(bad.is_empty(), "changed paths outside the owned paths, or in forbidden ones:\n{}\nHave a worker fix these paths: rerun with `agentops route --plan {plan_id} --phase {}`. The rerun recreates {branch} from the base; this run's head is kept under a ref named below, if the save works.", bad.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"), phase.id);
         anyhow::ensure!(left.is_empty(), "the worker left uncommitted changes, which a merge wouldn't carry:\n{}", left.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"));
         let missing = missing_items(&report, &c.done_when);
         anyhow::ensure!(missing.is_empty(), "report incomplete: the final message doesn't carry these done-when items:\n{}\n\nThe final message:\n{report}", missing.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n"));
         if let Err(e) = self.store.set_status(plan_id, phase.id, json!({ "status": "in_review", "result": report })) {
-            // A lost reply may hide a move that committed: never fail over it.
-            let landed = self.store.plan(plan_id).ok().is_some_and(|now| now.phase(phase.id).is_some_and(|(_, p)| p.status == PhaseStatus::InReview && p.result.as_deref() == Some(report.as_str())));
+            // A lost reply may hide a move that committed: never fail over
+            // it. A refusal isn't re-read here (the failure path still is).
+            let landed = self.store.lost_reply(&e) && self.store.plan(plan_id).ok().is_some_and(|now| now.phase(phase.id).is_some_and(|(_, p)| p.status == PhaseStatus::InReview && p.result.as_deref() == Some(report.as_str())));
             if !landed {
-                return Err(e);
+                return Err(InReviewMove { report, head, error: e }.into());
             }
             self.notifier.notify(&format!("the in_review move's reply was lost ({e:#}), but phase {} is in review with the report", phase.id));
         }
@@ -697,6 +763,12 @@ mod tests {
         Executor { root: r.root(), store, driver: w, handoffs, clock: &mut clock, notifier: &mut notes, settings: settings() }.run(r.plan, want, "main", Agent::ClaudeCode)
     }
 
+    /// `run_on` for plan `plan_id`, keeping the notifier's lines.
+    fn run_noted(r: &Repo, w: &mut Worker, store: &mut dyn PlanStore, plan_id: i64, notes: &mut Notes) -> Result<Ended> {
+        let (_, _, mut clock) = fakes(vec![], vec![]);
+        Executor { root: r.root(), store, driver: w, handoffs: &mut fakes(vec![], vec![]).1, clock: &mut clock, notifier: notes, settings: settings() }.run(plan_id, None, "main", Agent::ClaudeCode)
+    }
+
     fn run(r: &Repo, w: &mut Worker, want: Option<i64>) -> Result<Ended> {
         run_on(r, w, &mut fakes(vec![], vec![]).1, &mut StorePlans { root: r.root().into() }, want)
     }
@@ -713,29 +785,63 @@ mod tests {
         sh(r.root(), &["for-each-ref", "--format=%(refname)", "refs/agentops/failed"]).lines().map(String::from).collect()
     }
 
-    /// The store, failing chosen calls. `lose_in_review` commits the
-    /// in_review move, then answers it with an error, as a lost reply.
+    /// The store, failing chosen calls. `lose_in_review` and
+    /// `start_then_err` commit their move, then answer it with an error;
+    /// `lost` says whether `lost_reply` takes such an error for a lost
+    /// reply (true) or a refusal (false). `stale_reads` reads after a lost
+    /// in_review move still show the phase running. `fail_failed` refuses
+    /// that many moves to failed.
     struct Flaky {
         inner: StorePlans,
         fail_done: u32,
         fail_handoff: bool,
         lose_in_review: bool,
+        start_then_err: bool,
+        fail_failed: u32,
+        stale_reads: u32,
+        lost: bool,
+        stale_phase: Option<i64>,
+    }
+
+    impl Flaky {
+        fn new(r: &Repo) -> Flaky {
+            Flaky { inner: StorePlans { root: r.root().into() }, fail_done: 0, fail_handoff: false, lose_in_review: false, start_then_err: false, fail_failed: 0, stale_reads: 0, lost: true, stale_phase: None }
+        }
     }
 
     impl PlanStore for Flaky {
         fn plan(&mut self, plan_id: i64) -> Result<PlanView> {
-            self.inner.plan(plan_id)
+            let mut plan = self.inner.plan(plan_id)?;
+            if let Some(id) = self.stale_phase.filter(|_| self.stale_reads > 0) {
+                self.stale_reads -= 1;
+                for p in plan.milestones.iter_mut().flat_map(|m| m.phases.iter_mut()).filter(|p| p.id == id) {
+                    (p.status, p.result) = (PhaseStatus::Running, None);
+                }
+            }
+            Ok(plan)
         }
         fn set_status(&mut self, plan_id: i64, phase_id: i64, args: Value) -> Result<i64> {
             if args["status"] == "done" && self.fail_done > 0 {
                 self.fail_done -= 1;
                 anyhow::bail!("the store is unreachable");
             }
+            if args["status"] == "failed" && self.fail_failed > 0 {
+                self.fail_failed -= 1;
+                anyhow::bail!("the store is unreachable");
+            }
             if args["status"] == "in_review" && self.lose_in_review {
+                self.inner.set_status(plan_id, phase_id, args)?;
+                self.stale_phase = Some(phase_id);
+                anyhow::bail!("connection reset while reading the reply");
+            }
+            if args["status"] == "running" && self.start_then_err {
                 self.inner.set_status(plan_id, phase_id, args)?;
                 anyhow::bail!("connection reset while reading the reply");
             }
             self.inner.set_status(plan_id, phase_id, args)
+        }
+        fn lost_reply(&self, _e: &anyhow::Error) -> bool {
+            self.lost
         }
         fn hand_off(&mut self, plan_id: i64, phase_id: i64, to: Agent) -> Result<agentops_mcp::handoff::HandedOff> {
             if self.fail_handoff {
@@ -954,7 +1060,7 @@ mod tests {
         let Ended::InReview { head, .. } = run(&r, &mut w, None).unwrap() else { panic!("in review") };
         let base_sha = r.phase(id).base_sha.unwrap();
         r.approve_merge(id, &head);
-        let mut store = Flaky { inner: StorePlans { root: r.root().into() }, fail_done: 1, fail_handoff: false, lose_in_review: false };
+        let mut store = Flaky { fail_done: 1, ..Flaky::new(&r) };
         // S4: its own outcome (exit 3 in `cmd`), not a refusal.
         let Merged::Landed { merged, why } = merge_phase(r.root(), &mut store, r.plan, id, "main").unwrap() else { panic!("landed") };
         assert!(why.contains("keeps the merge") && why.contains("retry only the done move"), "{why}");
@@ -1033,7 +1139,7 @@ mod tests {
         sh(r.root(), &["checkout", "-q", "main"]);
         std::fs::create_dir_all(r.root().join(".context")).unwrap();
         std::fs::write(r.root().join(".context/agentops-route.lock"), "999999").unwrap();
-        std::fs::write(marker_path(r.root()), json!({ "plan_id": r.plan, "phase_id": id, "pid": 999999, "started": 1 }).to_string()).unwrap();
+        std::fs::write(marker_path(r.root(), r.plan), json!({ "plan_id": r.plan, "phase_id": id, "pid": 999999, "started": 1 }).to_string()).unwrap();
 
         // The next run takes the dead holder's lock, as `cmd` does.
         let _lock = crate::router::cmd::RouteLock::take(r.root()).unwrap();
@@ -1050,7 +1156,7 @@ mod tests {
         assert!(refs.len() == 1 && notes.lines.iter().any(|l| l.contains(&format!("saved at {}", refs[0]))), "the old head's ref is printed: {refs:?} {:?}", notes.lines);
         assert_eq!(r.head(&refs[0]), stray, "and the old head is reachable from it");
         assert!(sh(r.root(), &["ls-tree", "-r", "--name-only", &refs[0]]).contains("src/p1/half-done.rs"));
-        assert!(!marker_path(r.root()).exists(), "the run removed its marker");
+        assert!(!marker_path(r.root(), r.plan).exists(), "the run removed its marker");
     }
 
     /// S2: a phase moved to running by hand (or by another checkout) is left
@@ -1061,7 +1167,7 @@ mod tests {
         let (first, second) = (r.phases[0], r.phases[1]);
         StorePlans { root: r.root().into() }.set_status(r.plan, second, json!({ "status": "running", "base_sha": r.head("main") })).unwrap();
         std::fs::create_dir_all(r.root().join(".context")).unwrap();
-        std::fs::write(marker_path(r.root()), json!({ "plan_id": r.plan, "phase_id": second, "pid": std::process::id(), "started": 1 }).to_string()).unwrap();
+        std::fs::write(marker_path(r.root(), r.plan), json!({ "plan_id": r.plan, "phase_id": second, "pid": std::process::id(), "started": 1 }).to_string()).unwrap();
         let mut w = worker(&r, vec![report(&["p1 works"])], vec![], Box::new(|root, _, _| commit(root, "src/p1/lib.rs")));
         let (_, _, mut clock) = fakes(vec![], vec![]);
         let mut notes = Notes::default();
@@ -1080,7 +1186,7 @@ mod tests {
         let id = r.phases[0];
         let message = "# Phase report\n\n| p1 works | ok |\n\nDONE".to_string();
         let mut w = worker(&r, vec![TurnOutcome { last_message: message.clone(), done: true, ..Default::default() }], vec![], Box::new(|root, _, _| commit(root, "src/p1/lib.rs")));
-        let mut store = Flaky { inner: StorePlans { root: r.root().into() }, fail_done: 0, fail_handoff: false, lose_in_review: true };
+        let mut store = Flaky { lose_in_review: true, ..Flaky::new(&r) };
         let ended = run_on(&r, &mut w, &mut fakes(vec![], vec![]).1, &mut store, None).unwrap();
         assert!(matches!(ended, Ended::InReview { .. }), "{ended:?}");
         let p = r.phase(id);
@@ -1174,10 +1280,123 @@ mod tests {
 
         let r = Repo::new(1, true);
         let mut w = worker(&r, vec![], vec![], Box::new(|_, _, _| {}));
-        let mut store = Flaky { inner: StorePlans { root: r.root().into() }, fail_done: 0, fail_handoff: true, lose_in_review: false };
+        let mut store = Flaky { fail_handoff: true, ..Flaky::new(&r) };
         let why = failed_why(run_on(&r, &mut w, &mut fakes(vec![], vec![]).1, &mut store, None).unwrap());
         assert!(why.contains("isn't retried") && why.contains("left unbound"), "{why}");
         assert!(w.prompts.is_empty(), "no worker ran");
         assert_eq!((r.phase(r.phases[0]).status, current_branch(r.root())), (PhaseStatus::Failed, "main".to_string()));
+    }
+    /// Round 3, MF1 (gotcha 589360): a phase started by hand is never taken
+    /// over by a plain run: the pick refuses a running phase, and nothing
+    /// changes.
+    #[test]
+    fn a_plain_run_refuses_a_hand_started_phase_and_changes_nothing() {
+        let r = Repo::new(1, true);
+        let id = r.phases[0];
+        let base = r.head("main");
+        StorePlans { root: r.root().into() }.set_status(r.plan, id, json!({ "status": "running", "base_sha": base })).unwrap();
+        let branch = branch_name(r.plan, id);
+        sh(r.root(), &["checkout", "-q", "-b", &branch]);
+        commit(r.root(), "src/p1/by-hand.rs");
+        let hand_head = r.head("HEAD");
+        sh(r.root(), &["checkout", "-q", "main"]);
+        let mut w = worker(&r, vec![report(&["p1 works"])], vec![], Box::new(|root, _, _| commit(root, "src/p1/lib.rs")));
+        let err = run(&r, &mut w, None).unwrap_err().to_string();
+        assert!(err.contains(&format!("phase {id} is running (started elsewhere or by hand)")), "{err}");
+        let p = r.phase(id);
+        assert_eq!((p.status, p.result), (PhaseStatus::Running, None), "still running, result unchanged");
+        assert_eq!(r.head(&branch), hand_head, "its branch is untouched");
+        assert!(saved_refs(&r).is_empty() && w.prompts.is_empty(), "no ref saved, no worker started");
+        assert!(!marker_path(r.root(), r.plan).exists());
+    }
+
+    /// Round 3, MF1: a start whose error is a refusal (`lost_reply` false)
+    /// is never re-read and adopted, even when the phase is running from
+    /// the same base; with `lost_reply` true the run goes on (a lost reply).
+    #[test]
+    fn a_refused_start_is_not_adopted_and_a_lost_start_reply_goes_on() {
+        let r = Repo::new(1, true);
+        let mut w = worker(&r, vec![report(&["p1 works"])], vec![], Box::new(|root, _, _| commit(root, "src/p1/lib.rs")));
+        let mut store = Flaky { start_then_err: true, lost: false, ..Flaky::new(&r) };
+        assert!(run_on(&r, &mut w, &mut fakes(vec![], vec![]).1, &mut store, None).unwrap_err().to_string().contains("connection reset"));
+        assert!(w.prompts.is_empty(), "the run didn't go on");
+        assert!(branch_head(r.root(), &branch_name(r.plan, r.phases[0])).is_none() && !marker_path(r.root(), r.plan).exists());
+
+        let r = Repo::new(1, true);
+        let mut w = worker(&r, vec![report(&["p1 works"])], vec![], Box::new(|root, _, _| commit(root, "src/p1/lib.rs")));
+        let mut store = Flaky { start_then_err: true, ..Flaky::new(&r) };
+        assert!(matches!(run_on(&r, &mut w, &mut fakes(vec![], vec![]).1, &mut store, None).unwrap(), Ended::InReview { .. }));
+        assert_eq!(r.phase(r.phases[0]).status, PhaseStatus::InReview);
+    }
+
+    /// Round 3, SF1: when moving the phase to failed fails too, the run
+    /// marker stays, and the next run (another process) recovers the phase.
+    #[test]
+    fn a_phase_that_couldnt_be_failed_keeps_its_marker_for_the_next_run() {
+        let r = Repo::new(1, true);
+        let id = r.phases[0];
+        let mut w = worker(&r, vec![done("no report")], vec![], Box::new(|root, _, _| commit(root, "src/p1/lib.rs")));
+        let mut store = Flaky { fail_failed: 1, ..Flaky::new(&r) };
+        let why = failed_why(run_on(&r, &mut w, &mut fakes(vec![], vec![]).1, &mut store, None).unwrap());
+        assert!(why.contains("the run marker stays"), "{why}");
+        assert_eq!(r.phase(id).status, PhaseStatus::Running);
+        let marker = read_marker(r.root(), r.plan).expect("the marker stays");
+        assert_eq!(marker.phase_id, id);
+        // This process is alive; the next run is another one, so its pid is gone.
+        std::fs::write(marker_path(r.root(), r.plan), json!({ "plan_id": r.plan, "phase_id": id, "pid": 999999, "started": marker.started }).to_string()).unwrap();
+        let mut w = worker(&r, vec![done("no report again")], vec![], Box::new(|root, _, _| commit(root, "src/p1/lib.rs")));
+        let mut notes = Notes::default();
+        failed_why(run_noted(&r, &mut w, &mut StorePlans { root: r.root().into() }, r.plan, &mut notes).unwrap());
+        assert!(notes.lines.iter().any(|l| l.contains(&format!("phase {id} was left running"))), "{:?}", notes.lines);
+        assert_eq!(r.phase(id).status, PhaseStatus::Failed);
+        assert!(!marker_path(r.root(), r.plan).exists());
+    }
+
+    /// Round 3, SF2: markers are per plan: a dead plan-A marker survives a
+    /// full run of plan B, and A's next run recovers A's phase.
+    #[test]
+    fn a_dead_marker_for_one_plan_survives_a_run_of_another() {
+        let r = Repo::new(1, true);
+        let a = r.phases[0];
+        let store = agentops_mcp::open_store(r.root()).unwrap();
+        let repo = agentops_mcp::repo_name(r.root());
+        let plan_b = plans::create(store.as_ref(), &repo, &json!({ "title": "B", "milestones": [{ "title": "M", "phases": [{ "title": "b", "contract": { "goal": "b", "done_when": [{ "item": "b works", "proof": "a test" }], "owned_paths": ["src/b"], "risk": "low" } }] }] })).unwrap();
+        let mb = &plan_b.milestones[0];
+        plans::approve(store.as_ref(), &repo, plan_b.id, &[(mb.id, mb.rev)], "me", None, &plans::render(&plan_b, None)).unwrap();
+        drop(store);
+        StorePlans { root: r.root().into() }.set_status(r.plan, a, json!({ "status": "running", "base_sha": r.head("main") })).unwrap();
+        std::fs::create_dir_all(r.root().join(".context")).unwrap();
+        std::fs::write(marker_path(r.root(), r.plan), json!({ "plan_id": r.plan, "phase_id": a, "pid": 999999, "started": 1 }).to_string()).unwrap();
+
+        let mut w = worker(&r, vec![report(&["b works"])], vec![], Box::new(|root, _, _| commit(root, "src/b/lib.rs")));
+        let mut notes = Notes::default();
+        assert!(matches!(run_noted(&r, &mut w, &mut StorePlans { root: r.root().into() }, plan_b.id, &mut notes).unwrap(), Ended::InReview { .. }));
+        assert!(marker_path(r.root(), r.plan).exists(), "plan A's marker survives plan B's run");
+        assert!(!marker_path(r.root(), plan_b.id).exists(), "plan B's own marker is gone");
+        assert_eq!(r.phase(a).status, PhaseStatus::Running);
+
+        let mut w = worker(&r, vec![report(&["p1 works"])], vec![], Box::new(|root, _, _| commit(root, "src/p1/lib.rs")));
+        let mut notes = Notes::default();
+        assert!(matches!(run_noted(&r, &mut w, &mut StorePlans { root: r.root().into() }, r.plan, &mut notes).unwrap(), Ended::InReview { .. }));
+        assert!(notes.lines.iter().any(|l| l.contains(&format!("phase {a} was left running"))), "{:?}", notes.lines);
+    }
+
+    /// Round 3, SF3: the in_review move commits, its reply is lost, and the
+    /// first re-read still shows the phase running. The failure path's later
+    /// re-read finds it in review with the report: the run ends InReview
+    /// (exit 0), and the report stays verbatim.
+    #[test]
+    fn a_lost_in_review_reply_seen_only_by_the_failure_path_ends_in_review() {
+        let r = Repo::new(1, true);
+        let id = r.phases[0];
+        let message = "# Phase report\n\n| p1 works | ok |\n\nDONE".to_string();
+        let mut w = worker(&r, vec![TurnOutcome { last_message: message.clone(), done: true, ..Default::default() }], vec![], Box::new(|root, _, _| commit(root, "src/p1/lib.rs")));
+        let mut store = Flaky { lose_in_review: true, stale_reads: 1, ..Flaky::new(&r) };
+        let ended = run_on(&r, &mut w, &mut fakes(vec![], vec![]).1, &mut store, None).unwrap();
+        assert!(matches!(ended, Ended::InReview { phase_id, .. } if phase_id == id), "{ended:?}");
+        assert_eq!(store.stale_reads, 0, "the first re-read was the stale one");
+        let p = r.phase(id);
+        assert_eq!((p.status, p.result.as_deref()), (PhaseStatus::InReview, Some(message.as_str())));
+        assert!(saved_refs(&r).is_empty() && !marker_path(r.root(), r.plan).exists());
     }
 }
