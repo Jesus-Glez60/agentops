@@ -77,15 +77,25 @@ pub(crate) fn run(o: Options) -> Result<i32> {
 }
 
 /// `--plan`, under the lock `run` took: merges `--merge`'s phase, or runs
-/// `--phase` (else the next startable one) headless, and exits 0 when it
-/// reaches in_review (or merges), 3 when it fails.
+/// `--phase` (else the next startable one) headless. A run exits 0 in
+/// review and 3 failed; a merge exits 0 done and 3 when the merge landed
+/// but the done move failed. A refusal (an `Err`, exit 1) changed nothing,
+/// except that a run may first fail a phase this checkout's dead run left
+/// running, which it says.
 fn run_plan(root: &Path, plan_id: i64, start: Agent, o: Options) -> Result<i32> {
     let base = o.base.clone().unwrap_or_else(|| super::plan::default_base(root));
     let mut store = super::plan::StorePlans { root: root.to_path_buf() };
     if let Some(phase_id) = o.merge {
-        let merged = super::plan::merge_phase(root, &mut store, plan_id, phase_id, &base)?;
-        eprintln!("agentops route: merged phase {phase_id} into {base} at {merged}; it is done");
-        return Ok(0);
+        return Ok(match super::plan::merge_phase(root, &mut store, plan_id, phase_id, &base)? {
+            super::plan::Merged::Done { merged } => {
+                eprintln!("agentops route: merged phase {phase_id} into {base} at {merged}; it is done");
+                0
+            }
+            super::plan::Merged::Landed { why, .. } => {
+                eprintln!("agentops route: {why}");
+                super::Exit::Stopped as i32
+            }
+        });
     }
     let interrupted: Arc<AtomicBool> = Arc::default();
     on_ctrl_c(interrupted.clone(), None);
@@ -141,7 +151,7 @@ impl RouteLock {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let pid = std::fs::read_to_string(&path).unwrap_or_default();
-                    let alive = !pid.trim().is_empty() && std::process::Command::new("kill").args(["-0", pid.trim()]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+                    let alive = pid.trim().parse().is_ok_and(pid_alive);
                     anyhow::ensure!(!alive, "another agentops route (pid {}) is running in this checkout", pid.trim());
                     std::fs::remove_file(&path)?;
                 }
@@ -150,6 +160,12 @@ impl RouteLock {
         }
         anyhow::bail!("couldn't take {}", path.display())
     }
+}
+
+/// Whether process `pid` exists (`kill -0`); also how `route --plan`
+/// tells its own dead run's phase from one started elsewhere.
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 impl Drop for RouteLock {

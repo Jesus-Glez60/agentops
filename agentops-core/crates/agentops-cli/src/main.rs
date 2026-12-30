@@ -226,7 +226,9 @@ enum Command {
         task: Option<String>,
         /// Run the next startable phase of this stored plan (SPM2 2.3): on
         /// `plan/<plan>/p<phase>`, cut from --base, to in_review (exit 0) or
-        /// failed (exit 3). Refused on a dirty tree or a HEAD off the base.
+        /// failed (exit 3). Refused (exit 1) on a dirty tree or a HEAD off
+        /// the base; a refusal changes nothing, except that a phase this
+        /// checkout's dead run left running may be failed first.
         /// Not with --task (checked when it runs: a clap conflict would let
         /// `requires = "plan"` pass whenever --task is given).
         #[arg(long)]
@@ -239,7 +241,9 @@ enum Command {
         #[arg(long, requires = "plan")]
         base: Option<String>,
         /// Merge this in-review phase (`git merge --no-ff`) under its stored
-        /// merge approval, and mark it done.
+        /// merge approval, and mark it done (exit 0). Exit 3: the merge
+        /// landed but the done move failed; run --merge again to finish.
+        /// Exit 1: refused, or the merge was undone; the base is unchanged.
         #[arg(long, requires = "plan")]
         merge: Option<i64>,
         /// The agent to start on: claude-code or codex.

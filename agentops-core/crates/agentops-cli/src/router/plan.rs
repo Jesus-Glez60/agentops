@@ -9,10 +9,14 @@
 //! in_review with the report verbatim, or to failed. HEAD goes back to the
 //! base on every exit.
 //!
-//! The caller holds the route lock (`cmd`), so a phase still running when
-//! a run starts has no live lock holder: its run died, and it is failed
-//! first. Codex runs no AgentOps hooks (gotcha 552170), so for a Codex
-//! turn the owned-path check here is the only enforcement.
+//! The caller holds the route lock (`cmd`). A run that starts a phase
+//! names it in `.context/agentops-route-plan.json` with its pid, and
+//! removes the file when it exits; a later run that finds the file with a
+//! dead pid fails that phase first, and leaves any other running phase
+//! alone. A rerun that recreates a phase branch first saves its old head
+//! under `refs/agentops/failed/<plan>/p<phase>/<unix-seconds>`. Codex runs
+//! no AgentOps hooks (gotcha 552170), so for a Codex turn the owned-path
+//! check here is the only enforcement.
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -21,7 +25,7 @@ use std::time::Duration;
 use agentops_graph::PhaseStatus;
 use agentops_mcp::plans::{DoneWhen, PhaseContract};
 use anyhow::{anyhow, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{Agent, AgentDriver, Clock, Exit, Handoffs, Notifier, Router, Settings, Start};
@@ -49,6 +53,7 @@ pub(crate) struct PhaseView {
     pub(crate) position: i64,
     pub(crate) title: String,
     pub(crate) status: PhaseStatus,
+    pub(crate) result: Option<String>,
     pub(crate) contract: PhaseContract,
     pub(crate) base_sha: Option<String>,
     pub(crate) merge_approved_sha: Option<String>,
@@ -116,13 +121,16 @@ impl PlanStore for StorePlans {
 /// The paths that break a phase's contract: in a forbidden path, or in no
 /// owned one. A path is in `p` when it is `p` or under the directory `p`,
 /// so an owned directory covers new files under it; forbidden beats
-/// owned. Sorted, each once.
+/// owned. The forbidden comparison ignores case, as the gate and
+/// `contract_path` do (ADR 0059); the owned one doesn't, so a path in a
+/// differently cased owned directory counts against the phase. Sorted,
+/// each once.
 pub(crate) fn owned_violations(paths: &[String], owned: &[String], forbidden: &[String]) -> Vec<String> {
     let within = |path: &str, p: &str| {
         let p = p.trim_end_matches('/');
         path == p || path.strip_prefix(p).is_some_and(|rest| rest.starts_with('/'))
     };
-    let mut bad: Vec<String> = paths.iter().filter(|path| forbidden.iter().any(|f| within(path, f)) || !owned.iter().any(|o| within(path, o))).cloned().collect();
+    let mut bad: Vec<String> = paths.iter().filter(|path| forbidden.iter().any(|f| within(&path.to_lowercase(), &f.to_lowercase())) || !owned.iter().any(|o| within(path, o))).cloned().collect();
     bad.sort();
     bad.dedup();
     bad
@@ -180,8 +188,70 @@ pub(crate) fn branch_name(plan_id: i64, phase_id: i64) -> String {
     format!("plan/{plan_id}/p{phase_id}")
 }
 
+/// Keeps `head` of a phase branch under
+/// `refs/agentops/failed/<plan>/p<phase>/<unix-seconds>`, unless a ref
+/// there already points at it, and returns the ref.
+fn save_head(root: &Path, plan_id: i64, phase_id: i64, head: &str) -> Result<String> {
+    let prefix = format!("refs/agentops/failed/{plan_id}/p{phase_id}");
+    if let Some(r) = git(root, &["for-each-ref", "--format=%(refname)", "--points-at", head, &prefix])?.lines().next() {
+        return Ok(r.to_string());
+    }
+    let secs = crate::recall_eval::unix_secs();
+    let mut name = format!("{prefix}/{secs}");
+    for n in 2.. {
+        if git(root, &["rev-parse", "--verify", "--quiet", &name]).is_err() {
+            break;
+        }
+        name = format!("{prefix}/{secs}-{n}");
+    }
+    git(root, &["update-ref", &name, head])?;
+    Ok(name)
+}
+
+/// The phase a run started, kept in the checkout while it runs, so a later
+/// run can tell its own dead run's phase from one started elsewhere.
+#[derive(Debug, Serialize, Deserialize)]
+struct RunMarker {
+    plan_id: i64,
+    phase_id: i64,
+    pid: u32,
+    started: u64,
+}
+
+fn marker_path(root: &Path) -> PathBuf {
+    root.join(".context/agentops-route-plan.json")
+}
+
+fn read_marker(root: &Path) -> Option<RunMarker> {
+    serde_json::from_str(&std::fs::read_to_string(marker_path(root)).ok()?).ok()
+}
+
+fn write_marker(root: &Path, plan_id: i64, phase_id: i64) -> Result<()> {
+    std::fs::create_dir_all(root.join(".context"))?;
+    let marker = RunMarker { plan_id, phase_id, pid: std::process::id(), started: crate::recall_eval::unix_secs() };
+    crate::handoff_cmd::write_atomic(&marker_path(root), &serde_json::to_vec(&marker)?)
+}
+
+fn remove_marker(root: &Path) {
+    let _ = std::fs::remove_file(marker_path(root));
+}
+
+/// The "changed under the run" failure: the phase is failed even when it
+/// is no longer running (someone moved it to in_review).
+#[derive(Debug)]
+struct ChangedUnderRun(String);
+
+impl std::fmt::Display for ChangedUnderRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ChangedUnderRun {}
+
 /// How a phase run ended. A refusal before the phase started is an `Err`
-/// instead, and changed nothing.
+/// instead; it changed nothing, except that a phase this checkout's dead
+/// run left running may have been failed first (the run says so).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Ended {
     InReview { phase_id: i64, head: String },
@@ -204,12 +274,12 @@ impl Executor<'_> {
     /// in_review or failed, starting the worker on `agent`. `base` is the
     /// branch the phase branch is cut from and HEAD must be on.
     pub(crate) fn run(&mut self, plan_id: i64, want: Option<i64>, base: &str, agent: Agent) -> Result<Ended> {
-        // The caller holds the route lock, so nothing live runs these.
-        for (_, p) in self.store.plan(plan_id)?.phases().into_iter().filter(|(_, p)| p.status == PhaseStatus::Running) {
-            let why = "the run that started it ended without finishing it (no live route lock holder), so it was failed before the next run";
-            self.store.set_status(plan_id, p.id, json!({ "status": "failed", "result": format!("Phase failed (agentops route --plan): {why}.") }))?;
-            self.notifier.notify(&format!("phase {} was left running: {why}", p.id));
-        }
+        // Before any change.
+        let dirty = uncommitted(self.root)?;
+        anyhow::ensure!(dirty.is_empty(), "the working tree isn't clean (untracked files count): {}; commit or remove them first", dirty.join(", "));
+        let on = current_branch(self.root);
+        anyhow::ensure!(on == base, "HEAD is on {}, not the base branch {base}; check out {base} first", if on.is_empty() { "a detached commit" } else { &on });
+        self.recover(plan_id)?;
         let plan = self.store.plan(plan_id)?;
         let (_, phase) = match want {
             Some(id) => {
@@ -224,12 +294,6 @@ impl Executor<'_> {
             }
         };
         let phase = phase.clone();
-
-        // Before any git change.
-        let dirty = uncommitted(self.root)?;
-        anyhow::ensure!(dirty.is_empty(), "the working tree isn't clean (untracked files count): {}; commit or remove them first", dirty.join(", "));
-        let on = current_branch(self.root);
-        anyhow::ensure!(on == base, "HEAD is on {}, not the base branch {base}; check out {base} first", if on.is_empty() { "a detached commit" } else { &on });
         let base_head = branch_head(self.root, base).with_context(|| format!("no base branch {base}"))?;
         let branch = branch_name(plan_id, phase.id);
         let exists = branch_head(self.root, &branch).is_some();
@@ -245,38 +309,119 @@ impl Executor<'_> {
             }
             _ => base_head,
         };
-        let rev = self.store.set_status(plan_id, phase.id, json!({ "status": "running", "base_sha": base_sha }))?;
+        let rev = match self.store.set_status(plan_id, phase.id, json!({ "status": "running", "base_sha": base_sha })) {
+            Ok(rev) => rev,
+            // The start may have committed with its reply lost: go on if so.
+            Err(e) => match self.store.plan(plan_id).ok().and_then(|now| now.phase(phase.id).filter(|(_, p)| p.status == PhaseStatus::Running && p.base_sha.as_deref() == Some(base_sha.as_str())).map(|(m, _)| m.rev)) {
+                Some(rev) => {
+                    self.notifier.notify(&format!("the start's reply was lost ({e:#}), but phase {} is running from {base_sha}; going on", phase.id));
+                    rev
+                }
+                None => return Err(e),
+            },
+        };
 
         // From here every exit restores HEAD and fails the phase unless it
         // reached in_review.
-        let worked = match phase.status {
-            PhaseStatus::InReview => git(self.root, &["checkout", "-q", &branch]),
-            // Pending cuts the branch; failed recreates it from the base.
-            _ => git(self.root, &["checkout", "-q", "-B", &branch, &base_sha]),
-        }
-        .and_then(|_| match std::panic::catch_unwind(AssertUnwindSafe(|| self.work(plan_id, &phase, &branch, &base_sha, rev, agent))) {
-            Ok(result) => result,
-            Err(panic) => Err(anyhow!("the executor panicked: {}", panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default())),
-        });
+        let mut saved = None;
+        let worked = match self.enter(plan_id, &phase, &branch, &base_sha) {
+            Ok(s) => {
+                saved = s;
+                match std::panic::catch_unwind(AssertUnwindSafe(|| self.work(plan_id, &phase, &branch, &base_sha, rev, agent))) {
+                    Ok(result) => result,
+                    Err(panic) => Err(anyhow!("the executor panicked: {}", panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default())),
+                }
+            }
+            Err(e) => Err(e),
+        };
         let restored = self.restore(base, phase.id);
-        match worked {
+        let ended = match worked {
             Ok(head) => {
                 if let Err(e) = restored {
                     self.notifier.notify(&format!("{e:#}"));
                 }
-                Ok(Ended::InReview { phase_id: phase.id, head })
+                Ended::InReview { phase_id: phase.id, head }
             }
             Err(e) => {
                 let mut why = format!("{e:#}");
                 if let Err(r) = restored {
                     why += &format!("\n\n{r:#}");
                 }
-                if let Err(m) = self.store.set_status(plan_id, phase.id, json!({ "status": "failed", "result": format!("Phase failed (agentops route --plan): {why}") })) {
-                    self.notifier.notify(&format!("couldn't mark phase {} failed: {m:#}", phase.id));
+                if let Some(r) = &saved {
+                    why += &format!("\n\nThe head {branch} had before this run is saved at {r}.");
                 }
-                Ok(Ended::Failed { phase_id: phase.id, why })
+                // Kept for a rerun, which recreates the branch from the base.
+                match branch_head(self.root, &branch).filter(|h| *h != base_sha) {
+                    Some(head) => match save_head(self.root, plan_id, phase.id, &head) {
+                        Ok(r) => why += &format!("\n\nThis run's branch head {head} is saved at {r}. A rerun (`agentops route --plan {plan_id} --phase {}`) recreates {branch} from the base; take the old work from that ref.", phase.id),
+                        Err(s) => why += &format!("\n\nSaving this run's branch head {head} failed ({s:#}); keep it by hand before a rerun, which recreates {branch} from the base."),
+                    },
+                    None => {}
+                }
+                // Fail it only while it is running (or for a change under the
+                // run): a lost reply may have left it in review with its report.
+                let forced = e.downcast_ref::<ChangedUnderRun>().is_some();
+                match self.store.plan(plan_id).ok().and_then(|now| now.phase(phase.id).map(|(_, p)| p.status)) {
+                    Some(PhaseStatus::Running) | None => self.fail(plan_id, phase.id, &why),
+                    Some(PhaseStatus::InReview) if forced => self.fail(plan_id, phase.id, &why),
+                    Some(status) => {
+                        why += &format!("\n\nPhase {} is {} now, so it was left as is.", phase.id, status.as_db_str());
+                        self.notifier.notify(&format!("phase {} is {}, so it wasn't failed", phase.id, status.as_db_str()));
+                    }
+                }
+                Ended::Failed { phase_id: phase.id, why }
+            }
+        };
+        remove_marker(self.root);
+        Ok(ended)
+    }
+
+    /// Moves a phase to failed with `why` as its result.
+    fn fail(&mut self, plan_id: i64, phase_id: i64, why: &str) {
+        if let Err(m) = self.store.set_status(plan_id, phase_id, json!({ "status": "failed", "result": format!("Phase failed (agentops route --plan): {why}") })) {
+            self.notifier.notify(&format!("couldn't mark phase {phase_id} failed: {m:#}"));
+        }
+    }
+
+    /// Fails the phase this checkout's dead run left running, named by its
+    /// marker with a dead pid, and leaves any other running phase alone.
+    /// The caller holds the route lock.
+    fn recover(&mut self, plan_id: i64) -> Result<()> {
+        let dead = read_marker(self.root).filter(|m| m.plan_id == plan_id && !super::cmd::pid_alive(m.pid));
+        for (_, p) in self.store.plan(plan_id)?.phases().into_iter().filter(|(_, p)| p.status == PhaseStatus::Running) {
+            if dead.as_ref().is_some_and(|m| m.phase_id == p.id) {
+                let why = "the run in this checkout that started it ended without finishing it (its pid is gone), so it was failed before the next run";
+                self.store.set_status(plan_id, p.id, json!({ "status": "failed", "result": format!("Phase failed (agentops route --plan): {why}.") }))?;
+                self.notifier.notify(&format!("phase {} was left running: {why}", p.id));
+            } else {
+                self.notifier.notify(&format!("phase {} is running and wasn't started by a dead run in this checkout; leaving it", p.id));
             }
         }
+        if dead.is_some() {
+            remove_marker(self.root);
+        }
+        Ok(())
+    }
+
+    /// Names the phase in the run marker and puts HEAD on its branch: the
+    /// existing one for a send-back; else cut from `base_sha`, after saving
+    /// an existing branch's head that differs from it. Returns that ref.
+    fn enter(&mut self, plan_id: i64, phase: &PhaseView, branch: &str, base_sha: &str) -> Result<Option<String>> {
+        write_marker(self.root, plan_id, phase.id)?;
+        if phase.status == PhaseStatus::InReview {
+            git(self.root, &["checkout", "-q", branch])?;
+            return Ok(None);
+        }
+        let saved = match branch_head(self.root, branch).filter(|h| h != base_sha) {
+            Some(old) => {
+                let r = save_head(self.root, plan_id, phase.id, &old)?;
+                self.notifier.notify(&format!("{branch}'s old head {old} is saved at {r}; the branch is recreated from {base_sha}"));
+                Some(r)
+            }
+            None => None,
+        };
+        git(self.root, &["checkout", "-q", "-B", branch, base_sha])?;
+        Ok(saved)
     }
 
     /// The worker's part, on the phase branch: its handoff, the router,
@@ -296,7 +441,9 @@ impl Executor<'_> {
 
         let now = self.store.plan(plan_id)?;
         let (m, p) = now.phase(phase.id).with_context(|| format!("phase {} is gone from plan {plan_id}", phase.id))?;
-        anyhow::ensure!(p.status == PhaseStatus::Running && m.rev == rev, "phase {} changed under the run: it is {} at milestone rev {}, and it started running at rev {rev}", phase.id, p.status.as_db_str(), m.rev);
+        if p.status != PhaseStatus::Running || m.rev != rev {
+            return Err(ChangedUnderRun(format!("phase {} changed under the run: it is {} at milestone rev {}, and it started running at rev {rev}", phase.id, p.status.as_db_str(), m.rev)).into());
+        }
         let on = current_branch(self.root);
         anyhow::ensure!(on == branch, "the worker left HEAD on {}, not {branch}", if on.is_empty() { "a detached commit" } else { &on });
         let head = git(self.root, &["rev-parse", "HEAD"])?;
@@ -304,11 +451,18 @@ impl Executor<'_> {
         let mut paths: Vec<String> = git(self.root, &["diff", "--name-only", "--no-renames", "-z", &format!("{base_sha}...{head}")])?.split('\0').filter(|p| !p.is_empty()).map(String::from).collect();
         paths.extend(left.iter().cloned());
         let bad = owned_violations(&paths, &c.owned_paths, &c.forbidden_paths);
-        anyhow::ensure!(bad.is_empty(), "changed paths outside the owned paths, or in forbidden ones:\n{}\nHave the worker fix these paths on {branch} (revert them, or move the change into an owned path), then send the phase back.", bad.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"));
+        anyhow::ensure!(bad.is_empty(), "changed paths outside the owned paths, or in forbidden ones:\n{}\nHave a worker fix these paths: rerun with `agentops route --plan {plan_id} --phase {}`. The rerun recreates {branch} from the base; this run's head is saved under refs/agentops/failed/{plan_id}/p{} (named below).", bad.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"), phase.id, phase.id);
         anyhow::ensure!(left.is_empty(), "the worker left uncommitted changes, which a merge wouldn't carry:\n{}", left.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"));
         let missing = missing_items(&report, &c.done_when);
         anyhow::ensure!(missing.is_empty(), "report incomplete: the final message doesn't carry these done-when items:\n{}\n\nThe final message:\n{report}", missing.iter().map(|i| format!("- {i}")).collect::<Vec<_>>().join("\n"));
-        self.store.set_status(plan_id, phase.id, json!({ "status": "in_review", "result": report }))?;
+        if let Err(e) = self.store.set_status(plan_id, phase.id, json!({ "status": "in_review", "result": report })) {
+            // A lost reply may hide a move that committed: never fail over it.
+            let landed = self.store.plan(plan_id).ok().is_some_and(|now| now.phase(phase.id).is_some_and(|(_, p)| p.status == PhaseStatus::InReview && p.result.as_deref() == Some(report.as_str())));
+            if !landed {
+                return Err(e);
+            }
+            self.notifier.notify(&format!("the in_review move's reply was lost ({e:#}), but phase {} is in review with the report", phase.id));
+        }
         Ok(head)
     }
 
@@ -331,8 +485,9 @@ impl Executor<'_> {
 /// and the head is undone, as is a failed one: the base is reset to its
 /// prior head and the phase stays in review. When the merge has landed
 /// but the done move failed, the base keeps it, and the next call sees the
-/// landed merge and retries only the done move. Returns the merged sha.
-pub(crate) fn merge_phase(root: &Path, store: &mut dyn PlanStore, plan_id: i64, phase_id: i64, base: &str) -> Result<String> {
+/// landed merge (its parents and its tree) and retries only the done move.
+/// An `Err` changed nothing on the base.
+pub(crate) fn merge_phase(root: &Path, store: &mut dyn PlanStore, plan_id: i64, phase_id: i64, base: &str) -> Result<Merged> {
     let plan = store.plan(plan_id)?;
     let (_, p) = plan.phase(phase_id).with_context(|| format!("no phase {phase_id} in plan {plan_id}"))?;
     anyhow::ensure!(p.status == PhaseStatus::InReview, "phase {phase_id} is {}; only an in-review phase merges", p.status.as_db_str());
@@ -343,12 +498,16 @@ pub(crate) fn merge_phase(root: &Path, store: &mut dyn PlanStore, plan_id: i64, 
     let base_head = branch_head(root, base).with_context(|| format!("no base branch {base}"))?;
     let on = current_branch(root);
     anyhow::ensure!(on == base, "HEAD is on {}, not the base branch {base}; check out {base} first", if on.is_empty() { "a detached commit" } else { &on });
-    let done = |store: &mut dyn PlanStore, merged: &str| store.set_status(plan_id, phase_id, json!({ "status": "done", "head_sha": approved, "merged_sha": merged }));
+    let done = |store: &mut dyn PlanStore, merged: &str| match store.set_status(plan_id, phase_id, json!({ "status": "done", "head_sha": approved, "merged_sha": merged })) {
+        Ok(_) => Merged::Done { merged: merged.to_string() },
+        Err(e) => Merged::Landed { merged: merged.to_string(), why: format!("the merge {merged} is on {base}, but moving phase {phase_id} to done failed ({e:#}); {base} keeps the merge and the phase stays in review. Run --merge {phase_id} again to retry only the done move") },
+    };
     if base_head != base_sha {
-        // An earlier --merge landed and only its done move failed.
-        anyhow::ensure!(parents(root, &base_head)? == [base_sha.clone(), approved.clone()], "{base} moved: its head is {base_head}, not phase {phase_id}'s base_sha {base_sha}. A rebase would void the merge approval; nothing was merged");
-        done(store, &base_head).with_context(|| format!("the merge {base_head} is on {base}, but moving phase {phase_id} to done failed again"))?;
-        return Ok(base_head);
+        // An earlier --merge landed and only its done move failed: the base
+        // head is that merge, by its parents and by its tree.
+        let landed = parents(root, &base_head)? == [base_sha.clone(), approved.clone()] && tree_of(root, &base_head)? == merged_tree(root, &base_sha, &approved)?;
+        anyhow::ensure!(landed, "{base} moved: its head is {base_head}, not phase {phase_id}'s base_sha {base_sha}, nor a clean merge of the approved head into it. A rebase would void the merge approval; nothing was merged");
+        return Ok(done(store, &base_head));
     }
     let branch = branch_name(plan_id, phase_id);
     let head = branch_head(root, &branch).with_context(|| format!("no branch {branch}"))?;
@@ -369,10 +528,32 @@ pub(crate) fn merge_phase(root: &Path, store: &mut dyn PlanStore, plan_id: i64, 
     if got != [base_sha.clone(), head.clone()] {
         return Err(undo(format!("the merge {merged}'s parents are {got:?}, not base_sha {base_sha} and head {head}")));
     }
+    let expected = merged_tree(root, &base_sha, &head);
+    if expected.as_ref().ok() != Some(&tree_of(root, &merged)?) {
+        return Err(undo(format!("the merge {merged}'s tree isn't the clean merge of base_sha {base_sha} and head {head} ({})", expected.map_or_else(|e| format!("{e:#}"), |t| format!("expected tree {t}")))));
+    }
     // A failed done move doesn't reset: the merge stands, and the next
     // --merge retries only the move.
-    done(store, &merged).with_context(|| format!("the merge {merged} landed on {base}, but moving phase {phase_id} to done failed; {base} keeps the merge and the phase stays in review. Run --merge {phase_id} again to retry only the done move"))?;
-    Ok(merged)
+    Ok(done(store, &merged))
+}
+
+/// How a `--merge` ended once it merged: done, or landed with the done
+/// move still to retry.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Merged {
+    Done { merged: String },
+    Landed { merged: String, why: String },
+}
+
+/// A commit's tree.
+fn tree_of(root: &Path, sha: &str) -> Result<String> {
+    git(root, &["rev-parse", &format!("{sha}^{{tree}}")])
+}
+
+/// The tree a clean merge of `a` and `b` gives (`git merge-tree
+/// --write-tree`, git 2.38+); an `Err` on a conflict.
+fn merged_tree(root: &Path, a: &str, b: &str) -> Result<String> {
+    Ok(git(root, &["merge-tree", "--write-tree", a, b])?.lines().next().unwrap_or_default().to_string())
 }
 
 /// The branch a plan run cuts from when `--base` isn't given: the remote's
@@ -521,14 +702,24 @@ mod tests {
     }
 
     fn merge(r: &Repo, id: i64) -> Result<String> {
-        merge_phase(r.root(), &mut StorePlans { root: r.root().into() }, r.plan, id, "main")
+        match merge_phase(r.root(), &mut StorePlans { root: r.root().into() }, r.plan, id, "main")? {
+            Merged::Done { merged } => Ok(merged),
+            other => panic!("expected done: {other:?}"),
+        }
     }
 
-    /// The store, failing chosen calls.
+    /// The refs a rerun saved old phase heads under.
+    fn saved_refs(r: &Repo) -> Vec<String> {
+        sh(r.root(), &["for-each-ref", "--format=%(refname)", "refs/agentops/failed"]).lines().map(String::from).collect()
+    }
+
+    /// The store, failing chosen calls. `lose_in_review` commits the
+    /// in_review move, then answers it with an error, as a lost reply.
     struct Flaky {
         inner: StorePlans,
         fail_done: u32,
         fail_handoff: bool,
+        lose_in_review: bool,
     }
 
     impl PlanStore for Flaky {
@@ -539,6 +730,10 @@ mod tests {
             if args["status"] == "done" && self.fail_done > 0 {
                 self.fail_done -= 1;
                 anyhow::bail!("the store is unreachable");
+            }
+            if args["status"] == "in_review" && self.lose_in_review {
+                self.inner.set_status(plan_id, phase_id, args)?;
+                anyhow::bail!("connection reset while reading the reply");
             }
             self.inner.set_status(plan_id, phase_id, args)
         }
@@ -616,6 +811,7 @@ mod tests {
             assert!(r.root().join(format!("src/p{n}/lib.rs")).exists(), "phase {n}'s work is merged");
         }
         assert!(run(&r, &mut worker(&r, vec![], vec![], Box::new(|_, _, _| {})), None).unwrap_err().to_string().contains("every phase of plan"));
+        assert!(saved_refs(&r).is_empty(), "a pending phase has no old branch, so no ref is saved: {:?}", saved_refs(&r));
     }
 
     #[test]
@@ -627,6 +823,8 @@ mod tests {
         assert_eq!(owned_violations(&paths(&["src/p1/secret/key.rs", "src/p1/secret"]), &owned, &forbidden), paths(&["src/p1/secret", "src/p1/secret/key.rs"]), "forbidden beats owned");
         assert_eq!(owned_violations(&paths(&["src/p10/x.rs", "docs/a.md.bak", "src/p2.rs", "src/p2.rs"]), &owned, &forbidden), paths(&["docs/a.md.bak", "src/p10/x.rs", "src/p2.rs"]), "a prefix isn't a parent; each path once");
         assert!(owned_violations(&paths(&["src/p1/x.rs"]), &["src/p1/".to_string()], &[]).is_empty(), "a trailing slash is a directory");
+        assert_eq!(owned_violations(&paths(&["src/p1/Secret/x.rs", "src/p1/SECRET"]), &owned, &forbidden), paths(&["src/p1/SECRET", "src/p1/Secret/x.rs"]), "forbidden ignores case");
+        assert_eq!(owned_violations(&paths(&["SRC/p1/x.rs"]), &owned, &[]), paths(&["SRC/p1/x.rs"]), "owned doesn't");
     }
 
     /// Done-when "A commit outside owned paths fails its phase", in the
@@ -646,12 +844,27 @@ mod tests {
         for path in ["- src/elsewhere.rs", "- src/p1/secret/key.rs", "- notes.txt"] {
             assert!(why.contains(path), "{path} listed: {why}");
         }
-        assert!(!why.contains("- src/p1/lib.rs") && why.contains("Have the worker fix these paths"), "{why}");
+        assert!(!why.contains("- src/p1/lib.rs") && why.contains("Have a worker fix these paths: rerun with `agentops route --plan"), "{why}");
+        assert!(!why.contains("send the phase back"), "a failed phase can't be sent back: {why}");
         let p = r.phase(id);
         assert_eq!(p.status, PhaseStatus::Failed);
-        assert!(p.result.unwrap().contains("src/elsewhere.rs"), "the stored result lists the path");
+        let result = p.result.unwrap();
+        assert!(result.contains("src/elsewhere.rs"), "the stored result lists the path");
         assert_eq!(current_branch(r.root()), "main");
         assert!(uncommitted(r.root()).unwrap().is_empty(), "the leftover is stashed, not carried onto the base");
+
+        // M1: the failed head is saved, named in the result, and a rerun
+        // that recreates the branch leaves it reachable and intact.
+        let refs = saved_refs(&r);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert!(result.contains(&format!("saved at {}", refs[0])), "{result}");
+        let failed_head = r.head(&refs[0]);
+        let mut w = worker(&r, vec![report(&["p1 works"])], vec![], Box::new(|root, _, _| commit(root, "src/p1/lib.rs")));
+        assert!(matches!(run(&r, &mut w, Some(id)).unwrap(), Ended::InReview { .. }));
+        assert_eq!(r.head(&refs[0]), failed_head, "the rerun left the saved ref alone");
+        let files = sh(r.root(), &["ls-tree", "-r", "--name-only", &failed_head]);
+        assert!(files.contains("src/elsewhere.rs") && files.contains("src/p1/lib.rs"), "the old commits are intact: {files}");
+        assert_eq!(saved_refs(&r), refs, "the same head isn't saved twice");
     }
 
     /// Done-when "A quota handoff mid-phase keeps the phase going" and "The
@@ -741,15 +954,17 @@ mod tests {
         let Ended::InReview { head, .. } = run(&r, &mut w, None).unwrap() else { panic!("in review") };
         let base_sha = r.phase(id).base_sha.unwrap();
         r.approve_merge(id, &head);
-        let mut store = Flaky { inner: StorePlans { root: r.root().into() }, fail_done: 1, fail_handoff: false };
-        let err = format!("{:#}", merge_phase(r.root(), &mut store, r.plan, id, "main").unwrap_err());
-        assert!(err.contains("keeps the merge") && err.contains("retry only the done move"), "{err}");
+        let mut store = Flaky { inner: StorePlans { root: r.root().into() }, fail_done: 1, fail_handoff: false, lose_in_review: false };
+        // S4: its own outcome (exit 3 in `cmd`), not a refusal.
+        let Merged::Landed { merged, why } = merge_phase(r.root(), &mut store, r.plan, id, "main").unwrap() else { panic!("landed") };
+        assert!(why.contains("keeps the merge") && why.contains("retry only the done move"), "{why}");
         let landed = r.head("main");
+        assert_eq!(merged, landed);
         assert_eq!(parents(r.root(), &landed).unwrap(), [base_sha, head.clone()], "the base keeps the merge");
         assert_eq!(r.phase(id).status, PhaseStatus::InReview);
         let commits = sh(r.root(), &["rev-list", "--count", "main"]);
 
-        assert_eq!(merge_phase(r.root(), &mut store, r.plan, id, "main").unwrap(), landed);
+        assert_eq!(merge_phase(r.root(), &mut store, r.plan, id, "main").unwrap(), Merged::Done { merged: landed.clone() });
         assert_eq!(sh(r.root(), &["rev-list", "--count", "main"]), commits, "no second merge commit");
         let p = r.phase(id);
         assert_eq!((p.status, p.merge_approved_sha.as_deref(), p.merged_sha.as_deref()), (PhaseStatus::Done, Some(head.as_str()), Some(landed.as_str())));
@@ -801,9 +1016,10 @@ mod tests {
         assert_eq!(missing_items("| p1 works | ok |", &[DoneWhen { item: "p1  works".into(), proof: String::new() }, DoneWhen { item: "p2 works".into(), proof: String::new() }]), vec!["p2 works".to_string()]);
     }
 
-    /// Done-when "A killed run recovers": a phase left running, with the
-    /// lock of a process that is gone, is failed by the next run, which
-    /// then retries it on a branch recreated from the base.
+    /// Done-when "A killed run recovers": a phase this checkout's dead run
+    /// left running (its run marker names a pid that is gone, and its lock
+    /// is stale) is failed by the next run, which then retries it on a
+    /// branch recreated from the base, after saving the old head.
     #[test]
     fn a_killed_run_is_failed_by_the_next_run_which_retries_on_a_recreated_branch() {
         let r = Repo::new(1, true);
@@ -817,6 +1033,7 @@ mod tests {
         sh(r.root(), &["checkout", "-q", "main"]);
         std::fs::create_dir_all(r.root().join(".context")).unwrap();
         std::fs::write(r.root().join(".context/agentops-route.lock"), "999999").unwrap();
+        std::fs::write(marker_path(r.root()), json!({ "plan_id": r.plan, "phase_id": id, "pid": 999999, "started": 1 }).to_string()).unwrap();
 
         // The next run takes the dead holder's lock, as `cmd` does.
         let _lock = crate::router::cmd::RouteLock::take(r.root()).unwrap();
@@ -829,6 +1046,65 @@ mod tests {
         assert!(git(r.root(), &["merge-base", "--is-ancestor", &stray, &head]).is_err(), "the branch was recreated from the base");
         assert_eq!(parents(r.root(), &head).unwrap(), [base], "cut from the base head");
         assert_eq!(r.phase(id).status, PhaseStatus::InReview);
+        let refs = saved_refs(&r);
+        assert!(refs.len() == 1 && notes.lines.iter().any(|l| l.contains(&format!("saved at {}", refs[0]))), "the old head's ref is printed: {refs:?} {:?}", notes.lines);
+        assert_eq!(r.head(&refs[0]), stray, "and the old head is reachable from it");
+        assert!(sh(r.root(), &["ls-tree", "-r", "--name-only", &refs[0]]).contains("src/p1/half-done.rs"));
+        assert!(!marker_path(r.root()).exists(), "the run removed its marker");
+    }
+
+    /// S2: a phase moved to running by hand (or by another checkout) is left
+    /// alone by a run for another phase, and so is a live marker's phase.
+    #[test]
+    fn a_hand_started_running_phase_is_left_alone_by_a_run_for_another_phase() {
+        let r = Repo::new(2, true);
+        let (first, second) = (r.phases[0], r.phases[1]);
+        StorePlans { root: r.root().into() }.set_status(r.plan, second, json!({ "status": "running", "base_sha": r.head("main") })).unwrap();
+        std::fs::create_dir_all(r.root().join(".context")).unwrap();
+        std::fs::write(marker_path(r.root()), json!({ "plan_id": r.plan, "phase_id": second, "pid": std::process::id(), "started": 1 }).to_string()).unwrap();
+        let mut w = worker(&r, vec![report(&["p1 works"])], vec![], Box::new(|root, _, _| commit(root, "src/p1/lib.rs")));
+        let (_, _, mut clock) = fakes(vec![], vec![]);
+        let mut notes = Notes::default();
+        let ended = Executor { root: r.root(), store: &mut StorePlans { root: r.root().into() }, driver: &mut w, handoffs: &mut fakes(vec![], vec![]).1, clock: &mut clock, notifier: &mut notes, settings: settings() }.run(r.plan, None, "main", Agent::ClaudeCode).unwrap();
+        assert!(matches!(ended, Ended::InReview { phase_id, .. } if phase_id == first), "{ended:?}");
+        assert_eq!(r.phase(second).status, PhaseStatus::Running, "left alone");
+        assert!(notes.lines.iter().any(|l| l.contains(&format!("phase {second} is running and wasn't started by a dead run in this checkout; leaving it"))), "{:?}", notes.lines);
+    }
+
+    /// S1: the in_review move commits but its reply is lost. The run
+    /// re-reads the phase, finds it in review with the report, and keeps
+    /// it: the report isn't overwritten by a failure.
+    #[test]
+    fn a_lost_reply_on_the_in_review_move_keeps_the_report() {
+        let r = Repo::new(1, true);
+        let id = r.phases[0];
+        let message = "# Phase report\n\n| p1 works | ok |\n\nDONE".to_string();
+        let mut w = worker(&r, vec![TurnOutcome { last_message: message.clone(), done: true, ..Default::default() }], vec![], Box::new(|root, _, _| commit(root, "src/p1/lib.rs")));
+        let mut store = Flaky { inner: StorePlans { root: r.root().into() }, fail_done: 0, fail_handoff: false, lose_in_review: true };
+        let ended = run_on(&r, &mut w, &mut fakes(vec![], vec![]).1, &mut store, None).unwrap();
+        assert!(matches!(ended, Ended::InReview { .. }), "{ended:?}");
+        let p = r.phase(id);
+        assert_eq!((p.status, p.result.as_deref()), (PhaseStatus::InReview, Some(message.as_str())), "the verbatim report stays");
+    }
+
+    /// S3: a hand merge with the right parents but an edited tree isn't
+    /// taken as the landed merge: `--merge` refuses, and the phase stays in
+    /// review.
+    #[test]
+    fn a_hand_merge_with_the_right_parents_but_an_edited_tree_is_refused() {
+        let r = Repo::new(1, true);
+        let id = r.phases[0];
+        let mut w = worker(&r, vec![report(&["p1 works"])], vec![], Box::new(|root, _, _| commit(root, "src/p1/lib.rs")));
+        let Ended::InReview { head, .. } = run(&r, &mut w, None).unwrap() else { panic!("in review") };
+        r.approve_merge(id, &head);
+        sh(r.root(), &["merge", "--no-ff", "--no-commit", "-q", &branch_name(r.plan, id)]);
+        std::fs::write(r.root().join("README.md"), "edited during the merge\n").unwrap();
+        sh(r.root(), &["commit", "-q", "-a", "-m", "a hand merge"]);
+        let hand = r.head("main");
+        assert_eq!(parents(r.root(), &hand).unwrap(), [r.phase(id).base_sha.unwrap(), head.clone()], "the parents look right");
+        let err = merge_phase(r.root(), &mut StorePlans { root: r.root().into() }, r.plan, id, "main").unwrap_err().to_string();
+        assert!(err.contains("main moved") && err.contains("nor a clean merge"), "{err}");
+        assert_eq!((r.head("main"), r.phase(id).status), (hand, PhaseStatus::InReview));
     }
 
     /// Done-when "A send-back continues the same branch".
@@ -898,7 +1174,7 @@ mod tests {
 
         let r = Repo::new(1, true);
         let mut w = worker(&r, vec![], vec![], Box::new(|_, _, _| {}));
-        let mut store = Flaky { inner: StorePlans { root: r.root().into() }, fail_done: 0, fail_handoff: true };
+        let mut store = Flaky { inner: StorePlans { root: r.root().into() }, fail_done: 0, fail_handoff: true, lose_in_review: false };
         let why = failed_why(run_on(&r, &mut w, &mut fakes(vec![], vec![]).1, &mut store, None).unwrap());
         assert!(why.contains("isn't retried") && why.contains("left unbound"), "{why}");
         assert!(w.prompts.is_empty(), "no worker ran");
