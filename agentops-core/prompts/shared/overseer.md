@@ -77,10 +77,28 @@ Work through these steps in order.
    repo whose approval gate is on.
 
 6. **Stop.** Nothing runs yet: an approved milestone is the input to the
-   executor, which starts each phase only while its milestone is approved
-   at its current rev (`set_phase_status` to `running`). When you move a
-   phase to running by hand, pass `base_sha` = the base branch head you
-   cut its branch from (a send-back keeps the stored one).
+   executor, `agentops route --plan <id>`, which starts each phase only
+   while its milestone is approved at its current rev (`set_phase_status`
+   to `running`). When you move a phase to running by hand, pass
+   `base_sha` = the base branch head you cut its branch from (a send-back
+   keeps the stored one).
+
+   **A failed phase: ask for a fix.** The executor fails a phase whose
+   branch or working tree changed a path outside its owned paths, or in a
+   forbidden one. Its stored result lists those paths. Don't widen the
+   contract to fit them, and don't fix them yourself. Tell the author
+   which paths the worker touched, then ask for the fix: a rerun with
+   `agentops route --plan <id> --phase <phase>` recreates the branch from
+   the base and hands a new worker the same contract, whose owned paths
+   it must keep to. A failed phase can't be sent back. Old work stays
+   reachable under `refs/agentops/failed/<plan>/p<phase>/…`: a run that
+   fails the phase saves its branch head and names the ref in the
+   result; for a phase recovered from a dead run, nothing is saved then,
+   and the rerun saves the old head when it recreates the branch,
+   printing the ref in its output rather than in any result. If the contract itself was wrong, amend it with
+   `set_phase` and have it approved again before the rerun. A `report
+   incomplete` failure lists the done-when items the final message
+   lacked; it gets the same rerun.
 
 When a phase comes back in review, these steps apply (ADR 0061).
 
@@ -126,14 +144,17 @@ When a phase comes back in review, these steps apply (ADR 0061).
      2.2 is pushed, the app container serves that sha and the author has
      reinstalled the CLI from it (confirm both shas first). Present the
      merge as in step 7, then apply the executor's refusals yourself and
-     record each in the phase report: the tree is clean; the base branch
-     head equals the phase's `base_sha` (no rebase: it would void the
-     approval); the branch head equals `merge_approved_sha`. Refuse the
-     merge if any fails. Then `git merge --no-ff` and check the merge's
-     parents are `base_sha` and the head. If the merge or the parent check
-     fails, reset the base branch to its prior head and leave the phase
-     in_review. Otherwise `set_phase_status` done with
-     `head_sha` and `merged_sha` and no `result`. The push follows the
+     record each in the phase report: the tree is clean; HEAD is on the
+     base branch; the base branch head equals the phase's `base_sha` (no
+     rebase: it would void the approval); the branch head equals
+     `merge_approved_sha`. Refuse the merge if any fails. Then `git merge
+     --no-ff` and check the merge's parents are `base_sha` and the head.
+     If the merge or the parent check fails, reset the base branch to its
+     prior head and leave the phase in_review. Otherwise
+     `set_phase_status` done with `head_sha` and `merged_sha` and no
+     `result`. If the merge landed but that done move fails, do not reset
+     the base: leave the phase in_review and retry only the done move,
+     with the same `head_sha` and `merged_sha`. The push follows the
      bootstrap rules.
    - **From then on**, `agentops route --plan <id> --merge <phase>` does
      the refusals, the merge and the done move.

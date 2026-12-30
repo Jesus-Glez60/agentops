@@ -88,10 +88,15 @@ pub fn hand_off_reporting(store: &dyn GraphStore, repo: &str, from_session: &str
     }
     let mut guide = crate::session_guide::build(store, repo, from_session)?;
     // A session that took this task from another agent hands that context
-    // on too, so a quick hand-back loses nothing (capped like the guide).
+    // on too, so a quick hand-back loses nothing. A session guide is capped
+    // like the guide; a plan guide (from `PLAN_AGENT`) is carried whole, so
+    // a worker handed off on a limit still sees its done-when table, owned
+    // paths and report instruction (gotcha 928067). It is already redacted
+    // and within `PHASE_GUIDE_CHAR_BUDGET`, and the router's takeover prompt
+    // delivers it, not a hook field with `budget::HOOK_FIELD_MAX`.
     if let Some(earlier) = store.handoffs(repo, Some(from_session))?.into_iter().filter(|h| h.to_session.as_deref() == Some(from_session)).next_back() {
         if let Some(text) = store.get_node(repo, earlier.receipt_id)?.and_then(|n| n.content) {
-            let text: String = text.chars().take(crate::session_guide::GUIDE_CHAR_BUDGET).collect();
+            let text: String = if earlier.from_agent == PLAN_AGENT { text } else { text.chars().take(crate::session_guide::GUIDE_CHAR_BUDGET).collect() };
             guide = format!("{guide}\n\n## Received from {} (receipt {})\n{}", earlier.from_agent, earlier.receipt_id, text.trim()).trim_start().to_string();
         }
     }
@@ -148,13 +153,22 @@ pub const PHASE_REPORT_CHAR_BUDGET: usize = 3_000;
 /// How a cut is shown in a plan handoff guide.
 pub const TRUNCATED: &str = "[truncated:";
 
-/// `text`, cut to `max` characters with a visible mark saying so.
+/// How a redaction marker opens (`[REDACTED:<rule>]`).
+const REDACTED_OPEN: &str = "[REDACTED:";
+
+/// `text`, cut to `max` characters with a visible mark saying so. A cut
+/// never ends inside a `[REDACTED:…]` marker: it backs up to the marker's
+/// start, so no partial marker is left.
 fn cut(text: &str, max: usize) -> String {
     let total = text.chars().count();
     if total <= max {
         return text.trim_end().to_string();
     }
-    format!("{}\n{TRUNCATED} {max} of {total} characters shown]", text.chars().take(max).collect::<String>().trim_end())
+    let mut end = text.char_indices().nth(max).map_or(text.len(), |(i, _)| i);
+    if let Some((start, _)) = text.match_indices(REDACTED_OPEN).find(|(s, _)| *s < end && text[*s..].find(']').is_some_and(|close| s + close >= end)) {
+        end = start;
+    }
+    format!("{}\n{TRUNCATED} {max} of {total} characters shown]", text[..end].trim_end())
 }
 
 /// How a plan handoff guide ends, whatever was cut before it.
@@ -830,5 +844,93 @@ mod tests {
         assert!(g.contains(&format!("{TRUNCATED} {PHASE_GUIDE_CHAR_BUDGET} of ")), "the whole guide's cut is visible");
         assert!(g.trim_end().ends_with(PHASE_REPORT_INSTRUCTION), "the instruction survives the cut");
         assert!(g.chars().count() < PHASE_GUIDE_CHAR_BUDGET + PHASE_REPORT_INSTRUCTION.chars().count() + 100);
+    }
+
+    /// No head of `secret` 12 characters or longer is in `guide`.
+    fn assert_no_head(guide: &str, secret: &str) {
+        for n in 12..=secret.len() {
+            assert!(!guide.contains(&secret[..n]), "a {n}-character head of {secret:?} reached the guide: {guide}");
+        }
+    }
+
+    /// SPM2 2.3: a github token straddling `PHASE_REPORT_CHAR_BUDGET` in an
+    /// earlier phase's report leaves no recognisable head, because the
+    /// report is redacted before its cut. It fails with the report's redact
+    /// moved after its cut.
+    #[test]
+    fn a_secret_straddling_an_earlier_reports_cut_leaves_no_head() {
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let github = format!("ghp_{}", "H".repeat(36));
+        let second = serde_json::json!({ "goal": "next phase", "done_when": [{ "item": "it ships", "proof": "a test" }], "owned_paths": ["src/a.rs"], "risk": "low" });
+        let (plan, phase) = plan_with(&store, "r", second, &format!("{}{github} tail", "p".repeat(PHASE_REPORT_CHAR_BUDGET - 20)));
+        crate::plans::start_phase(&store, "r", phase, crate::plans::testing::BASE).unwrap();
+        let g = hand_off_phase(&store, "r", plan, phase, "codex").unwrap().guide;
+        assert_no_head(&g, &github);
+        assert!(g.contains(&format!("{TRUNCATED} {PHASE_REPORT_CHAR_BUDGET} of ")), "the report was still cut: {g}");
+    }
+
+    /// SPM2 2.3: a github token straddling `PHASE_GUIDE_CHAR_BUDGET` in a
+    /// long contract field leaves no recognisable head, because the whole
+    /// guide is redacted before its cut. It fails with that redact moved
+    /// after the cut. The goal's offset in the guide is measured on a twin
+    /// plan first, so the token starts 20 characters before the cut.
+    #[test]
+    fn a_secret_straddling_the_whole_guides_cut_leaves_no_head() {
+        let guide_for = |goal: String| {
+            let store = SqliteGraphStore::open_in_memory().unwrap();
+            let second = serde_json::json!({ "goal": goal, "done_when": [{ "item": "it ships", "proof": "a test" }], "owned_paths": ["src/a.rs"], "risk": "low" });
+            let (plan, phase) = plan_with(&store, "r", second, "Phase one summary.");
+            crate::plans::start_phase(&store, "r", phase, crate::plans::testing::BASE).unwrap();
+            hand_off_phase(&store, "r", plan, phase, "codex").unwrap().guide
+        };
+        let probe = guide_for("GOALSTART".into());
+        let offset = probe[..probe.find("GOALSTART").unwrap()].chars().count();
+        let github = format!("ghp_{}", "H".repeat(36));
+        let g = guide_for(format!("{}{github} {}", "p".repeat(PHASE_GUIDE_CHAR_BUDGET - offset - 20), "q".repeat(100)));
+        assert_no_head(&g, &github);
+        assert!(g.contains(&format!("{TRUNCATED} {PHASE_GUIDE_CHAR_BUDGET} of ")), "the guide was still cut: {g}");
+        assert!(g.trim_end().ends_with(PHASE_REPORT_INSTRUCTION));
+    }
+
+    /// SPM2 2.3: a cut whose budget falls anywhere inside a redaction
+    /// marker backs up to the marker's start and keeps no part of it.
+    #[test]
+    fn a_cut_never_splits_a_redaction_marker() {
+        let text = "keep this [REDACTED:github-pat] and the rest of the text";
+        let (start, end) = (text.find('[').unwrap(), text.find(']').unwrap());
+        for max in start + 1..=end {
+            let out = cut(text, max);
+            assert!(!out.contains("[REDACTED") && !out.contains("[RED"), "max {max}: {out:?}");
+            assert!(out.starts_with("keep this\n[truncated:"), "max {max}: {out:?}");
+        }
+        assert!(cut(text, end + 1).starts_with("keep this [REDACTED:github-pat]\n"), "a cut just past the marker keeps it whole");
+        assert!(cut(text, start).starts_with("keep this\n"), "a cut at its start keeps none of it");
+    }
+
+    /// SPM2 2.3 (gotcha 928067): a worker that received a plan guide and is
+    /// handed off on a limit passes the whole plan guide on, done-when table
+    /// and report instruction included; a received session guide is still
+    /// cut to `GUIDE_CHAR_BUDGET`.
+    #[test]
+    fn a_received_plan_guide_is_handed_on_whole_and_a_session_guide_is_still_cut() {
+        use crate::session_guide::GUIDE_CHAR_BUDGET;
+        let store = SqliteGraphStore::open_in_memory().unwrap();
+        let (plan, phase) = phase_plan(&store, "r");
+        crate::plans::start_phase(&store, "r", phase, crate::plans::testing::BASE).unwrap();
+        let first = hand_off_phase(&store, "r", plan, phase, "claude-code").unwrap();
+        assert!(first.guide.chars().count() > GUIDE_CHAR_BUDGET, "the plan guide is past the session budget");
+        receive(&store, "r", "w1", "claude-code", first.receipt.receipt_id, &first.receipt.content_hash).unwrap();
+        let next = hand_off_as(&store, "r", "w1", "claude-code", "codex", Some("usage limit"), None, agentops_graph::HandoffTrigger::Quota).unwrap();
+        assert!(next.guide.contains(first.guide.trim()), "the whole plan guide is carried: {}", next.guide);
+        assert!(next.guide.contains("| The guide carries the contract | Unit test \\| asserting it |") && next.guide.contains(PHASE_REPORT_INSTRUCTION));
+
+        session(&store, "s1");
+        store.record_session_event("r", "s1", "UserPromptSubmit", &"migrate the ledger to Postgres, table by table. ".repeat(60), None, "user_intent").unwrap();
+        let session_guide = hand_off(&store, "r", "s1", "claude-code", "codex", None, None).unwrap();
+        assert!(session_guide.guide.chars().count() > GUIDE_CHAR_BUDGET, "{}", session_guide.guide.chars().count());
+        receive(&store, "r", "s2", "codex", session_guide.receipt.receipt_id, &session_guide.receipt.content_hash).unwrap();
+        let back = hand_off(&store, "r", "s2", "codex", "claude-code", None, None).unwrap();
+        let head: String = session_guide.guide.chars().take(GUIDE_CHAR_BUDGET).collect();
+        assert!(back.guide.contains(head.trim()) && !back.guide.contains(session_guide.guide.trim()), "a session guide is cut to {GUIDE_CHAR_BUDGET}: {}", back.guide);
     }
 }

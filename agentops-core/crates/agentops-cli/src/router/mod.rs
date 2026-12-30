@@ -13,6 +13,7 @@
 pub(crate) mod cmd;
 pub(crate) mod drivers;
 pub(crate) mod judge;
+pub(crate) mod plan;
 pub(crate) mod rollout;
 pub(crate) mod tui;
 
@@ -297,16 +298,45 @@ struct PendingBind {
     content_hash: String,
 }
 
+/// How a plan phase's worker starts (SPM2 2.3): its first prompt, and the
+/// plan handoff's receipt its first session binds (Claude Code: on a
+/// session id chosen before the turn; Codex: at `thread.started`).
+pub(crate) struct Start {
+    pub(crate) prompt: String,
+    pub(crate) receipt: agentops_mcp::handoff::Receipt,
+}
+
 impl Router<'_> {
     pub(crate) fn run(&mut self, start: Agent) -> Exit {
+        self.run_with(start, None, &mut |_| Ok(())).0
+    }
+
+    /// `run`, optionally from a plan handoff (`from`), calling `on_new`
+    /// with every session's id in its `on_session`, after any bind and
+    /// before the turn proceeds; an `Err` from it stops the turn. Also
+    /// returns the last turn's final assistant message.
+    pub(crate) fn run_with(&mut self, start: Agent, from: Option<Start>, on_new: &mut dyn FnMut(&str) -> Result<()>) -> (Exit, String) {
+        let mut last = String::new();
+        let exit = self.drive(start, from, on_new, &mut last);
+        (exit, last)
+    }
+
+    fn drive(&mut self, start: Agent, from: Option<Start>, on_new: &mut dyn FnMut(&str) -> Result<()>, last: &mut String) -> Exit {
         let original = start;
         let mut active = start;
         let mut session = Session::New(None);
         let mut prompt = format!("{}\n\nWhen the task is finished, reply with a line that says only DONE.", self.task);
+        let mut pending_bind: Option<PendingBind> = None;
+        if let Some(from) = from {
+            prompt = from.prompt;
+            pending_bind = Some(PendingBind { receipt_id: from.receipt.receipt_id, content_hash: from.receipt.content_hash });
+            if start == Agent::ClaudeCode {
+                session = Session::New(Some(new_session_id()));
+            }
+        }
         // Agents waiting for a limit to reset; `None` means no known reset,
         // so the router never switches back to it on its own.
         let mut benched: HashMap<Agent, Option<i64>> = HashMap::new();
-        let mut pending_bind: Option<PendingBind> = None;
         let mut rehearsed = false;
         let mut retried_start = false;
         let mut turns = 0;
@@ -348,14 +378,15 @@ impl Router<'_> {
             let mut refused = false;
             let outcome = {
                 let handoffs = &mut *self.handoffs;
+                let on_new = &mut *on_new;
                 let mut on_session = |id: &str| -> Result<()> {
-                    let Some(b) = &bind else { return Ok(()) };
+                    let Some(b) = &bind else { return on_new(id) };
                     for attempt in 0..2 {
                         match handoffs.receive(b.receipt_id, id, active, &b.content_hash) {
                             Ok(Received::Guide(_)) => {
                                 handoffs.drop_pending();
                                 bound = true;
-                                return Ok(());
+                                return on_new(id);
                             }
                             Ok(Received::Refused(e)) => {
                                 refused = true;
@@ -369,7 +400,7 @@ impl Router<'_> {
                             Err(_) => {}
                         }
                     }
-                    Ok(())
+                    on_new(id)
                 };
                 self.driver.run_turn(active, &session, &prompt, &TurnProfile::default(), &mut on_session)
             };
@@ -428,6 +459,7 @@ impl Router<'_> {
             if let Some(r) = outcome.reading.as_ref().filter(|r| r.status == "allowed_warning") {
                 self.notifier.notify(&format!("{} usage warning ({:.0}%)", active.as_str(), r.utilization.unwrap_or_default() * 100.0));
             }
+            last.clone_from(&outcome.last_message);
             if outcome.done {
                 self.notifier.notify(&format!("{} reports DONE", active.as_str()));
                 return Exit::Done;
@@ -605,10 +637,10 @@ pub(crate) mod tests {
     }
 
     /// Replays scripted turns per agent and logs each call.
-    struct FakeAgent {
-        script: HashMap<Agent, VecDeque<TurnOutcome>>,
+    pub(crate) struct FakeAgent {
+        pub(crate) script: HashMap<Agent, VecDeque<TurnOutcome>>,
         log: Log,
-        calls: Vec<(Agent, Session)>,
+        pub(crate) calls: Vec<(Agent, Session)>,
         next_id: u32,
         clock: Rc<Cell<i64>>,
         step: i64,
@@ -638,7 +670,7 @@ pub(crate) mod tests {
         log: Log,
         pub(crate) handed: Vec<(String, Agent, Agent, HandoffTrigger)>,
         lose_reply: bool,
-        refuse: bool,
+        pub(crate) refuse: bool,
         no_receipt: bool,
         refuse_bind: bool,
         cancelled: Vec<i64>,
@@ -701,15 +733,15 @@ pub(crate) mod tests {
         }
     }
 
-    fn turn() -> TurnOutcome {
+    pub(crate) fn turn() -> TurnOutcome {
         TurnOutcome { reading: Some(Reading { utilization: Some(0.5), status: "allowed".into(), blocked_until: None }), ..Default::default() }
     }
 
-    fn done(msg: &str) -> TurnOutcome {
+    pub(crate) fn done(msg: &str) -> TurnOutcome {
         TurnOutcome { last_message: format!("{msg}\nDONE"), done: true, ..Default::default() }
     }
 
-    fn limit(blocked_until: Option<i64>) -> TurnOutcome {
+    pub(crate) fn limit(blocked_until: Option<i64>) -> TurnOutcome {
         TurnOutcome { reading: Some(Reading { utilization: Some(1.0), status: "rejected".into(), blocked_until }), failure: Some(Failure { kind: Some("rate_limit".into()), http_status: Some(429), message: "You've hit your session limit".into() }), ..Default::default() }
     }
 
@@ -722,15 +754,24 @@ pub(crate) mod tests {
     }
 
     fn world(claude: Vec<TurnOutcome>, codex: Vec<TurnOutcome>) -> World {
+        let (agent, handoffs, clock) = fakes(claude, codex);
+        World { agent, handoffs, clock, notes: Notes::default(), settings: settings() }
+    }
+
+    /// The fake agents, handoffs and clock a harness drives the router
+    /// with, sharing one log and one clock.
+    pub(crate) fn fakes(claude: Vec<TurnOutcome>, codex: Vec<TurnOutcome>) -> (FakeAgent, FakeHandoffs, FakeClock) {
         let log: Log = Rc::default();
         let t = Rc::new(Cell::new(1_000_000));
-        World {
-            agent: FakeAgent { script: HashMap::from([(Agent::ClaudeCode, claude.into()), (Agent::Codex, codex.into())]), log: log.clone(), calls: Vec::new(), next_id: 0, clock: t.clone(), step: 0 },
-            handoffs: FakeHandoffs { log, handed: Vec::new(), lose_reply: false, refuse: false, no_receipt: false, refuse_bind: false, cancelled: Vec::new(), next: 0 },
-            clock: FakeClock { t },
-            notes: Notes::default(),
-            settings: Settings { max_turns: 20, switch_threshold: 15 * 60, on_reset: OnReset::Notify, handoff_at: None, max_wait: 12 * 3600 },
-        }
+        (
+            FakeAgent { script: HashMap::from([(Agent::ClaudeCode, claude.into()), (Agent::Codex, codex.into())]), log: log.clone(), calls: Vec::new(), next_id: 0, clock: t.clone(), step: 0 },
+            FakeHandoffs { log, handed: Vec::new(), lose_reply: false, refuse: false, no_receipt: false, refuse_bind: false, cancelled: Vec::new(), next: 0 },
+            FakeClock { t },
+        )
+    }
+
+    pub(crate) fn settings() -> Settings {
+        Settings { max_turns: 20, switch_threshold: 15 * 60, on_reset: OnReset::Notify, handoff_at: None, max_wait: 12 * 3600 }
     }
 
     impl World {

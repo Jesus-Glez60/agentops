@@ -1,7 +1,8 @@
 //! `agentops route`: wires the router to the real agents, H4's handoff
 //! calls and the terminal, and holds the one-writer guards: one router per
 //! checkout (a lock file) and no worktrees (a receipt binds per checkout).
-//! A separate clone of the same repo can't be detected.
+//! A separate clone of the same repo can't be detected. With `--plan` it
+//! runs or merges one phase of a stored plan (`plan`) under the same lock.
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -31,6 +32,12 @@ pub(crate) struct Options {
     pub(crate) codex_model: Option<String>,
     pub(crate) turn_timeout: String,
     pub(crate) max_wait: String,
+    /// `--plan`: run (or `--merge`) a phase of this stored plan instead of
+    /// `task`.
+    pub(crate) plan: Option<i64>,
+    pub(crate) phase: Option<i64>,
+    pub(crate) base: Option<String>,
+    pub(crate) merge: Option<i64>,
 }
 
 /// Runs the task and returns the exit code.
@@ -39,6 +46,9 @@ pub(crate) fn run(o: Options) -> Result<i32> {
     let root = repo_root(&o.path)?;
     refuse_worktree(&root)?;
     let _lock = RouteLock::take(&root)?;
+    if let Some(plan_id) = o.plan {
+        return run_plan(&root, plan_id, start, o);
+    }
     let (repo_setting, global_setting) = router_tomls(&root);
     let on_reset = resolve_on_reset(o.on_reset.as_deref(), repo_setting.as_deref(), global_setting.as_deref())?;
     let interrupted: Arc<AtomicBool> = Arc::default();
@@ -64,6 +74,47 @@ pub(crate) fn run(o: Options) -> Result<i32> {
     };
     eprintln!("agentops route: {exit:?}");
     Ok(exit as i32)
+}
+
+/// `--plan`, under the lock `run` took: merges `--merge`'s phase, or runs
+/// `--phase` (else the next startable one) headless. A run exits 0 in
+/// review and 3 failed; a merge exits 0 done and 3 when the merge landed
+/// but the done move failed. A refusal (an `Err`, exit 1) changed nothing,
+/// except that a run may first fail a phase this checkout's dead run left
+/// running, which it says.
+fn run_plan(root: &Path, plan_id: i64, start: Agent, o: Options) -> Result<i32> {
+    let base = o.base.clone().unwrap_or_else(|| super::plan::default_base(root));
+    let mut store = super::plan::StorePlans { root: root.to_path_buf() };
+    if let Some(phase_id) = o.merge {
+        return Ok(match super::plan::merge_phase(root, &mut store, plan_id, phase_id, &base)? {
+            super::plan::Merged::Done { merged } => {
+                eprintln!("agentops route: merged phase {phase_id} into {base} at {merged}; it is done");
+                0
+            }
+            super::plan::Merged::Landed { why, .. } => {
+                eprintln!("agentops route: {why}");
+                super::Exit::Stopped as i32
+            }
+        });
+    }
+    let interrupted: Arc<AtomicBool> = Arc::default();
+    on_ctrl_c(interrupted.clone(), None);
+    let on_reset = resolve_on_reset(o.on_reset.as_deref(), router_tomls(root).0.as_deref(), router_tomls(root).1.as_deref())?;
+    let settings = Settings { max_turns: o.max_turns, switch_threshold: parse_duration(&o.switch_threshold)?.as_secs() as i64, on_reset, handoff_at: o.handoff_at, max_wait: parse_duration(&o.max_wait)?.as_secs() as i64 };
+    let mut drivers = Drivers { root: root.to_path_buf(), claude: "claude".into(), codex: "codex".into(), permission_mode: o.permission_mode, sandbox: o.sandbox, codex_model: o.codex_model, turn_timeout: parse_duration(&o.turn_timeout)?, interrupted: interrupted.clone(), codex_sessions: super::rollout::sessions_root(), raw_dir: std::env::var_os("AGENTOPS_ROUTE_RAW").map(PathBuf::from), stream: None };
+    let mut handoffs = RealHandoffs { path: root.to_path_buf() };
+    let mut clock = SystemClock { interrupted };
+    let ended = super::plan::Executor { root, store: &mut store, driver: &mut drivers, handoffs: &mut handoffs, clock: &mut clock, notifier: &mut Terminal, settings }.run(plan_id, o.phase, &base, start)?;
+    Ok(match ended {
+        super::plan::Ended::InReview { phase_id, head } => {
+            eprintln!("agentops route: phase {phase_id} is in review at {head} on {}", super::plan::branch_name(plan_id, phase_id));
+            0
+        }
+        super::plan::Ended::Failed { phase_id, why } => {
+            eprintln!("agentops route: phase {phase_id} failed: {why}");
+            super::Exit::Stopped as i32
+        }
+    })
 }
 
 pub(crate) fn repo_root(path: &Path) -> Result<PathBuf> {
@@ -100,7 +151,7 @@ impl RouteLock {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     let pid = std::fs::read_to_string(&path).unwrap_or_default();
-                    let alive = !pid.trim().is_empty() && std::process::Command::new("kill").args(["-0", pid.trim()]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+                    let alive = pid.trim().parse().is_ok_and(pid_alive);
                     anyhow::ensure!(!alive, "another agentops route (pid {}) is running in this checkout", pid.trim());
                     std::fs::remove_file(&path)?;
                 }
@@ -109,6 +160,12 @@ impl RouteLock {
         }
         anyhow::bail!("couldn't take {}", path.display())
     }
+}
+
+/// Whether process `pid` exists (`kill -0`); also how `route --plan`
+/// tells its own dead run's phase from one started elsewhere.
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 impl Drop for RouteLock {
@@ -312,6 +369,23 @@ mod tests {
         drop(first);
         std::fs::write(dir.path().join(".context/agentops-route.lock"), "999999").unwrap();
         assert!(RouteLock::take(dir.path()).is_ok(), "a stale lock is taken over");
+    }
+
+    /// SPM2 2.3, done-when "One router per checkout": `route --plan` takes
+    /// the same lock, so a second one while it is held is refused before
+    /// it reads the plan or touches git.
+    #[test]
+    fn a_second_route_plan_while_the_lock_is_held_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "x"]);
+        let _held = RouteLock::take(dir.path()).unwrap();
+        let options = |merge: Option<i64>| Options { path: dir.path().into(), task: String::new(), agent: "claude-code".into(), max_turns: 20, switch_threshold: "15m".into(), on_reset: None, handoff_at: None, permission_mode: "acceptEdits".into(), sandbox: "workspace-write".into(), codex_model: None, turn_timeout: "30m".into(), max_wait: "12h".into(), plan: Some(1), phase: None, base: None, merge };
+        for merge in [None, Some(1)] {
+            let err = run(options(merge)).unwrap_err().to_string();
+            assert!(err.contains("another agentops route"), "{merge:?}: {err}");
+        }
+        assert!(!dir.path().join(".context/graph.db").exists(), "the plan store was never opened");
     }
 
     /// A panic in the router (the TUI's hook has restored the terminal by
