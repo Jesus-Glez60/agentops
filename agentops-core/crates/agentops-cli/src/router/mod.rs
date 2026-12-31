@@ -222,8 +222,8 @@ pub(crate) trait Clock {
 /// What happened, for a UI that shows state rather than lines. Every
 /// router event is sent beside the `notify` line that already reports it,
 /// so a notifier that ignores events loses nothing. The two plan events
-/// (`route --plan` only) have no such line: the headless notifier prints a
-/// line for each phase status change itself.
+/// (`route --plan` only) have no such line: the headless notifier prints,
+/// and the TUI logs, a line for each phase status change itself.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RouteEvent {
     TurnStarted { agent: Agent, session: Option<String>, turn: u32, max: u32 },
