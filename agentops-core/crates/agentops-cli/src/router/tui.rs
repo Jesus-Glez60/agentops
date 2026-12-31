@@ -74,6 +74,9 @@ pub(crate) struct App {
     pub(crate) phases: Vec<PhaseRow>,
     /// What waits for the author's approval, by phase.
     pub(crate) awaiting: Vec<(i64, String)>,
+    /// The phase this run moved to running: the only row a turn stamps. A
+    /// phase running elsewhere is read with `from: None` and never is.
+    pub(crate) worked: Option<i64>,
 }
 
 pub(crate) struct PhaseRow {
@@ -93,12 +96,15 @@ impl App {
     pub(crate) fn apply(&mut self, msg: Msg) -> bool {
         match msg {
             Msg::Event(RouteEvent::TurnStarted { agent, session, turn, max }) => {
-                for row in self.phases.iter_mut().filter(|r| r.status == PhaseStatus::Running) {
+                if let Some(row) = self.phases.iter_mut().find(|r| Some(r.id) == self.worked) {
                     row.agent = Some((agent, session.clone()));
                 }
                 (self.agent, self.session, self.turn, self.max) = (Some(agent), session, turn, max);
             }
-            Msg::Event(RouteEvent::PhaseStatus { phase_id, title, to, .. }) => {
+            Msg::Event(RouteEvent::PhaseStatus { phase_id, title, from, to }) => {
+                if from.is_some() && to == PhaseStatus::Running {
+                    self.worked = Some(phase_id);
+                }
                 match self.phases.iter_mut().find(|r| r.id == phase_id) {
                     Some(row) => (row.title, row.status) = (title, to),
                     None => self.phases.push(PhaseRow { id: phase_id, title, status: to, agent: None }),
@@ -252,7 +258,12 @@ impl Notifier for TuiNotifier {
     fn notify(&mut self, line: &str) {
         let _ = self.tx.send(Msg::Note(line.to_string()));
     }
+    /// A phase status change is also a log line, as headless prints it, so
+    /// it is printed again once the screen is gone.
     fn event(&mut self, event: &RouteEvent) {
+        if let Some(line) = super::cmd::phase_line(event) {
+            let _ = self.tx.send(Msg::Note(line));
+        }
         let _ = self.tx.send(Msg::Event(event.clone()));
     }
     fn ask(&mut self, question: &str) -> bool {
@@ -453,6 +464,31 @@ mod tests {
         // A send-back: running again, so nothing waits any more.
         app.apply(status(5, "3.1 TUI plan pane", Some(PhaseStatus::InReview), PhaseStatus::Running));
         assert!(!screen(&app, 140, 30).contains("awaiting the author"));
+    }
+
+    /// Done-when "Only this run's phase shows an agent and session": two
+    /// phases are running as the run reads the plan (started elsewhere),
+    /// and this run starts a third. A turn stamps only the third, which
+    /// keeps its agent once it leaves running.
+    #[test]
+    fn only_the_phase_this_run_started_shows_the_agent_and_session() {
+        let mut app = App::new("plan 1", 0);
+        let status = |id: i64, from, to| Msg::Event(RouteEvent::PhaseStatus { phase_id: id, title: format!("phase {id}"), from, to });
+        app.apply(status(1, None, PhaseStatus::Running));
+        app.apply(status(2, None, PhaseStatus::Running));
+        app.apply(status(3, None, PhaseStatus::Pending));
+        app.apply(status(3, Some(PhaseStatus::Pending), PhaseStatus::Running));
+        app.apply(Msg::Event(RouteEvent::TurnStarted { agent: Agent::ClaudeCode, session: Some("7f3e9a21-0000".into()), turn: 1, max: 30 }));
+        let s = screen(&app, 140, 30);
+        let row = |s: &str, id: i64| s.lines().find(|l| l.contains(&format!("p{id}  "))).unwrap_or_default().to_string();
+        assert!(row(&s, 3).contains("phase 3   claude-code · 7f3e9a21…"), "this run's phase:\n{s}");
+        for id in [1, 2] {
+            assert!(row(&s, id).contains("running") && !row(&s, id).contains("claude-code"), "phase {id}, running elsewhere, names no agent:\n{s}");
+        }
+
+        app.apply(status(3, Some(PhaseStatus::Running), PhaseStatus::InReview));
+        let s = screen(&app, 140, 30);
+        assert!(row(&s, 3).contains("in_review") && row(&s, 3).contains("claude-code · 7f3e9a21…"), "it keeps its last agent:\n{s}");
     }
 
     #[test]

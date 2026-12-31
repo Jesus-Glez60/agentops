@@ -120,16 +120,21 @@ fn run_plan(root: &Path, plan_id: i64, start: Agent, o: Options) -> Result<i32> 
             eprintln!("agentops route: {line}");
         }
     }
-    Ok(match ended? {
-        super::plan::Ended::InReview { phase_id, head } => {
-            eprintln!("agentops route: phase {phase_id} is in review at {head} on {}", super::plan::branch_name(plan_id, phase_id));
-            0
-        }
-        super::plan::Ended::Failed { phase_id, why } => {
-            eprintln!("agentops route: phase {phase_id} failed: {why}");
-            super::Exit::Stopped as i32
-        }
+    let ended = ended?;
+    eprintln!("agentops route: {}", ended_line(plan_id, &ended));
+    Ok(match ended {
+        super::plan::Ended::InReview { .. } => 0,
+        super::plan::Ended::Failed { .. } => super::Exit::Stopped as i32,
     })
+}
+
+/// The line a plan run ends with, after the screen is gone (or headless):
+/// for a phase in review, what waits for the author and how to give it.
+fn ended_line(plan_id: i64, ended: &super::plan::Ended) -> String {
+    match ended {
+        super::plan::Ended::InReview { phase_id, head } => format!("phase {phase_id} is in review; awaiting the author: {}", super::plan::merge_wait(plan_id, *phase_id, head)),
+        super::plan::Ended::Failed { phase_id, why } => format!("phase {phase_id} failed: {why}"),
+    }
 }
 
 pub(crate) fn repo_root(path: &Path) -> Result<PathBuf> {
@@ -303,8 +308,8 @@ impl Clock for SystemClock {
 }
 
 /// The headless line for a phase status change; `None` for every other
-/// event, and for the plan as a run first reads it.
-fn phase_line(event: &RouteEvent) -> Option<String> {
+/// event, and for the plan as a run first reads it. The TUI logs it too.
+pub(crate) fn phase_line(event: &RouteEvent) -> Option<String> {
     match event {
         RouteEvent::PhaseStatus { phase_id, title, from: Some(from), to } => Some(format!("phase {phase_id} ({title}): {} -> {}", from.as_db_str(), to.as_db_str())),
         _ => None,
@@ -349,6 +354,47 @@ mod tests {
         for e in others {
             assert_eq!(phase_line(&e), None, "{e:?}");
         }
+    }
+
+    /// Done-when "The approval wait outlives the screen": a run in review
+    /// ends with a line naming the branch, the short head and the --merge
+    /// command, printed after the TUI is torn down.
+    #[test]
+    fn an_in_review_run_ends_with_the_approval_wait() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let line = ended_line(1, &super::super::plan::Ended::InReview { phase_id: 7, head: head.into() });
+        for want in ["phase 7 is in review", "plan/1/p7", "at 0123456789ab:", "`agentops route --plan 1 --merge 7`"] {
+            assert!(line.contains(want), "missing {want:?} in {line}");
+        }
+        assert!(!line.contains(head), "the head is shown short: {line}");
+        assert_eq!(ended_line(1, &super::super::plan::Ended::Failed { phase_id: 7, why: "max turns".into() }), "phase 7 failed: max turns");
+    }
+
+    /// Done-when "A TUI run leaves its status changes in the scrollback":
+    /// the TUI notifier sends one phase_line note (the log `Ui::finish`
+    /// prints) per real status change, none for the first read, and still
+    /// passes every event on to the pane.
+    #[test]
+    fn the_tui_notifier_logs_each_real_status_change_for_the_scrollback() {
+        use super::super::tui::{Msg, TuiNotifier, ASK_TIMEOUT};
+        use agentops_graph::PhaseStatus;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut n = TuiNotifier { tx, ask_timeout: ASK_TIMEOUT };
+        let status = |from, to| RouteEvent::PhaseStatus { phase_id: 7, title: "3.1b".into(), from, to };
+        let events = [status(None, PhaseStatus::Pending), status(Some(PhaseStatus::Pending), PhaseStatus::Running), RouteEvent::TurnStarted { agent: Agent::Codex, session: None, turn: 1, max: 2 }, status(Some(PhaseStatus::Running), PhaseStatus::InReview), RouteEvent::AwaitingApproval { phase_id: 7, what: "a merge".into() }];
+        for e in &events {
+            n.event(e);
+        }
+        let (mut notes, mut sent) = (Vec::new(), 0);
+        for m in rx.try_iter() {
+            match m {
+                Msg::Note(l) => notes.push(l),
+                Msg::Event(_) => sent += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(notes, ["phase 7 (3.1b): pending -> running", "phase 7 (3.1b): running -> in_review"]);
+        assert_eq!(sent, events.len(), "every event still reaches the pane");
     }
 
     #[test]
