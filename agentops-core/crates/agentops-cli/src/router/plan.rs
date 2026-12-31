@@ -441,7 +441,10 @@ impl Executor<'_> {
                             self.notifier.notify(&format!("phase {} is {}, so it wasn't failed", phase.id, status.as_db_str()));
                             // The pane still shows it running: show where it is, and what waits.
                             match branch_head(self.root, &branch).filter(|_| status == PhaseStatus::InReview) {
-                                Some(head) => self.awaiting_merge(plan_id, &phase, &head),
+                                Some(head) => {
+                                    why += &format!(" It waits for {}.", merge_wait(plan_id, phase.id, &head));
+                                    self.awaiting_merge(plan_id, &phase, &head)
+                                }
                                 None => self.moved(&phase, Some(PhaseStatus::Running), status),
                             }
                         }
@@ -971,7 +974,9 @@ mod tests {
     /// Done-when "A phase left as is updates the pane": the worker stops
     /// without finishing after the phase was moved by hand. The failure
     /// path leaves it as is and sends running -> that status, plus the
-    /// merge wait when it is in review.
+    /// merge wait when it is in review. Done-when "A phase left in review
+    /// carries the merge hint": the Failed why then says how to merge it,
+    /// and the result stored by hand stays as it was.
     #[test]
     fn a_phase_left_as_is_sends_its_status_and_the_merge_wait_when_in_review() {
         for (status, result) in [("in_review", "a report, by hand"), ("failed", "failed by hand")] {
@@ -988,9 +993,12 @@ mod tests {
             let why = failed_why(ended);
             assert!(why.contains(&format!("is {status} now, so it was left as is")), "{why}");
             assert_eq!(r.phase(id).result.as_deref(), Some(result), "left as is");
+            let wait = merge_wait(r.plan, id, &r.head(&branch_name(r.plan, id)));
+            assert_eq!(why.contains(&wait), status == "in_review", "{status}: {why}");
+            assert!(!r.phase(id).result.unwrap().contains(&wait), "{status}: the stored result is the hand-set one");
             let mut want = vec![format!("p{id} read -> pending"), format!("p{id} pending -> running"), format!("p{id} running -> {status}")];
             if status == "in_review" {
-                want.push(format!("p{id} awaits: {}", merge_wait(r.plan, id, &r.head(&branch_name(r.plan, id)))));
+                want.push(format!("p{id} awaits: {wait}"));
             }
             assert_eq!(plan_events(&notes), want, "{status}");
         }
