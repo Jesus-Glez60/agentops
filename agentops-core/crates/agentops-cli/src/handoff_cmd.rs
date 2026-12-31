@@ -181,7 +181,6 @@ pub(crate) fn hand_off_here(path: &Path, session: &str, from: &str, to: &str, re
 /// A running phase's starting handoff to `to` (SPM2 2.1), built from its
 /// contract on the server this checkout is connected to, or in its local
 /// store. The worker binds it with `receive_receipt`. No LLM call.
-#[allow(dead_code)] // The plan executor (SPM2 2.3) calls it; until then only tests do.
 pub(crate) fn hand_off_phase_here(path: &Path, plan_id: i64, phase_id: i64, to: &str) -> Result<agentops_mcp::handoff::HandedOff> {
     let reply: Value = match read_remote_marker(path) {
         Some(m) => remote_send_within(&m, &format!("plans/{plan_id}/phases/{phase_id}/handoff"), Some(&json!({ "to_agent": to })), TIMEOUT)?,
