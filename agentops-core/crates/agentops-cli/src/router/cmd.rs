@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use super::drivers::Drivers;
-use super::{Agent, Clock, Handoffs, Notifier, OnReset, Router, Settings};
+use super::{Agent, Clock, Handoffs, Notifier, OnReset, RouteEvent, Router, Settings};
 use crate::handoff_cmd::{self, OpenHandoff, Received};
 
 /// How long a handoff call may take: it makes one LLM call.
@@ -77,7 +77,8 @@ pub(crate) fn run(o: Options) -> Result<i32> {
 }
 
 /// `--plan`, under the lock `run` took: merges `--merge`'s phase, or runs
-/// `--phase` (else the next startable one) headless. A run exits 0 in
+/// `--phase` (else the next startable one), under the TUI when there is a
+/// terminal on every side, as a plain route does. A run exits 0 in
 /// review and 3 failed; a merge exits 0 done and 3 when the merge landed
 /// but the done move failed. A refusal (an `Err`, exit 1) changed nothing,
 /// except that a run may first fail a phase this checkout's dead run left
@@ -97,15 +98,29 @@ fn run_plan(root: &Path, plan_id: i64, start: Agent, o: Options) -> Result<i32> 
             }
         });
     }
-    let interrupted: Arc<AtomicBool> = Arc::default();
-    on_ctrl_c(interrupted.clone(), None);
     let on_reset = resolve_on_reset(o.on_reset.as_deref(), router_tomls(root).0.as_deref(), router_tomls(root).1.as_deref())?;
     let settings = Settings { max_turns: o.max_turns, switch_threshold: parse_duration(&o.switch_threshold)?.as_secs() as i64, on_reset, handoff_at: o.handoff_at, max_wait: parse_duration(&o.max_wait)?.as_secs() as i64 };
-    let mut drivers = Drivers { root: root.to_path_buf(), claude: "claude".into(), codex: "codex".into(), permission_mode: o.permission_mode, sandbox: o.sandbox, codex_model: o.codex_model, turn_timeout: parse_duration(&o.turn_timeout)?, interrupted: interrupted.clone(), codex_sessions: super::rollout::sessions_root(), raw_dir: std::env::var_os("AGENTOPS_ROUTE_RAW").map(PathBuf::from), stream: None };
+    let turn_timeout = parse_duration(&o.turn_timeout)?;
+    let interrupted: Arc<AtomicBool> = Arc::default();
+    let ui = super::tui::wanted(std::io::stdin().is_terminal(), std::io::stdout().is_terminal(), std::io::stderr().is_terminal()).then(|| super::tui::Ui::start(&format!("plan {plan_id}"), super::rollout::latest_reading(false, crate::recall_eval::unix_secs() as i64).into_iter().map(|r| (Agent::Codex, r)).collect(), interrupted.clone()));
+    on_ctrl_c(interrupted.clone(), ui.as_ref().map(|u| u.live()));
+    let mut drivers = Drivers { root: root.to_path_buf(), claude: "claude".into(), codex: "codex".into(), permission_mode: o.permission_mode, sandbox: o.sandbox, codex_model: o.codex_model, turn_timeout, interrupted: interrupted.clone(), codex_sessions: super::rollout::sessions_root(), raw_dir: std::env::var_os("AGENTOPS_ROUTE_RAW").map(PathBuf::from), stream: ui.as_ref().map(|u| u.live()) };
     let mut handoffs = RealHandoffs { path: root.to_path_buf() };
     let mut clock = SystemClock { interrupted };
-    let ended = super::plan::Executor { root, store: &mut store, driver: &mut drivers, handoffs: &mut handoffs, clock: &mut clock, notifier: &mut Terminal, settings }.run(plan_id, o.phase, &base, start)?;
-    Ok(match ended {
+    let (mut tui_notifier, mut terminal) = (ui.as_ref().map(|u| u.notifier()), Terminal);
+    let notifier: &mut dyn Notifier = match &mut tui_notifier {
+        Some(n) => n,
+        None => &mut terminal,
+    };
+    let ended = super::plan::Executor { root, store: &mut store, driver: &mut drivers, handoffs: &mut handoffs, clock: &mut clock, notifier, settings }.run(plan_id, o.phase, &base, start);
+    drop(tui_notifier);
+    // As for a plain route: the screen goes, its lines are printed.
+    if let Some(ui) = ui {
+        for line in ui.finish() {
+            eprintln!("agentops route: {line}");
+        }
+    }
+    Ok(match ended? {
         super::plan::Ended::InReview { phase_id, head } => {
             eprintln!("agentops route: phase {phase_id} is in review at {head} on {}", super::plan::branch_name(plan_id, phase_id));
             0
@@ -287,11 +302,25 @@ impl Clock for SystemClock {
     }
 }
 
+/// The headless line for a phase status change; `None` for every other
+/// event, and for the plan as a run first reads it.
+fn phase_line(event: &RouteEvent) -> Option<String> {
+    match event {
+        RouteEvent::PhaseStatus { phase_id, title, from: Some(from), to } => Some(format!("phase {phase_id} ({title}): {} -> {}", from.as_db_str(), to.as_db_str())),
+        _ => None,
+    }
+}
+
 struct Terminal;
 
 impl Notifier for Terminal {
     fn notify(&mut self, line: &str) {
         eprintln!("agentops route: {line}");
+    }
+    fn event(&mut self, event: &RouteEvent) {
+        if let Some(line) = phase_line(event) {
+            self.notify(&line);
+        }
     }
     fn ask(&mut self, question: &str) -> bool {
         if !std::io::stdin().is_terminal() {
@@ -307,6 +336,20 @@ impl Notifier for Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Headless, a phase status change is one line, and nothing else a
+    /// route sends is: a plain route's output stays as it was.
+    #[test]
+    fn headless_prints_one_line_per_phase_status_change_and_nothing_for_other_events() {
+        use agentops_graph::PhaseStatus;
+        let change = RouteEvent::PhaseStatus { phase_id: 5, title: "3.1 TUI plan pane".into(), from: Some(PhaseStatus::Pending), to: PhaseStatus::Running };
+        assert_eq!(phase_line(&change).as_deref(), Some("phase 5 (3.1 TUI plan pane): pending -> running"));
+        let read = RouteEvent::PhaseStatus { phase_id: 5, title: "t".into(), from: None, to: PhaseStatus::Pending };
+        let others = [read, RouteEvent::AwaitingApproval { phase_id: 5, what: "a merge".into() }, RouteEvent::TurnStarted { agent: Agent::Codex, session: None, turn: 1, max: 2 }, RouteEvent::Benched { agent: Agent::Codex, until: None }];
+        for e in others {
+            assert_eq!(phase_line(&e), None, "{e:?}");
+        }
+    }
 
     #[test]
     fn the_reset_setting_comes_from_the_flag_then_the_repo_then_the_user() {

@@ -20,6 +20,8 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
+use agentops_graph::PhaseStatus;
+
 use super::{clock_text, Agent, Notifier, Reading, RouteEvent};
 
 /// How long a question waits before the router takes "no" (stay on the
@@ -67,6 +69,19 @@ pub(crate) struct App {
     pub(crate) question: Option<(String, Sender<bool>)>,
     pub(crate) ctrl_c: u8,
     pub(crate) now: i64,
+    /// `route --plan`'s phases, in plan order; empty for a plain route,
+    /// which then has no plan pane.
+    pub(crate) phases: Vec<PhaseRow>,
+    /// What waits for the author's approval, by phase.
+    pub(crate) awaiting: Vec<(i64, String)>,
+}
+
+pub(crate) struct PhaseRow {
+    pub(crate) id: i64,
+    pub(crate) title: String,
+    pub(crate) status: PhaseStatus,
+    /// The agent and session that last worked it in this run.
+    pub(crate) agent: Option<(Agent, Option<String>)>,
 }
 
 impl App {
@@ -78,7 +93,23 @@ impl App {
     pub(crate) fn apply(&mut self, msg: Msg) -> bool {
         match msg {
             Msg::Event(RouteEvent::TurnStarted { agent, session, turn, max }) => {
+                for row in self.phases.iter_mut().filter(|r| r.status == PhaseStatus::Running) {
+                    row.agent = Some((agent, session.clone()));
+                }
                 (self.agent, self.session, self.turn, self.max) = (Some(agent), session, turn, max);
+            }
+            Msg::Event(RouteEvent::PhaseStatus { phase_id, title, to, .. }) => {
+                match self.phases.iter_mut().find(|r| r.id == phase_id) {
+                    Some(row) => (row.title, row.status) = (title, to),
+                    None => self.phases.push(PhaseRow { id: phase_id, title, status: to, agent: None }),
+                }
+                if to != PhaseStatus::InReview {
+                    self.awaiting.retain(|(id, _)| *id != phase_id);
+                }
+            }
+            Msg::Event(RouteEvent::AwaitingApproval { phase_id, what }) => {
+                self.awaiting.retain(|(id, _)| *id != phase_id);
+                self.awaiting.push((phase_id, what));
             }
             Msg::Event(RouteEvent::Reading { agent, reading }) => {
                 self.usage.insert(agent, reading);
@@ -159,8 +190,28 @@ fn tail(lines: &[String], height: u16) -> Vec<Line<'_>> {
     lines[lines.len().saturating_sub(keep)..].iter().map(|l| Line::raw(l.as_str())).collect()
 }
 
+/// The plan pane's lines: what waits for the author first, so a long plan
+/// can't push it off the pane, then one row per phase.
+fn plan_lines(app: &App) -> Vec<String> {
+    let mut lines: Vec<String> = app.awaiting.iter().map(|(id, what)| format!("awaiting the author: phase {id}: {what}")).collect();
+    for row in &app.phases {
+        let mut line = format!("{:>4}  {:<10} {}", format!("p{}", row.id), row.status.as_db_str(), row.title);
+        if let Some((agent, session)) = &row.agent {
+            line += &format!("   {} · {}", agent.as_str(), session.as_deref().map(short).unwrap_or_else(|| "new session".into()));
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 pub(crate) fn render(app: &App, frame: &mut Frame) {
-    let [header, middle, live, log, footer] = Layout::vertical([Constraint::Length(1), Constraint::Length(5), Constraint::Min(5), Constraint::Length(8), Constraint::Length(1)]).areas(frame.area());
+    let plan = plan_lines(app);
+    let plan_height = if plan.is_empty() { 0 } else { (plan.len() as u16 + 2).min(12) };
+    let [header, plan_area, middle, live, log, footer] = Layout::vertical([Constraint::Length(1), Constraint::Length(plan_height), Constraint::Length(5), Constraint::Min(5), Constraint::Length(8), Constraint::Length(1)]).areas(frame.area());
+    if !plan.is_empty() {
+        let plan: Vec<Line> = plan.iter().map(|l| Line::raw(l.as_str())).collect();
+        frame.render_widget(Paragraph::new(plan).block(Block::bordered().title(" plan ")), plan_area);
+    }
     let agent = app.agent.map(|a| a.as_str()).unwrap_or("starting");
     let session = app.session.as_deref().map(short).unwrap_or_else(|| "new session".into());
     frame.render_widget(Paragraph::new(format!("task: {}   {agent} · {session}   turn {}/{}", app.task, app.turn, app.max)), header);
@@ -366,6 +417,44 @@ mod tests {
         assert!(!screen(&app, 140, 30).contains("benched:"), "usable again");
     }
 
+    /// Done-when "The pane shows status, agent, session and the approval
+    /// wait".
+    #[test]
+    fn the_plan_pane_shows_each_phase_status_its_agent_and_session_and_the_approval_wait() {
+        let mut app = App::new("plan 1", 0);
+        let status = |id: i64, title: &str, from, to| Msg::Event(RouteEvent::PhaseStatus { phase_id: id, title: title.into(), from, to });
+        assert!(!screen(&app, 140, 30).contains("┌ plan "), "a plain route has no plan pane");
+        app.apply(status(4, "2.3 route --plan", None, PhaseStatus::Done));
+        app.apply(status(5, "3.1 TUI plan pane", None, PhaseStatus::Pending));
+        app.apply(status(6, "3.2 live proof", None, PhaseStatus::Pending));
+        app.apply(status(5, "3.1 TUI plan pane", Some(PhaseStatus::Pending), PhaseStatus::Running));
+        app.apply(Msg::Event(RouteEvent::TurnStarted { agent: Agent::ClaudeCode, session: Some("7f3e9a21-0000".into()), turn: 1, max: 30 }));
+        let s = screen(&app, 140, 30);
+        for want in ["┌ plan ", "p4  done       2.3 route --plan", "p5  running    3.1 TUI plan pane   claude-code · 7f3e9a21…", "p6  pending    3.2 live proof"] {
+            assert!(s.contains(want), "missing {want:?} in\n{s}");
+        }
+        assert!(s.lines().filter(|l| l.contains("3.2 live proof")).all(|l| !l.contains("claude-code")), "only the worked phase names an agent:\n{s}");
+
+        // A quota handoff: the phase row follows the new agent and session.
+        app.apply(Msg::Event(RouteEvent::TurnStarted { agent: Agent::Codex, session: None, turn: 2, max: 30 }));
+        assert!(screen(&app, 140, 30).contains("3.1 TUI plan pane   codex · new session"));
+        app.apply(Msg::Event(RouteEvent::TurnStarted { agent: Agent::Codex, session: Some("01a23cef-xyz".into()), turn: 3, max: 30 }));
+
+        app.apply(status(5, "3.1 TUI plan pane", Some(PhaseStatus::Running), PhaseStatus::InReview));
+        app.apply(Msg::Event(RouteEvent::AwaitingApproval { phase_id: 5, what: "the merge of plan/1/p5 at 0123456789ab".into() }));
+        let s = screen(&app, 140, 30);
+        for want in ["awaiting the author: phase 5: the merge of plan/1/p5 at 0123456789ab", "p5  in_review  3.1 TUI plan pane   codex · 01a23cef…"] {
+            assert!(s.contains(want), "missing {want:?} in\n{s}");
+        }
+        let lines: Vec<&str> = s.lines().collect();
+        let row = |needle: &str| lines.iter().position(|l| l.contains(needle)).unwrap();
+        assert!(row("awaiting the author") < row("p4  done"), "the wait comes first:\n{s}");
+
+        // A send-back: running again, so nothing waits any more.
+        app.apply(status(5, "3.1 TUI plan pane", Some(PhaseStatus::InReview), PhaseStatus::Running));
+        assert!(!screen(&app, 140, 30).contains("awaiting the author"));
+    }
+
     #[test]
     fn the_live_pane_keeps_only_the_newest_lines() {
         let mut app = App::new("t", 0);
@@ -423,6 +512,11 @@ mod tests {
     fn a_narrow_short_terminal_still_renders() {
         let mut app = App::new("a long task name that will not fit in twenty columns", 0);
         app.apply(Msg::Note("x".into()));
+        let _ = screen(&app, 20, 6);
+        for id in 0..20 {
+            app.apply(Msg::Event(RouteEvent::PhaseStatus { phase_id: id, title: "a phase with a long title".into(), from: None, to: PhaseStatus::Pending }));
+        }
+        app.apply(Msg::Event(RouteEvent::AwaitingApproval { phase_id: 3, what: "a merge".into() }));
         let _ = screen(&app, 20, 6);
     }
 }

@@ -18,6 +18,10 @@
 //! under `refs/agentops/failed/<plan>/p<phase>/<unix-seconds>`. Codex runs
 //! no AgentOps hooks (gotcha 552170), so for a Codex turn the owned-path
 //! check here is the only enforcement.
+//!
+//! A run sends `RouteEvent::PhaseStatus` for the plan as it first reads it
+//! and for each move it makes, and `RouteEvent::AwaitingApproval` once its
+//! phase is in review, for the TUI's plan pane (3.1).
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -29,7 +33,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{Agent, AgentDriver, Clock, Exit, Handoffs, Notifier, Router, Settings, Start};
+use super::{Agent, AgentDriver, Clock, Exit, Handoffs, Notifier, RouteEvent, Router, Settings, Start};
 
 /// How long one plan store call may take on a remote repo.
 const STORE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -323,6 +327,9 @@ impl Executor<'_> {
             }
         };
         let phase = phase.clone();
+        for (_, p) in plan.phases() {
+            self.moved(p, None, p.status);
+        }
         let base_head = branch_head(self.root, base).with_context(|| format!("no base branch {base}"))?;
         let branch = branch_name(plan_id, phase.id);
         let exists = branch_head(self.root, &branch).is_some();
@@ -365,6 +372,7 @@ impl Executor<'_> {
                 Err(r) => return Err(e.context(format!("the start's reply was lost, and re-reading the plan failed too ({r:#}); the run marker stays, so the next run fails phase {} if it is running", phase.id))),
             },
         };
+        self.moved(&phase, Some(phase.status), PhaseStatus::Running);
 
         // From here every exit restores HEAD and fails the phase unless it
         // reached in_review.
@@ -398,6 +406,7 @@ impl Executor<'_> {
                             self.notifier.notify(&format!("{r:#}"));
                         }
                         self.notifier.notify(&format!("phase {} is in review with the report after all ({e:#})", phase.id));
+                        self.awaiting_merge(plan_id, &phase, &branch, &head);
                         Ended::InReview { phase_id: phase.id, head }
                     }
                     (now, _) => {
@@ -425,6 +434,7 @@ impl Executor<'_> {
                                 // Still running: the marker stays for the next run's recovery.
                                 return Ok(Ended::Failed { phase_id: phase.id, why: format!("{why}\n\nMoving phase {} to failed failed too; the run marker stays, so the next run fails it.", phase.id) });
                             }
+                            self.moved(&phase, Some(status.unwrap_or(PhaseStatus::Running)), PhaseStatus::Failed);
                         } else if let Some(status) = status {
                             why += &format!("\n\nPhase {} is {} now, so it was left as is.", phase.id, status.as_db_str());
                             self.notifier.notify(&format!("phase {} is {}, so it wasn't failed", phase.id, status.as_db_str()));
@@ -459,6 +469,7 @@ impl Executor<'_> {
                 let why = "the run in this checkout that started it ended without finishing it (its pid is gone), so it was failed before the next run";
                 self.store.set_status(plan_id, p.id, json!({ "status": "failed", "result": format!("Phase failed (agentops route --plan): {why}.") }))?;
                 self.notifier.notify(&format!("phase {} was left running: {why}", p.id));
+                self.moved(p, Some(PhaseStatus::Running), PhaseStatus::Failed);
             } else {
                 self.notifier.notify(&format!("phase {} is running and wasn't started by a dead run in this checkout; leaving it", p.id));
             }
@@ -529,7 +540,19 @@ impl Executor<'_> {
             }
             self.notifier.notify(&format!("the in_review move's reply was lost ({e:#}), but phase {} is in review with the report", phase.id));
         }
+        self.awaiting_merge(plan_id, phase, branch, &head);
         Ok(head)
+    }
+
+    fn moved(&mut self, phase: &PhaseView, from: Option<PhaseStatus>, to: PhaseStatus) {
+        self.notifier.event(&RouteEvent::PhaseStatus { phase_id: phase.id, title: phase.title.clone(), from, to });
+    }
+
+    /// The phase is in review: its merge waits for the author's approval.
+    fn awaiting_merge(&mut self, plan_id: i64, phase: &PhaseView, branch: &str, head: &str) {
+        self.moved(phase, Some(PhaseStatus::Running), PhaseStatus::InReview);
+        let what = format!("the merge of {branch} at {}: present it (get_plan with merge_phase), have the author accept it, then `agentops route --plan {plan_id} --merge {}`", &head[..head.len().min(12)], phase.id);
+        self.notifier.event(&RouteEvent::AwaitingApproval { phase_id: phase.id, what });
     }
 
     /// Puts HEAD back on `base`. Anything the worker left uncommitted is
@@ -918,6 +941,45 @@ mod tests {
         }
         assert!(run(&r, &mut worker(&r, vec![], vec![], Box::new(|_, _, _| {})), None).unwrap_err().to_string().contains("every phase of plan"));
         assert!(saved_refs(&r).is_empty(), "a pending phase has no old branch, so no ref is saved: {:?}", saved_refs(&r));
+    }
+
+    /// The plan pane's events: the plan as first read, each move, and the
+    /// merge wait once the phase is in review; a failed run ends in a move
+    /// to failed and waits for nothing.
+    #[test]
+    fn a_run_sends_each_phase_status_change_and_the_merge_wait() {
+        let r = Repo::new(2, true);
+        let (p1, p2) = (r.phases[0], r.phases[1]);
+        let plan_events = |notes: &Notes| -> Vec<String> {
+            notes
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    RouteEvent::PhaseStatus { phase_id, from, to, .. } => Some(format!("p{phase_id} {} -> {}", from.map(|f| f.as_db_str()).unwrap_or("read"), to.as_db_str())),
+                    RouteEvent::AwaitingApproval { phase_id, what } => Some(format!("p{phase_id} awaits: {what}")),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let mut w = worker(&r, vec![report(&["p1 works"])], vec![], Box::new(|root, _, _| commit(root, "src/p1/lib.rs")));
+        let mut notes = Notes::default();
+        let head = match run_noted(&r, &mut w, &mut StorePlans { root: r.root().into() }, r.plan, &mut notes).unwrap() {
+            Ended::InReview { head, .. } => head,
+            other => panic!("{other:?}"),
+        };
+        let branch = branch_name(r.plan, p1);
+        let wait = format!("p{p1} awaits: the merge of {branch} at {}: present it (get_plan with merge_phase), have the author accept it, then `agentops route --plan {} --merge {p1}`", &head[..12], r.plan);
+        assert_eq!(plan_events(&notes), [format!("p{p1} read -> pending"), format!("p{p2} read -> pending"), format!("p{p1} pending -> running"), format!("p{p1} running -> in_review"), wait]);
+        let started = notes.events.iter().position(|e| matches!(e, RouteEvent::PhaseStatus { to: PhaseStatus::Running, .. })).unwrap();
+        assert!(notes.events[started..].iter().any(|e| matches!(e, RouteEvent::TurnStarted { .. })), "the worker's turns follow the start, so the pane can put its agent on the phase");
+
+        // A send-back that breaks the owned paths fails.
+        let mut w = worker(&r, vec![report(&["p1 works"])], vec![], Box::new(|root, _, _| commit(root, "src/elsewhere.rs")));
+        let mut notes = Notes::default();
+        let ended = Executor { root: r.root(), store: &mut StorePlans { root: r.root().into() }, driver: &mut w, handoffs: &mut fakes(vec![], vec![]).1, clock: &mut fakes(vec![], vec![]).2, notifier: &mut notes, settings: settings() }.run(r.plan, Some(p1), "main", Agent::ClaudeCode).unwrap();
+        assert!(matches!(ended, Ended::Failed { .. }));
+        assert_eq!(plan_events(&notes), [format!("p{p1} read -> in_review"), format!("p{p2} read -> pending"), format!("p{p1} in_review -> running"), format!("p{p1} running -> failed")]);
     }
 
     #[test]
