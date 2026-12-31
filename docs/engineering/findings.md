@@ -530,6 +530,12 @@ The 2026-10-14 pass followed the author's decisions in `questions.md` A-6 to A-1
 - **Ties.** Ties now break on rank rather than node id.
 - **Hit rate unchanged at 10/20.** The remaining misses are mostly ties among several relevant memories, or targets ranked low (`m3b-eval.md`).
 
+### F74. A sequential plan's next phase runs on the CLI from before the last merge unless it is reinstalled
+
+- Status: seen 2026-12-31 in SPM2 3.2 (`handoffs/spm2-report.md`). Open; nothing checks it.
+- `agentops route --plan` runs the laptop's installed `agentops`, and a push to main deploys only the server. Plan 2's phase 9 run started at 21:02:11 UTC with the CLI built from `24682a2`, while main and the server were at `97af018`, so phase 8's merged `router/plan.rs` change wasn't in the binary running phase 9. The CLI was reinstalled from `30e6373` at 21:15 UTC, before 3.2's own run.
+- No harm this time: phase 9 didn't touch the router, and phase 8's code path (a phase moved by hand while its run fails) wasn't hit. A CLI-side phase whose successor depends on it would run against the old code with no warning.
+
 ### Observation: a scratch docbrain library on the hosted server
 
 - The 2026-10-13 SSRF check registered `zz-ssrf-check` in the author's org docbrain store. No tool deletes a library; it is hidden from the Libraries list because it has no content. Not a defect.
